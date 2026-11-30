@@ -13,6 +13,7 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
 #include <algorithm>
+#include <atomic>
 #include <iterator>
 #include <string>
 
@@ -20,13 +21,26 @@
 
 #include <rex/dbg.h>
 #include <rex/kernel/xboxkrnl/private.h>
+#include <rex/kernel/xboxkrnl/bug_check.h>
 #include <rex/logging.h>
 #include <rex/hook.h>
 #include <rex/types.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/thread_state.h>
 #include <rex/system/xexception.h>
 #include <rex/system/xthread.h>
 #include <rex/system/xtypes.h>
+
+#if REX_PLATFORM_WIN32
+#include <windows.h>
+#elif REX_PLATFORM_MAC
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#elif REX_PLATFORM_LINUX
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
 
 namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
@@ -164,9 +178,80 @@ void RtlRaiseException_entry(ppc_ptr_t<X_EXCEPTION_RECORD> record) {
   rex::debug::Break();
 }
 
+namespace {
+std::atomic<BugCheckHook> bug_check_hook{nullptr};
+}
+
+BugCheckHook SetBugCheckHook(BugCheckHook hook) {
+  return bug_check_hook.exchange(hook, std::memory_order_acq_rel);
+}
+
+bool detail::TryReadBugCheckWord(const memory::Memory* memory, uint32_t address, uint32_t& value) {
+  if (!memory || !memory->virtual_membase() || (address & 3) || address > UINT32_MAX - 3) {
+    return false;
+  }
+  const void* source = memory->TranslateVirtual<const void*>(address);
+  uint8_t bytes[4];
+#if REX_PLATFORM_WIN32
+  SIZE_T copied = 0;
+  if (!ReadProcessMemory(GetCurrentProcess(), source, bytes, sizeof(bytes), &copied) ||
+      copied != sizeof(bytes))
+    return false;
+#elif REX_PLATFORM_MAC
+  mach_vm_size_t copied = 0;
+  if (mach_vm_read_overwrite(mach_task_self(), reinterpret_cast<mach_vm_address_t>(source),
+                             sizeof(bytes), reinterpret_cast<mach_vm_address_t>(bytes),
+                             &copied) != KERN_SUCCESS ||
+      copied != sizeof(bytes))
+    return false;
+#elif REX_PLATFORM_LINUX && defined(SYS_process_vm_readv)
+  iovec local{bytes, sizeof(bytes)};
+  iovec remote{const_cast<void*>(source), sizeof(bytes)};
+  if (syscall(SYS_process_vm_readv, getpid(), &local, 1, &remote, 1, 0) != long(sizeof(bytes))) {
+    return false;
+  }
+#else
+  return false;
+#endif
+  value = (uint32_t(bytes[0]) << 24) | (uint32_t(bytes[1]) << 16) | (uint32_t(bytes[2]) << 8) |
+          uint32_t(bytes[3]);
+  return true;
+}
+
+void ReportBugCheck(const BugCheckInfo& info, const memory::Memory* memory) {
+  // Write the essential evidence BEFORE inspecting possibly corrupt memory.
+  REXKRNL_ERROR(
+      "*** STOP: 0x{:08X} (0x{:08X}, 0x{:08X}, 0x{:08X}, 0x{:08X}); "
+      "guest LR 0x{:08X}, r1 0x{:08X}, thread 0x{:X}",
+      info.code, info.params[0], info.params[1], info.params[2], info.params[3], info.guest_lr,
+      info.guest_sp, info.thread_id);
+  rex::FlushLogging();
+  const auto stack =
+      detail::WalkBugCheckStack(info.guest_sp, [&](uint32_t address, uint32_t& word) {
+        return detail::TryReadBugCheckWord(memory, address, word);
+      });
+  if (stack.count) {
+    std::string addresses;
+    for (size_t i = 0; i < stack.count; ++i) {
+      addresses += fmt::format(" {:08X}", stack.return_addresses[i]);
+    }
+    REXKRNL_ERROR("Guest bugcheck stack (best effort):{}", addresses);
+    rex::FlushLogging();
+  }
+  if (const auto hook = bug_check_hook.load(std::memory_order_acquire)) {
+    hook(info, std::span(stack.return_addresses.data(), stack.count));
+  }
+}
+
 void KeBugCheckEx_entry(u32 code, u32 param1, u32 param2, u32 param3, u32 param4) {
-  REXKRNL_DEBUG("*** STOP: 0x{:08X} (0x{:08X}, 0x{:08X}, 0x{:08X}, 0x{:08X})", code, param1, param2,
-                param3, param4);
+  const auto* thread = rex::runtime::ThreadState::Get();
+  const auto* context = thread ? thread->context() : nullptr;
+  ReportBugCheck({code,
+                  {param1, param2, param3, param4},
+                  context ? uint32_t(context->lr) : 0,
+                  context ? context->r1.u32 : 0,
+                  thread ? thread->thread_id() : 0},
+                 thread ? thread->memory() : nullptr);
   fflush(stdout);
   rex::debug::Break();
   assert_always();

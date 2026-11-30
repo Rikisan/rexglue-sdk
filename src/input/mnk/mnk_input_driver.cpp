@@ -347,6 +347,7 @@ void MnkInputDriver::OnWindowAvailable(rex::ui::Window* window) {
     {
       std::lock_guard lock(state_mutex_);
       attached_window_ = window;
+      mouse_capture_update_.emplace([this] { ApplyMouseCaptureFromUIThread(); });
     }
     window->AddInputListener(this, window_z_order());
     window->AddListener(this);
@@ -364,18 +365,23 @@ void MnkInputDriver::OnDestroying(rex::ui::UIEvent&) {
 }
 
 void MnkInputDriver::DetachFromWindow() {
-  rex::ui::Window* window = attached_window_;
+  rex::ui::Window* window;
+  {
+    std::lock_guard lock(state_mutex_);
+    window = attached_window_;
+  }
   if (!window) {
     return;
   }
   window->app_context().CallInUIThreadSynchronous([this, window] {
-    // Detach first so nothing new is queued, then run out what already was.
+    // Cancel on the UI thread. A producer may already have copied the call
+    // and post it after this returns; its shared state no longer refers to us.
     {
       std::lock_guard lock(state_mutex_);
       attached_window_ = nullptr;
-    }
-    if (mouse_capture_update_queued_.load(std::memory_order_relaxed)) {
-      window->app_context().ExecutePendingFunctionsFromUIThread();
+      if (mouse_capture_update_)
+        mouse_capture_update_->CancelFromUIThread();
+      mouse_capture_update_.reset();
     }
     ReleaseMouseCaptureFromUIThread(window);
     window->RemoveInputListener(this);
@@ -771,20 +777,23 @@ void MnkInputDriver::RefreshBoundKeystrokesLocked() {
 
 void MnkInputDriver::QueueMouseCaptureUpdate(bool should_capture) {
   mouse_capture_requested_.store(should_capture, std::memory_order_relaxed);
-  bool already_queued = false;
-  if (!mouse_capture_update_queued_.compare_exchange_strong(already_queued, true)) {
-    return;
+  rex::ui::WindowedAppContext* app_context = nullptr;
+  std::optional<rex::ui::DeferredCall> call;
+  {
+    std::lock_guard lock(state_mutex_);
+    if (attached_window_) {
+      // The app context outlives the window, including during detach.
+      app_context = &attached_window_->app_context();
+      call = mouse_capture_update_;
+    }
   }
-  std::lock_guard lock(state_mutex_);
-  if (!attached_window_) {
-    mouse_capture_update_queued_.store(false, std::memory_order_relaxed);
-    return;
+  if (call) {
+    // Posting enters SDL's event lock. Never hold state_mutex_ here: a UI
+    // event may already hold the SDL lock while waiting for state_mutex_.
+    call->Queue([app_context](std::function<void()> callback) {
+      return app_context->CallInUIThreadDeferred(std::move(callback));
+    });
   }
-  // Deferred, not CallInUIThread: running inline would re-enter state_mutex_.
-  attached_window_->app_context().CallInUIThreadDeferred([this] {
-    mouse_capture_update_queued_.store(false, std::memory_order_relaxed);
-    ApplyMouseCaptureFromUIThread();
-  });
 }
 
 void MnkInputDriver::ApplyMouseCaptureFromUIThread() {

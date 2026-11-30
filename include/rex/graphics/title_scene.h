@@ -12,10 +12,11 @@
 
 namespace rex::graphics::title {
 inline constexpr uint32_t kSceneOpcode = 0x66;
+// 5: kSceneHudlessStretch (complete pre-HUD frame before a final stretch).
 // 4: frame rectangle (words 18-19), kSceneNoFrameGeneration. Version 3 markers
 // are still accepted (those words zero). A producer checks the backend's
 // version is at least the one it was built with.
-inline constexpr uint32_t kSceneProtocolVersion = 4;
+inline constexpr uint32_t kSceneProtocolVersion = 5;
 inline constexpr uint32_t kSceneProtocolVersionMin = 3;
 inline constexpr size_t kSceneWords = 64;
 inline constexpr uint32_t kNoRegister = 0xFFFFFFFFu;
@@ -28,7 +29,11 @@ inline constexpr uint32_t kSceneAutoOpaque = 8;   // kView: snapshot opaque colo
 // Any point of a frame: no generated frame before this one (frame generation):
 // cuts the title can't flag otherwise, menus, frame rates too low for it.
 inline constexpr uint32_t kSceneNoFrameGeneration = 16;
-inline constexpr uint32_t kSceneKnownFlags = 31;
+// kPostEnd only: the target contains the complete frame without the HUD,
+// before a final full-frame stretch to the front buffer. Authorizes resizing
+// this image to the swap's dimensions; not a crop or a scene-only rectangle.
+inline constexpr uint32_t kSceneHudlessStretch = 32;
+inline constexpr uint32_t kSceneKnownFlags = 63;
 
 // Points in the title's frame, in stream order. kView arrives after the first
 // draw that uses the camera; kSceneEnd once scene color/depth are final
@@ -58,7 +63,7 @@ struct SceneMarker {
   uint32_t width = 0, height = 0;   // Scene viewport at the target origin, guest pixels.
   float delta_time = 0;             // Simulated seconds since the previous frame; 0 = unknown.
   uint32_t reset_reason = 0;        // Title-defined, nonzero with kSceneReset; diagnostic.
-  // VS float constant register holding view_projection rows (4 registers); the
+  // VS float constant register holding view_projection rows or columns (4 registers); the
   // backend verifies the active shader reads them and they equal the payload.
   uint32_t camera_register = kNoRegister;
   // View-space distance below which pixels are camera-locked (first-person
@@ -103,6 +108,8 @@ inline bool DecodeScene(std::span<const uint32_t> w, SceneMarker& m) {
   if ((!w[2] && !w[3]) || (!w[4] && !w[5])) return false;
   if (!w[8] || !w[9] || w[8] > 16384 || w[9] > 16384 || (w[6] & ~kSceneKnownFlags)) return false;
   if (w[0] < 4 && (w[18] || w[19] || (w[6] & kSceneNoFrameGeneration))) return false;  // Reserved in 3.
+  if ((w[6] & kSceneHudlessStretch) &&
+      (w[0] < 5 || w[1] != uint32_t(ScenePoint::kPostEnd))) return false;
   if (bool(w[19] & 0xFFFF) != bool(w[19] >> 16)) return false;  // Frame size: both or neither.
   const float delta = std::bit_cast<float>(w[10]), locked = std::bit_cast<float>(w[13]);
   const float meters = std::bit_cast<float>(w[15]);

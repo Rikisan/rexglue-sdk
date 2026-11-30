@@ -97,10 +97,13 @@ bool NativeCommandProcessor::OnTitleSceneMarker(const title::SceneMarker& marker
   std::array<uint32_t, 44> actual_constants{};
   for (size_t i = 0; i < 44; ++i) actual_constants[i] = regs[XE_GPU_REG_SHADER_CONSTANT_000_X + i];
   file << ",\"native_binding_base\":0,\"gpu_camera_words\":"; Array(file, actual_constants);
-  bool pv_match = marker.camera_register < 252 && (marker.flags & title::kSceneCamera);
-  for (size_t i = 0; pv_match && i < 16; ++i)
-    pv_match = regs[XE_GPU_REG_SHADER_CONSTANT_000_X + marker.camera_register * 4 + i] ==
-               std::bit_cast<uint32_t>(marker.camera.view_projection[i]);
+  std::array<uint32_t, 16> declared_constants{};
+  bool pv_match = marker.camera_register <= 252 && (marker.flags & title::kSceneCamera);
+  if (pv_match) {
+    for (size_t i = 0; i < 16; ++i)
+      declared_constants[i] = regs[XE_GPU_REG_SHADER_CONSTANT_000_X + marker.camera_register * 4 + i];
+    pv_match = scene::CameraRegistersMatch(declared_constants, marker.camera.view_projection);
+  }
   file << ",\"camera_words_match\":" << (pv_match ? "true" : "false");
   bool shader_io_ok = true;
   auto shader = [&](const Shader* program, const char* name) {
@@ -111,6 +114,8 @@ bool NativeCommandProcessor::OnTitleSceneMarker(const title::SceneMarker& marker
     if (program->is_ucode_analyzed()) {
       file << ",\"float_bitmap\":"; Array(file, program->constant_register_map().float_bitmap);
       file << ",\"float_dynamic\":" << (program->constant_register_map().float_dynamic_addressing ? "true" : "false");
+      file << ",\"camera_register_static_reads\":"
+           << (program->ReadsFloatConstantsStatically(marker.camera_register, 4) ? "true" : "false");
     }
     file << '}';
     std::ofstream code(base.string() + "." + name + ".u32le", std::ios::binary);
@@ -216,7 +221,16 @@ bool NativeCommandProcessor::ProcessSceneFrameMarker(const title::SceneMarker& m
       // one keeps it (a producer may annotate several draws of a frame, one
       // of them a draw the backend skipped, e.g. its pipeline still building).
       const bool frame_view = scene_frames_->Matches(marker.session, marker.frame);
-      if (!(marker.flags & title::kSceneCamera)) { scene_frames_->InvalidateView(); break; }
+      if (!(marker.flags & title::kSceneCamera)) {
+        // Explicitly cancel an unsupported view (for example a title entering
+        // split-screen). Stop using the previous camera's scene policy now.
+        scene_frames_->InvalidateView();
+        scene_jitter_ = {};
+        if (object_motion_) object_motion_->Disarm();
+        render_targets_.SetSceneInterval(false);
+        scene_swaps_since_view_ = 31;
+        break;
+      }
       // The annotation must describe the draw that was just executed. With a
       // camera register the shader must be that draw's (it is checked);
       // without, a draw of this frame recorded with the same targets will do.
@@ -229,12 +243,16 @@ bool NativeCommandProcessor::ProcessSceneFrameMarker(const title::SceneMarker& m
         // Optional proof: the shader reads these registers and they hold the payload.
         const auto& map = active_vertex_shader_->constant_register_map();
         const uint32_t base = marker.camera_register;
-        bool used = base <= 252 && !map.float_dynamic_addressing;
-        for (uint32_t r = base; used && r < base + 4; ++r) used = (map.float_bitmap[r >> 6] >> (r & 63)) & 1;
-        for (uint32_t i = 0; used && i < 16; ++i)
-          used = regs[XE_GPU_REG_SHADER_CONSTANT_000_X + base * 4 + i] ==
-                 std::bit_cast<uint32_t>(marker.camera.view_projection[i]);
-        if (!used) reject = "view-camera-register";
+        bool used = base <= 252 && active_vertex_shader_->ReadsFloatConstantsStatically(base, 4);
+        if (!used) reject = base > 252 ? "view-camera-register-range" :
+            map.float_dynamic_addressing ? "view-camera-register-dynamic" : "view-camera-register-unused";
+        if (used) {
+          std::array<uint32_t, 16> camera_registers{};
+          for (size_t i = 0; i < camera_registers.size(); ++i)
+            camera_registers[i] = regs[XE_GPU_REG_SHADER_CONSTANT_000_X + base * 4 + i];
+          used = scene::CameraRegistersMatch(camera_registers, marker.camera.view_projection);
+          if (!used) reject = "view-camera-register-values";
+        }
       }
       if (!reject && !scene::CameraConsistent(marker.camera.view, marker.camera.projection, marker.camera.view_projection))
         reject = "view-camera-inconsistent";
@@ -311,7 +329,8 @@ bool NativeCommandProcessor::ProcessSceneFrameMarker(const title::SceneMarker& m
       const ui::Presenter* presenter = graphics_system_ ? graphics_system_->presenter() : nullptr;
       if (color && presenter && presenter->IsFrameGenerationActive() &&
           scene_frames_->Matches(marker.session, marker.frame))
-        scene_frames_->SnapshotHudless(*color, marker.width, marker.height);
+        scene_frames_->SnapshotHudless(*color, marker.width, marker.height,
+                                       (marker.flags & title::kSceneHudlessStretch) != 0);
       break;
     }
     case title::ScenePoint::kProbe:
@@ -348,7 +367,8 @@ bool NativeCommandProcessor::ProcessSceneFrameMarker(const title::SceneMarker& m
         object_motion_->DropFrame();
         object_motion_->Disarm();
         if (const auto* last = scene_frames_->LastView();
-            last && last->session == marker.session && last->frame <= marker.frame && last->frame + 2 >= marker.frame)
+            last && scene_swaps_since_view_ <= 30 && last->session == marker.session &&
+            last->frame <= marker.frame && last->frame + 2 >= marker.frame)
           object_motion_->Arm(last->depth_id, last->origin_x, last->origin_y, last->width, last->height);
       }
       // Reopened at the swap; after it (a late kFrameEnd) the next frame's is open.

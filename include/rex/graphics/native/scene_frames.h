@@ -76,7 +76,8 @@ class SceneFrames {
   // Every marker of the main view: the frame's rectangle and kSceneNoFrameGeneration.
   void NoteFrameMarker(const title::SceneMarker& marker);
   // kPostEnd: the bound colour target holds the frame without the HUD.
-  bool SnapshotHudless(RenderTarget& color, uint32_t guest_width, uint32_t guest_height);
+  // Stretch only for kSceneHudlessStretch: a complete frame before the title's final resize.
+  bool SnapshotHudless(RenderTarget& color, uint32_t guest_width, uint32_t guest_height, bool stretch = false);
   // kFrameEnd: the frame's inputs are complete when its view was retained.
   void EndFrame(uint64_t session, uint64_t frame);
   // In the presenter's refresher at the swap: the ended frame's depth and
@@ -117,8 +118,8 @@ class SceneFrames {
   // At (x, y) of the target (a scene viewport off the origin).
   bool DrawImage(RenderTarget& target, ResolvedTexture& image, VkDescriptorSet set, uint32_t width,
                  uint32_t height, uint32_t color_mask, uint32_t x = 0, uint32_t y = 0);
-  VkRenderPass PresentRenderPass(VkFormat format);
-  VkPipeline PresentPipeline(VkFormat format, uint32_t color_mask);
+  VkRenderPass PresentRenderPass(VkFormat format, VkSampleCountFlagBits samples);
+  VkPipeline PresentPipeline(VkFormat format, uint32_t color_mask, VkSampleCountFlagBits samples);
   // The width x height corner (the view's part of a larger image).
   bool ReadImage(ResolvedTexture& image, std::vector<uint8_t>& bytes, uint32_t width, uint32_t height);
   bool EnsureFrameGenerationPipeline();
@@ -187,6 +188,7 @@ class SceneFrames {
     uint64_t session = 0, frame = 0, lease = 0;
     size_t slot = kSlotCount;
     bool retained = false, hudless = false, no_generation = false, reset = false;
+    bool hudless_stretch = false;  // Complete pre-HUD frame; title permits a full-frame stretch.
     uint16_t rect[4]{};  // Scene in the frame, guest pixels (0: at the origin, 1:1).
   };
   FrameGenerationFrame fg_building_{}, fg_ended_{};
@@ -212,13 +214,15 @@ class SceneFrames {
   std::array<double, 4> fg_frame_clip_{1., 0., 1., 0.}, fg_previous_frame_clip_{1., 0., 1., 0.};
   std::array<float, 4> fg_rect_{};  // The written frame's scene in the frame, output pixels.
   uint64_t fg_written_ = 0, fg_hudless_count_ = 0, fg_skips_ = 0;
+  uint64_t fg_hudless_stretched_ = 0;
+  uint32_t fg_output_width_ = 0, fg_output_height_ = 0;
   const char* fg_skip_reason_ = "none";
   std::map<std::string, uint64_t> fg_skip_reasons_;  // Reason -> count (report).
   std::map<std::string, uint64_t> reset_reasons_;    // History resets by reason (report).
   uint32_t logged_resets_ = 0;                       // The first ones logged with what changed.
   uint64_t fg_implicit_ends_ = 0;  // Frames written at the present before their kFrameEnd.
   VkPipelineLayout present_layout_ = VK_NULL_HANDLE;
-  std::unordered_map<VkFormat, VkRenderPass> present_passes_;
+  std::unordered_map<uint64_t, VkRenderPass> present_passes_;
   std::unordered_map<uint64_t, VkPipeline> present_pipelines_;
   std::unordered_map<const RenderTarget*, VkFramebuffer> present_framebuffers_;
 };

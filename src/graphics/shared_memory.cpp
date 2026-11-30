@@ -1209,13 +1209,15 @@ void SharedMemory::PrepareForTraceDownload() {
     }
   };
   for (uint32_t i = 0; i < num_system_page_flags_; ++i) {
-    uint64_t previously_valid_block = system_page_flags_valid_[i];
     uint64_t gpu_written_block = system_page_flags_valid_and_gpu_written_[i];
     system_page_flags_valid_[i] = gpu_written_block;
     page_invalidated_[i] |= ~gpu_written_block;
 
-    // Fire the watches of the invalidated pages.
-    uint64_t fire_watches_block = previously_valid_block & ~gpu_written_block;
+    // A page may already be invalid for uploads, while a cached texture or
+    // converted index buffer still holds its data. In particular,
+    // clear_memory_page_state cleared the CPU-valid bits at this swap.
+    // Invalidate all CPU-backed cache entries so their reads enter the trace.
+    uint64_t fire_watches_block = ~gpu_written_block;
     uint64_t fire_watches_break_block = ~fire_watches_block;
     while (true) {
       uint32_t block_page;

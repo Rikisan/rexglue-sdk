@@ -894,6 +894,21 @@ class Shader {
   // Bitmaps of all constant registers accessed by the shader.
   const ConstantRegisterMap& constant_register_map() const { return constant_register_map_; }
 
+  // Unlike float_bitmap, these bits are not expanded to all registers when
+  // another operand uses dynamic addressing. Retain direct-read evidence for
+  // native scene camera validation even in shaders with indexed bone matrices.
+  bool ReadsFloatConstantsStatically(uint32_t first, uint32_t count) const {
+    if (first > 256 || count > 256 - first) {
+      return false;
+    }
+    for (uint32_t i = first; i < first + count; ++i) {
+      if (!(static_float_bitmap_[i >> 6] & (uint64_t(1) << (i & 63)))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   // Information about memory export state at each control flow instruction. May
   // be empty if there are no eM# writes.
   const std::vector<ControlFlowMemExportInfo>& cf_memexport_info() const {
@@ -1073,6 +1088,7 @@ class Shader {
   std::vector<VertexBinding> vertex_bindings_;
   std::vector<TextureBinding> texture_bindings_;
   ConstantRegisterMap constant_register_map_ = {};
+  uint64_t static_float_bitmap_[4] = {};
   std::set<uint32_t> label_addresses_;
   // Per instruction address, bit 0 for the vector and bit 1 for the scalar
   // operation (see IsAluVectorResultRoundingSensitive).

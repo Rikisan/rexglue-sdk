@@ -9,9 +9,12 @@ add_executable(unit_tests
     kernel/object_table_test.cpp
     kernel/speaker_config_test.cpp
     kernel/workspace_test.cpp
+    kernel/bug_check_test.cpp
     ppc/reservation_test.cpp
     graphics/gpu_breadcrumbs_test.cpp
     ui/present_rate_limiter_test.cpp
+    ui/deferred_call_test.cpp
+    ui/sdl_fullscreen_mode_test.cpp
     core/async_sink_test.cpp
     core/guest_spinlock_test.cpp
     kernel/xecrypt_sha2_test.cpp
@@ -69,6 +72,7 @@ add_executable(unit_tests
     ppc/fp_fma_test.cpp
     ppc/vec_estimate_test.cpp
     ppc/vector_integer_test.cpp
+    ppc/vector_hotpaths_test.cpp
     ppc/upstream_hardware_cases_test.cpp
     ppc/upstream_multiply_add_test.cpp
     system/guest_path_test.cpp
@@ -80,6 +84,7 @@ add_executable(unit_tests
     system/xex_load_test.cpp
     system/xdbf_test.cpp
     audio/conversion_test.cpp
+    audio/channel_meter_test.cpp
     audio/nop_audio_driver_test.cpp
     audio/xma_packet_test.cpp
     audio/xma_work_test.cpp

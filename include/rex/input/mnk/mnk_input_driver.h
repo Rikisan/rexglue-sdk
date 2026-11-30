@@ -11,6 +11,7 @@
 #pragma once
 
 #include <rex/input/input_driver.h>
+#include <rex/ui/deferred_call.h>
 #include <rex/ui/window.h>
 #include <rex/ui/window_listener.h>
 
@@ -18,6 +19,7 @@
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <unordered_set>
@@ -135,7 +137,8 @@ class MnkInputDriver final : public InputDriver,
 
   // Guest thread to UI thread. The queued flag coalesces the posts.
   std::atomic<bool> mouse_capture_requested_{false};
-  std::atomic<bool> mouse_capture_update_queued_{false};
+  // Published/copied under state_mutex_; canceled on the UI thread at detach.
+  std::optional<rex::ui::DeferredCall> mouse_capture_update_;
 
   std::atomic<bool> has_focus_{true};
 

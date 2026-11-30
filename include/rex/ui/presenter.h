@@ -1059,6 +1059,10 @@ class Presenter {
   // Mailbox ownership is advanced separately from potentially blocking paint.
   void PublishGuestOutput();
   void PaintGuestOutput();
+  // An unconsumed FG frame must reach the consumer before a newer one can
+  // replace it: the newer frame's motion refers to this one. Producer only.
+  void AwaitPendingFrameGenerationOutput();
+  uint64_t frame_generation_mailbox_waits_ = 0, frame_generation_mailbox_timeouts_ = 0;
 
   // Ordered by the Z order, and then by the time of addition.
   // Note: All the iteration logic involving this Z ordering must be the same as

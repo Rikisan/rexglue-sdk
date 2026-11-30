@@ -75,7 +75,8 @@ class WindowSDL final : public Window {
   void PerformClose();
   void DestroySDLWindow();
 
-  void ApplyFullscreenModeNow();
+  // False only when an existing fullscreen mode needs no reapplication.
+  bool ApplyFullscreenModeNow();
   void CenterOnConfiguredDisplay();
   void ApplyCursorVisibilityNow();
   void ApplyTextInputActiveNow();

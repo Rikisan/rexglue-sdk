@@ -47,9 +47,16 @@ The recorded frame stutters: everything it uses is uploaded to the GPU again so 
 lands in the trace. Traces are not compressed; a frame of a large scene can take hundreds
 of megabytes.
 
-Direct3D 12 and Vulkan record everything. Direct3D 11 records without the EDRAM and the
-memory the GPU wrote in earlier frames, so frames that read last frame's render targets
-come out wrong from a Direct3D 11 recording.
+The xenos Direct3D 12 and Vulkan backends record everything. Direct3D 11 records without
+the EDRAM and the memory the GPU wrote in earlier frames, so frames that read last frame's
+render targets come out wrong from a Direct3D 11 recording.
+
+The native renderer records CPU-backed resources and downloads GPU-written shared memory
+at the start of the frame. It does not snapshot its previous-frame EDRAM surfaces, so
+draws that depend on those surfaces may differ in replay. Native recordings made before
+this preparation was added can miss cached textures and vertex/index buffers entirely:
+they may replay black with invalid upload errors, even with exit code 0. Record those
+frames again; their PNGs are not valid references.
 
 A trace starts at a swap, so the frame that ends with the next swap is recorded. Not
 recorded: what guest threads write while the GPU waits on memory, and the predicated
@@ -93,6 +100,26 @@ Traces carry a format version. A build with another version refuses them (exit c
 the log names both versions); record them again.
 
 ## Finding a wrong value in a shader
+
+`tools/gpu_traces/analyze_trace.py` inspects a recording without launching the game:
+
+```
+python tools/gpu_traces/analyze_trace.py D:/traces/frame.xtr --output D:/traces/frame.commands.json
+python tools/gpu_traces/analyze_trace.py D:/traces/frame.xtr --draw 361 --vertex-slots 0,93-95
+```
+
+The JSON includes register state at draw packets, pixel constants, shader identifiers,
+and recorded vertex bytes interpreted as float32. `--vertex-words` limits the dump per
+slot (96 by default); `--vertex-slots all` inspects all 96 fetch slots. It uses sparse
+memory and marks incomplete vertex data as `recorded: false`; missing bytes shown as
+zero are not evidence that the game supplied zeroes. Packed vertex data can look like
+NaN when interpreted as float32. Nonfinite numbers are represented as JSON strings.
+
+This is a partial PM4 inspector: it does not execute shaders, render anything, evaluate
+predicates, or emulate every packet's effects. The report lists unsupported packets.
+Its draw ordinals include copy and predicated packets and differ from
+`trace_replay_draw_limit`. Shader identifiers are shortened SHA-256 values, not the SDK
+hashes used by `dump_shaders` or `shader_bisect_ps_hash`. Keep trace data and reports private.
 
 On Vulkan, the `shader_bisect_*` settings ([graphics-options.md](graphics-options.md), "Debugging") make one pixel shader write a register to its color instead of its result. Replaying the same trace with `shader_bisect_instruction` moved step by step shows in the saved frame where the value goes wrong; `shader_bisect_probe` marks NaN, infinite or large values, which an 8-bit image would hide. The replay's log names the shader and the instruction count.
 

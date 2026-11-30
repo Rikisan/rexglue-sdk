@@ -56,7 +56,9 @@ A profile goes stale as the generated code changes: regenerate it after codegen 
 
 ## Vector estimates (vrsqrtefp / vrefp / vlogefp / vexptefp)
 
-`vrsqrtefp` and `vrefp` return the console's 12-bit table estimates (`rex/ppc/estimates.h`). When all four lanes are normal (positive for `vrsqrtefp`, biased exponent 1..252 for `vrefp`), `vec_estimate` computes them in SSE4.1 for the whole vector (one table read per lane, `pmaddwd` interpolation); any other lane takes the scalar per-lane path. Bit-exact: checked against the scalar code for all 2^32 inputs. Always on, header only (titles rebuild, no regeneration). Under `__AVX2__` the table reads use a gather; `REX_PPC_NO_GATHER` turns that off.
+`vrsqrtefp` and `vrefp` return the console's 12-bit table estimates (`rex/ppc/estimates.h`). When all four lanes are normal (positive for `vrsqrtefp`, biased exponent 1..252 for `vrefp`), `vec_estimate` computes them in SSE4.1 for the whole vector (`pmaddwd` interpolation); any other lane takes the scalar per-lane path. The original path was checked against the scalar code for all 2^32 inputs. Header only (titles rebuild, no regeneration).
+
+Revised 0839 retains these table reads: scalar extraction on baseline x86, gather on AVX2 unless `REX_PPC_NO_GATHER` selects scalar extraction. Its initial byte-plane shuffle experiment was removed after the Fuse profile and static machine-code audit showed added instructions and Win64 register saves. Lookup tests cover all 32^4 index combinations, with opt-in full-input sweeps; execution of the revised C++ tests remains pending (see `memory/xenia_reports/2026-11-29-vector-hotpaths.md`).
 
 `vlogefp` (all lanes positive normals) and `vexptefp` (all lanes below 128 in magnitude with a result of at least 2^-126) take the same kind of whole-vector path: table reads per lane, the exponent and the fixed-point input in integer SSE (a variable shift as a multiply's high half), no host floating-point flag raised. Also checked for all 2^32 inputs, on x86-64-v2 and v3.
 
@@ -69,6 +71,17 @@ In Fuse, whose hottest vector job kernel runs four `vrsqrtefp` and four `vrefp` 
 ## Vector integer instructions without a lane loop
 
 `vsubsws`, `vpkuhus` / `vpkuhus128`, `vpkuwus` / `vpkuwus128`, `vrlw` / `vrlw128`, `vsrw` / `vsrw128` and `vsraw` / `vsraw128` used to be generated as one statement per lane (4 to 16). They are now one SSE helper each (`rex::ppc::simde_mm_subs_epi32`, `simde_mm_packus_epu16` / `_epu32`, `simde_mm_rolv_epi32`, simde's `srlv` / `srav`, native only under AVX2, as `vslw` already was), with the same results (unit tests against scalar references, PPC asm tests). Titles regenerate to get it. As before, none of them sets VSCR[SAT].
+
+## Exact vector multiply-add, dot products and D3D field clamps
+
+Revised 0839 retains the existing `vec_madd` / `vec_nmsub` NaN and +-FLT_MIN classifier. Its integer-only experiment was removed after Clang lowered it to a longer result-dependent comparison sequence. NaN priority and the tiny-before-rounding correction remain unchanged. Independent bit-classification checks cover the retained path.
+
+The retained optimizations keep console arithmetic and exceptional-result paths:
+
+- The finite `vmsum3fp128` / `vmsum4fp128` path normalizes its bounded fixed-point sum through an exact integer-to-double conversion. It still truncates the mantissa, preserves one's-complement sign handling and the special console overflow results. The reference path keeps the old integer normalization.
+- `vpkd3d128` D3DCOLOR, NORMSHORT2/4 and NORMPACKED32/64 clamp their fields with integer SIMD. NaN field values, sticky VSCR[SAT], the two-field format's inactive lanes, destination masks and source/destination aliasing are preserved. FLOAT16_2/4 are unchanged.
+
+The dot-product change and restored estimate/classifier paths require title rebuilds. The field clamps also change generated code: rebuild the SDK code generator and regenerate titles (delete `generated/default/codegen.build.stamp`), then rebuild them. No cache-format, plugin ABI or runtime-setting change. Correctness tests and qualification status are in the 0839 report; an overall FPS gain remains unqualified.
 
 ## Vector registers as locals in leaf functions
 

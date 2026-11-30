@@ -13,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <string>
 
 #include <rex/assert.h>
 #include <rex/audio/conversion.h>
@@ -33,7 +34,30 @@ REXCVAR_DEFINE_DOUBLE(audio_stereo_fold_gain_db, 0.0, "Audio",
                       "(default). Stereo devices only; -12 to +12")
     .range(-12.0, 12.0);
 
+REXCVAR_DEFINE_BOOL(audio_channel_meter_log, false, "Audio",
+                    "Log guest 5.1 and actual converted output RMS/peak dBFS about every 100 ms, "
+                    "after gain and limiting, before audio_mute. Diagnostics only; default off");
+
 namespace rex::audio::sdl {
+
+namespace {
+void LogChannelMeter(const ChannelMeter& meter, uint32_t frequency, bool muted) {
+  std::string guest_rms, guest_peak, output_rms, output_peak;
+  for (size_t channel = 0; channel < size_t(6 + meter.output_channels()); ++channel) {
+    auto& rms = channel < 6 ? guest_rms : output_rms;
+    auto& peak = channel < 6 ? guest_peak : output_peak;
+    rms += fmt::format("{}{:5.1f}", rms.empty() ? "" : " ",
+                       ChannelMeter::RmsDb(meter.mean_square(channel)));
+    peak += fmt::format("{}{:5.1f}", peak.empty() ? "" : " ",
+                        ChannelMeter::PeakDb(meter.peak(channel)));
+  }
+  REXAPU_INFO(
+      "audio_meter: {:.2f} ms | guest FL FR FC LFE BL BR: RMS [{}], peak [{}] dBFS | "
+      "output {} ch: RMS [{}], peak [{}] dBFS (before mute; audio_mute {})",
+      double(meter.samples()) * 1000.0 / frequency, guest_rms, guest_peak, meter.output_channels(),
+      output_rms, output_peak, muted);
+}
+}  // namespace
 
 SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore)
     : AudioDriver(memory), semaphore_(semaphore) {}
@@ -187,6 +211,11 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
   const float gain = GetOutputGain();
   const double fold_gain_db = std::clamp(REXCVAR_GET(audio_stereo_fold_gain_db), -12.0, 12.0);
   const float fold_gain = static_cast<float>(std::pow(10.0, fold_gain_db / 20.0));
+  const bool meter_enabled = REXCVAR_GET(audio_channel_meter_log);
+  if (meter_enabled != driver->channel_meter_enabled_) {
+    driver->channel_meter_.Reset();
+    driver->channel_meter_enabled_ = meter_enabled;
+  }
   while (additional_amount > 0) {
     static uint32_t sdl_callback_count = 0;
     std::unique_lock<std::mutex> guard(driver->frames_mutex_);
@@ -204,9 +233,8 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
     } else {
       auto buffer = driver->frames_queued_.front();
       driver->frames_queued_.pop();
-      if (REXCVAR_GET(audio_mute)) {
-        std::memset(data, 0, len);
-      } else {
+      const bool muted = REXCVAR_GET(audio_mute);
+      if (!muted || meter_enabled) {
         switch (driver->sdl_device_channels_) {
           case 2:
             if (fold_gain_db != 0.0) {
@@ -226,6 +254,16 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
             break;
         }
       }
+      if (meter_enabled &&
+          driver->channel_meter_.AddFrame(std::span(buffer, frame_samples_),
+                                          std::span(data, sample_count),
+                                          driver->sdl_device_channels_) &&
+          driver->channel_meter_.samples() >= frame_frequency_ / 10) {
+        LogChannelMeter(driver->channel_meter_, frame_frequency_, muted);
+        driver->channel_meter_.Reset();
+      }
+      if (muted)
+        std::memset(data, 0, len);
       if (!SDL_PutAudioStreamData(stream, data, len)) {
         REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
         driver->frames_unused_.push(buffer);

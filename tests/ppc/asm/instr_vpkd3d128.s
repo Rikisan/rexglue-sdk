@@ -427,3 +427,51 @@ test_vpkd3d128_sat_kept_by_later_op:
   mfvscr v10
   blr
   #_ REGISTER_OUT v10 [00000000, 00000000, 00000000, 00010001]
+
+# SIMD clamping must snapshot VA before any partial write to VD when VA=VD.
+test_vpkd3d128_color_alias:
+  #_ REGISTER_IN v3 [40400001, 40400002, 40400003, 40400004]
+  # vpkd3d128 v3, v3, 0, 2, 1
+  .long 0x18621E50
+  blr
+  #_ REGISTER_OUT v3 [40400001, 00000000, 04010203, 40400004]
+
+test_vpkd3d128_short2_alias:
+  #_ REGISTER_IN v3 [40400001, 403FFFFE, 40400003, 40400004]
+  # vpkd3d128 v3, v3, 1, 1, 3
+  .long 0x18651ED0
+  blr
+  #_ REGISTER_OUT v3 [0001FFFE, 403FFFFE, 40400003, 40400004]
+
+test_vpkd3d128_short4_alias:
+  #_ REGISTER_IN v3 [40400001, 403FFFFE, 40400003, 403FFFFC]
+  # vpkd3d128 v3, v3, 4, 2, 0
+  .long 0x18721E10
+  blr
+  #_ REGISTER_OUT v3 [40400001, 403FFFFE, 0001FFFE, 0003FFFC]
+
+test_vpkd3d128_packed32_alias:
+  #_ REGISTER_IN v3 [40400001, 40400002, 40400003, 40400001]
+  # vpkd3d128 v3, v3, 2, 1, 2
+  .long 0x18691E90
+  blr
+  #_ REGISTER_OUT v3 [40400001, 40300801, 40400003, 40400001]
+
+test_vpkd3d128_packed64_alias:
+  #_ REGISTER_IN v3 [40400001, 40400002, 40400003, 40400001]
+  # vpkd3d128 v3, v3, 6, 2, 0
+  .long 0x187A1E10
+  blr
+  #_ REGISTER_OUT v3 [40400001, 40400002, 10000300, 00200001]
+
+test_vpkd3d128_color_mask3_shift3_sat:
+  #_ REGISTER_IN v3 [40400100, 40400001, 40400002, 40400003]
+  #_ REGISTER_IN v4 [AAAAAAAA, BBBBBBBB, CCCCCCCC, DDDDDDDD]
+  #_ REGISTER_IN v9 [00000000, 00000000, 00000000, 00010000]
+  mtvscr v9
+  # vpkd3d128 v4, v3, 0, 3, 3 (only clear host word zero, still set SAT)
+  .long 0x18831ED0
+  mfvscr v10
+  blr
+  #_ REGISTER_OUT v4 [AAAAAAAA, BBBBBBBB, CCCCCCCC, 00000000]
+  #_ REGISTER_OUT v10 [00000000, 00000000, 00000000, 00010001]

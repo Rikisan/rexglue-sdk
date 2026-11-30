@@ -16,6 +16,7 @@
 #include <stack>
 
 #include <rex/audio/audio_driver.h>
+#include <rex/audio/channel_meter.h>
 #include <rex/thread.h>
 
 #include <SDL3/SDL.h>
@@ -49,6 +50,8 @@ class SDLAudioDriver : public AudioDriver {
   std::queue<float*> frames_queued_ = {};
   std::stack<float*> frames_unused_ = {};
   std::mutex frames_mutex_ = {};
+  ChannelMeter channel_meter_;
+  bool channel_meter_enabled_ = false;
 };
 
 }  // namespace rex::audio::sdl

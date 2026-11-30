@@ -16,7 +16,7 @@ Reference producer: PerfectDarkZeroRecomp `src/render/engine/scene_probe.cpp`.
 | Sends simulated `delta_time`, history resets (cuts, teleports, control changes) | Applies Halton jitter to scene draws only; motion excludes jitter; object motion from the scene draws themselves |
 | Picks `locked_distance` (first-person weapon), `kLockedVolume` (followed third-person character), `kSceneAutoOpaque` | Camera motion from depth, sky/far and camera-locked classes (distance or volume), reactive mask from the opaque snapshot |
 
-## Markers (protocol 4, opcode 0x66, 64 words; 3 still accepted)
+## Markers (protocol 5, opcode 0x66, 64 words; 3 and 4 still accepted)
 
 | Point | When | SDK action |
 |---|---|---|
@@ -32,15 +32,30 @@ backend skipped (`view-last-draw`, e.g. its pipeline still building) costs no vi
 the view needs a recorded draw of this frame with the same targets, not that draw's shader. Refusals by reason:
 `frame-consumer.json` `reject_reasons`.
 
+A `kView` without `kSceneCamera` explicitly cancels the active view, jitter, object-motion
+capture and scene scaling (for example on entering an unsupported split-screen view).
+Use `kProbe` for diagnostics that should leave the active view in place.
+
 The scene viewport may sit anywhere in its target on whole pixels (letterboxed scenes); the
 marker's `width`/`height` are its size, the SDK takes its origin from the verified draw.
 
 Camera block: `view` 3x4, `projection` 4x4, `view_projection` 4x4; row-major, column vectors,
 Direct3D clip (z/w in [0,1]). Frames must be consecutive; a gap resets history.
+The four `camera_register` constants may contain the rows or columns of `view_projection`;
+either layout must match bit for bit. The active VS must read all four constants directly.
+Indexed reads elsewhere (such as bone matrices) are allowed, but do not count as evidence
+of a direct camera read. The normal translator binding map is unchanged.
 
 Protocol 4 (any marker of a frame): `frame_x/y/width/height` (words 18-19) where the scene viewport
 appears in the front buffer, guest pixels (0: at the origin 1:1); flag `kSceneNoFrameGeneration` (16):
 no generated frame before this one. A producer checks `GetTitleSceneProtocolVersion() >= ` its own.
+
+Protocol 5: `kSceneHudlessStretch` (32), valid only on `kPostEnd`, declares that the bound
+target contains the complete frame without the HUD before the title's final full-frame
+resize. It permits bilinear resizing to the swap dimensions for frame generation. Do not
+set it for a crop, scene-only target or a composition that still needs other passes.
+Without the flag, the HUDless image must match both guest and host output dimensions.
+Versions 3 and 4 cannot use the flag; unknown flags and its use on other points are rejected.
 
 ## Porting a title
 
@@ -135,6 +150,10 @@ Report: `frame-consumer.json` `upscaler` / `upscaled` / `upscaler_skips`; one li
 `logs/upscaler.log` (version and GPU, or why not), shown by the launcher. Launcher rows: `docs/launcher.md`
 (the title lists them in `[common] enable`).
 
+MSAA scene targets are supported: provider inputs are resolved, and the output render pass
+and pipeline match the destination sample count. The RGB write mask and attachment LOAD
+preserve the title's destination alpha per sample. The HUDless snapshot also resolves MSAA.
+
 **Real upscale** (`native_scene_upscale`, default off; needs a resolution scale above 1 and an active
 upscaler; off = native-resolution AA). `native_temporal_upscaler` alone turns `native_scene_frames` on.
 The scene interval opens at the SDK's swap while views arrive (within 30 swaps of the last
@@ -162,6 +181,18 @@ are. Real frames are held at ~half the display's refresh rate (detected). Diagno
 `native_frame_generation_debug` 1-4 (4: inputs over the hudless frame: the rectangle must fit).
 Report: `frame-consumer.json` `frame_generation`; log every 10 s (real / shown FPS);
 `logs/frame_generation.log` for the launcher.
+
+Before replacing a ready frame with valid generation inputs, the producer waits for the
+presenter to acquire it: the next frame's motion may refer to that frame. It retries paint
+requests and allows recovery after a 100 ms deadline, without waiting from the UI thread
+or when painting is disabled or the window is detached. A paint call itself may block;
+100 ms is a loop deadline, not a hard bound on the entire refresh. This changes producer
+pacing when the consumer falls behind. Logs report mailbox waits and timeouts.
+`frame_generation` reports include HUDless guest/host sizes, output size and stretch count;
+the scene report also includes `previous_jitter` and `meters_per_unit`.
+
+Protocol compatibility does not provide C++ binary compatibility: the new Shader and
+Presenter members require rebuilding the runtime, GPU plugins and title together.
 
 NVIDIA DLSS Frame Generation (`dlss`, GeForce RTX 40 and newer; `vulkan_dlss_frame_generation.cpp`): the same inputs
 plus the camera (`FrameGenerationInputs`: `view_to_clip`, `clip_to_previous_clip` in float64, the scene moved into the

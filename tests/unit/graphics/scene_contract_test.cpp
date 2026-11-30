@@ -1,6 +1,6 @@
 /**
  * @file        graphics/scene_contract_test.cpp
- * @brief       Title scene contract (protocol 4) codec and scene history math
+ * @brief       Title scene contract codec and scene history math
  *
  * @copyright   Copyright (c) 2026 ReXGlue fork contributors
  *              All rights reserved.
@@ -24,6 +24,21 @@
 
 namespace title = rex::graphics::title;
 namespace scene = rex::graphics::native::scene;
+
+TEST_CASE("Camera proof accepts exact rows or columns and rejects stale registers", "[graphics][scene]") {
+  scene::Matrix pv{};
+  std::array<uint32_t, 16> rows{}, columns{};
+  for (size_t y = 0; y < 4; ++y) for (size_t x = 0; x < 4; ++x) {
+    pv[y * 4 + x] = float(1 + y * 4 + x);
+    rows[y * 4 + x] = std::bit_cast<uint32_t>(pv[y * 4 + x]);
+    columns[x * 4 + y] = rows[y * 4 + x];
+  }
+  CHECK(scene::CameraRegistersMatch(rows, pv));
+  CHECK(scene::CameraRegistersMatch(columns, pv));
+  columns[7] ^= 1;
+  CHECK_FALSE(scene::CameraRegistersMatch(columns, pv));
+  CHECK_FALSE(scene::CameraRegistersMatch(std::span<const uint32_t>(rows).first(15), pv));
+}
 
 namespace {
 // Direct3D left-handed perspective, z/w 0 at near (or at far when reversed).
@@ -84,7 +99,8 @@ TEST_CASE("Scene protocol 4 frame rectangle and no-generation flag", "[graphics]
   marker.point = title::ScenePoint::kPostEnd; marker.frame = 9; marker.session = 3;
   marker.flags = title::kSceneNoFrameGeneration; marker.width = 1280; marker.height = 720;
   marker.frame_x = 32; marker.frame_y = 40; marker.frame_width = 1216; marker.frame_height = 640;
-  REQUIRE(title::DecodeScene(title::EncodeScene(marker), decoded));
+  auto words = title::EncodeScene(marker); words[0] = 4;
+  REQUIRE(title::DecodeScene(words, decoded));
   CHECK(decoded.flags == title::kSceneNoFrameGeneration);
   CHECK(decoded.frame_x == 32);
   CHECK(decoded.frame_y == 40);
@@ -98,6 +114,7 @@ TEST_CASE("Scene protocol 4 locked volume", "[graphics][scene]") {
   marker.width = 1216; marker.height = 640;
   marker.locked_box = {-50.f, -180.f, -400.f, 120.f, 30.f, -250.f};
   auto words = title::EncodeScene(marker);
+  words[0] = 4;
   REQUIRE(title::DecodeScene(words, decoded));
   CHECK(decoded.point == title::ScenePoint::kLockedVolume);
   CHECK(decoded.locked_box == marker.locked_box);
@@ -105,6 +122,31 @@ TEST_CASE("Scene protocol 4 locked volume", "[graphics][scene]") {
   CHECK_FALSE(title::DecodeScene(bad, decoded));
   bad = words; bad[0] = 3;  // Not in protocol 3.
   CHECK_FALSE(title::DecodeScene(bad, decoded));
+}
+
+TEST_CASE("HUDless stretch requires explicit protocol 5 post-end authorization", "[graphics][scene]") {
+  title::SceneMarker marker, decoded;
+  marker.point = title::ScenePoint::kPostEnd; marker.frame = 12; marker.session = 8;
+  marker.flags = title::kSceneHudlessStretch | title::kSceneCapture;
+  marker.width = 1040; marker.height = 608;
+  const auto words = title::EncodeScene(marker);
+  REQUIRE(words[0] == 5);
+  REQUIRE(title::DecodeScene(words, decoded));
+  CHECK((decoded.flags & title::kSceneHudlessStretch) != 0);
+  CHECK(decoded.width == 1040);
+  CHECK(decoded.height == 608);
+  for (uint32_t version : {3u, 4u}) {
+    auto legacy = words; legacy[0] = version;
+    CHECK_FALSE(title::DecodeScene(legacy, decoded));
+    legacy[6] &= ~title::kSceneHudlessStretch;
+    CHECK(title::DecodeScene(legacy, decoded));
+  }
+  for (uint32_t point : {1u, 2u, 4u, 5u, 6u, 7u}) {
+    auto wrong_point = words; wrong_point[1] = point;
+    CHECK_FALSE(title::DecodeScene(wrong_point, decoded));
+  }
+  auto unknown = words; unknown[6] |= 64;
+  CHECK_FALSE(title::DecodeScene(unknown, decoded));
 }
 
 TEST_CASE("Pixel to view space inverts the view's mapping", "[graphics][scene]") {

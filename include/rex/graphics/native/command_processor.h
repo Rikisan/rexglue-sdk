@@ -74,6 +74,7 @@ class NativeCommandProcessor : public NullCommandProcessor {
  protected:
   bool SetupContext() override;
   void ShutdownContext() override;
+  void InitializeTrace() override;
 
   Shader* LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
                      const uint32_t* host_address, uint32_t dword_count) override;

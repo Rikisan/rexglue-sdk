@@ -27,6 +27,7 @@
 #include <rex/platform.h>
 #include <rex/ui/flags.h>
 #include <rex/ui/sdl_virtual_key.h>
+#include <rex/ui/sdl_fullscreen_mode.h>
 
 #if REX_PLATFORM_WIN32
 #include <rex/ui/surface_win.h>
@@ -255,7 +256,8 @@ void WindowSDL::ApplyNewFullscreen() {
   if (!sdl_window_) {
     return;
   }
-  ApplyFullscreenModeNow();
+  if (!ApplyFullscreenModeNow())
+    return;
   SDL_SetWindowFullscreen(sdl_window_, IsFullscreen());
 }
 
@@ -309,13 +311,26 @@ void WindowSDL::CenterOnConfiguredDisplay() {
   SDL_free(displays);
 }
 
-void WindowSDL::ApplyFullscreenModeNow() {
+bool WindowSDL::ApplyFullscreenModeNow() {
   if (!sdl_window_) {
-    return;
+    return true;
   }
+  auto apply = [&](const SDL_DisplayMode* mode) {
+    if (detail::FullscreenModeUnchanged(
+            (SDL_GetWindowFlags(sdl_window_) & SDL_WINDOW_FULLSCREEN) != 0, IsFullscreen(),
+            SDL_GetWindowFullscreenMode(sdl_window_), mode)) {
+      return false;
+    }
+    if (!SDL_SetWindowFullscreenMode(sdl_window_, mode)) {
+      REXLOG_WARN("SDL_SetWindowFullscreenMode failed: {}", SDL_GetError());
+    } else if (mode) {
+      REXLOG_INFO("Exclusive fullscreen mode {}x{} @ {:.3g}Hz on display {}", mode->w, mode->h,
+                  mode->refresh_rate, uint32_t(mode->displayID));
+    }
+    return true;
+  };
   if (!REXCVAR_GET(fullscreen_exclusive)) {
-    SDL_SetWindowFullscreenMode(sdl_window_, nullptr);
-    return;
+    return apply(nullptr);
   }
 
   const SDL_DisplayID display = SDL_GetDisplayForWindow(sdl_window_);
@@ -326,8 +341,7 @@ void WindowSDL::ApplyFullscreenModeNow() {
     const SDL_DisplayMode* desktop = SDL_GetDesktopDisplayMode(display);
     if (!desktop) {
       REXLOG_WARN("No desktop mode for display {}: staying borderless", uint32_t(display));
-      SDL_SetWindowFullscreenMode(sdl_window_, nullptr);
-      return;
+      return apply(nullptr);
     }
     width = desktop->w;
     height = desktop->h;
@@ -338,19 +352,13 @@ void WindowSDL::ApplyFullscreenModeNow() {
   if (!SDL_GetClosestFullscreenDisplayMode(display, width, height, refresh_rate, true, &mode)) {
     REXLOG_WARN("Display {} has no mode near {}x{}: staying borderless", uint32_t(display), width,
                 height);
-    SDL_SetWindowFullscreenMode(sdl_window_, nullptr);
-    return;
+    return apply(nullptr);
   }
   if (refresh_rate > 0.0f && std::abs(mode.refresh_rate - refresh_rate) > 0.5f) {
     REXLOG_WARN("Display {} has no {:.3g}Hz mode at {}x{}: using {:.3g}Hz", uint32_t(display),
                 refresh_rate, mode.w, mode.h, mode.refresh_rate);
   }
-  if (!SDL_SetWindowFullscreenMode(sdl_window_, &mode)) {
-    REXLOG_WARN("SDL_SetWindowFullscreenMode({}x{}) failed: {}", mode.w, mode.h, SDL_GetError());
-    return;
-  }
-  REXLOG_INFO("Exclusive fullscreen mode {}x{} @ {:.3g}Hz on display {}", mode.w, mode.h,
-              mode.refresh_rate, uint32_t(display));
+  return apply(&mode);
 }
 
 double WindowSDL::GetDisplayRefreshRate() const {

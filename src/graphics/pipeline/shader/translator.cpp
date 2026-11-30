@@ -546,6 +546,8 @@ void Shader::GatherOperandInformation(const InstructionOperand& operand) {
         // indexed.
         constant_register_map_.float_bitmap[operand.storage_index >> 6] |=
             uint64_t(1) << (operand.storage_index & 63);
+        static_float_bitmap_[operand.storage_index >> 6] |=
+            uint64_t(1) << (operand.storage_index & 63);
       } else {
         constant_register_map_.float_dynamic_addressing = true;
       }

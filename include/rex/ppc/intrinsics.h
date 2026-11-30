@@ -1490,6 +1490,39 @@ inline uint32_t Finish(int64_t sum, bool majority_negative, int32_t lowest) {
   return sign | (static_cast<uint32_t>(exponent + 127) << 23) | (top & 0x7FFFFFu);
 }
 
+// Finite's four aligned terms are each below 2^30 in magnitude; complements
+// add at most one per minority term. Thus |sum| < 2^33, well within double's
+// 53-bit exact integer range. Its exponent and top fraction bits replace the
+// bit-width scan and variable normalization shifts, with no FP rounding.
+// Reference deliberately retains the integer Finish above as an independent
+// oracle, including for denormal operands with VSCR[NJ] clear.
+inline uint32_t FinishFinite(int64_t sum, bool majority_negative, int32_t lowest) {
+  const int64_t flip = sum >> 63;
+  const uint32_t sign =
+      (majority_negative ? 0x80000000u : 0u) ^ (static_cast<uint32_t>(flip) & 0x80000000u);
+  // This is one's complement, as in Finish, not abs(sum).
+  const int64_t magnitude = sum ^ flip;
+  if (magnitude == 0) {
+    return 0;
+  }
+  const uint64_t normalized = std::bit_cast<uint64_t>(static_cast<double>(magnitude));
+  const int32_t exponent = lowest + static_cast<int32_t>(normalized >> 52) - 1023;
+  const uint32_t fraction = static_cast<uint32_t>(normalized >> 29) & 0x7FFFFFu;
+  if (static_cast<uint32_t>(exponent + 126) < 254u) [[likely]] {
+    return sign | (static_cast<uint32_t>(exponent + 127) << 23) | fraction;
+  }
+  if (exponent < -127) {
+    return sign;
+  }
+  if (exponent == -127) {
+    return sign | fraction;
+  }
+  if (exponent > 128) {
+    return sign | 0x7FC00000u;
+  }
+  return sign | (static_cast<uint32_t>(exponent + 127) << 23) | fraction;
+}
+
 // Any operands, in guest order (element i is host lane 3 - i).
 template <uint32_t Terms>
 inline uint32_t Reference(const std::array<uint32_t, 4>& a, const std::array<uint32_t, 4>& b,
@@ -1608,7 +1641,7 @@ inline uint32_t Finite(simde__m128i words_a, simde__m128i words_b, simde__m128i 
   const simde__m128i pair =
       simde_mm_add_epi64(simde_mm_cvtepi32_epi64(terms), simde_mm_cvtepi32_epi64(upper(terms)));
   const int64_t total = simde_mm_cvtsi128_si64(pair) + simde_mm_extract_epi64(pair, 1);
-  return Finish(total, majority, lowest);
+  return FinishFinite(total, majority, lowest);
 }
 
 template <uint32_t Terms>
@@ -1684,6 +1717,30 @@ inline simde__m128 vec_msum4(simde__m128 a, simde__m128 b, bool flush = true) {
     return hi;
   }
   return bits;
+}
+
+// Four fields at once. Bounds are positive floats in [2, 4), so signed integer
+// ordering is the float ordering for positive inputs, and every negative input
+// is below the lower bound. Exclude both signs of NaN from SAT before replacing
+// them by the format's NaN field. ActiveMask selects fields, not destination
+// writes: NORMSHORT2 has only x/y (host lanes 3/2), regardless of its write mask.
+template <uint32_t Lo, uint32_t Hi, uint32_t Nan, uint32_t WLo = Lo, uint32_t WHi = Hi,
+          uint32_t WNan = Nan, uint32_t ActiveMask = 0xF>
+inline simde__m128i vec_pack_d3d_fields(simde__m128i bits, uint8_t& sat) {
+  static_assert(0x40000000u <= Lo && Lo <= Hi && Hi < 0x40800000u);
+  static_assert(0x40000000u <= WLo && WLo <= WHi && WHi < 0x40800000u);
+  static_assert((ActiveMask & ~0xFu) == 0);
+  const simde__m128i lo = simde_mm_setr_epi32(WLo, Lo, Lo, Lo);
+  const simde__m128i hi = simde_mm_setr_epi32(WHi, Hi, Hi, Hi);
+  const simde__m128i magnitude = simde_mm_and_si128(bits, simde_mm_set1_epi32(0x7FFFFFFF));
+  const simde__m128i nan = simde_mm_cmpgt_epi32(magnitude, simde_mm_set1_epi32(0x7F800000));
+  const simde__m128i outside = simde_mm_andnot_si128(
+      nan, simde_mm_or_si128(simde_mm_cmpgt_epi32(lo, bits), simde_mm_cmpgt_epi32(bits, hi)));
+  if (simde_mm_movemask_ps(simde_mm_castsi128_ps(outside)) & ActiveMask) {
+    sat = 1;
+  }
+  const simde__m128i clamped = simde_mm_min_epi32(simde_mm_max_epi32(bits, lo), hi);
+  return simde_mm_blendv_epi8(clamped, simde_mm_setr_epi32(WNan, Nan, Nan, Nan), nan);
 }
 
 }  // namespace rex::ppc

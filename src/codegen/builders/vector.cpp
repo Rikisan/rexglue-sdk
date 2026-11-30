@@ -1122,9 +1122,19 @@ bool build_vpkswus(BuilderContext& ctx) {
 }
 
 bool build_vpkd3d128(BuilderContext& ctx) {
-  // TODO(tomc): vectorize
   // NOTE: handling vector reversal here too
   ctx.emit_set_flush_mode(true);
+  // Snapshot all fields before destination writes (VA may equal VD). The
+  // helper also observes fields the destination mask does not write for SAT.
+  const auto fields = [&](uint32_t lo, uint32_t hi, uint32_t nan, uint32_t w_lo, uint32_t w_hi,
+                          uint32_t w_nan, uint32_t active = 0xF) {
+    ctx.println(
+        "\tsimde_mm_store_si128((simde__m128i*){}.u32, "
+        "rex::ppc::vec_pack_d3d_fields<0x{:08X}u, 0x{:08X}u, 0x{:08X}u, "
+        "0x{:08X}u, 0x{:08X}u, 0x{:08X}u, 0x{:X}u>("
+        "simde_mm_load_si128((const simde__m128i*){}.u32), ctx.vscr_sat));",
+        ctx.v_temp(), lo, hi, nan, w_lo, w_hi, w_nan, active, ctx.v(ctx.insn.operands[1]));
+  };
   switch (ctx.insn.operands[2]) {
     case 0:  // D3D color
     {
@@ -1133,12 +1143,9 @@ bool build_vpkd3d128(BuilderContext& ctx) {
 
       // Pack the 4 floats to D3DCOLOR: 0 to 255 each (a NaN as 0), SAT for a
       // lane outside.
+      fields(0x40400000u, 0x404000FFu, 0x40400000u, 0x40400000u, 0x404000FFu, 0x40400000u);
       for (size_t i = 0; i < 4; i++) {
         constexpr size_t indices[] = {3, 0, 1, 2};
-        ctx.println(
-            "\t{}.u32[{}] = rex::ppc::pack_d3d_field({}.u32[{}], 0x40400000u, 0x404000FFu, "
-            "0x40400000u, ctx.vscr_sat);",
-            ctx.v_temp(), i, ctx.v(ctx.insn.operands[1]), i);
         ctx.println("\t{}.u32 {}= ({}.u32[{}] & 0xFF) << {};", ctx.temp(), i == 0 ? "" : "|",
                     ctx.v_temp(), i, indices[i] * 8);
       }
@@ -1169,13 +1176,8 @@ bool build_vpkd3d128(BuilderContext& ctx) {
       // a NaN packs as 0x8000 and z and w have no field (no SAT from them).
       // NOTE: Guest element 0 is at array index 3, element 1 is at index 2 (reversed for host)
       // Element 0 (index 3) goes to HIGH word, element 1 (index 2) goes to LOW word
-      for (size_t i = 0; i < 2; i++) {
-        ctx.println(
-            "\t{}.u32[{}] = rex::ppc::pack_d3d_field({}.u32[{}], 0x403F8001u, 0x40407FFFu, "
-            "0x403F8000u, ctx.vscr_sat);",
-            ctx.v_temp(), i, ctx.v(ctx.insn.operands[1]), 3 - i);
-      }
-      ctx.println("\t{0}.u32[0] = (({0}.u32[0] & 0xFFFF) << 16) | ({0}.u32[1] & 0xFFFF);",
+      fields(0x403F8001u, 0x40407FFFu, 0x403F8000u, 0x403F8001u, 0x40407FFFu, 0x403F8000u, 0xC);
+      ctx.println("\t{0}.u32[0] = (({0}.u32[3] & 0xFFFF) << 16) | ({0}.u32[2] & 0xFFFF);",
                   ctx.v_temp());
       ctx.println("\t{}.u32[{}] = {}.u32[0];", ctx.v(ctx.insn.operands[0]), ctx.insn.operands[4],
                   ctx.v_temp());
@@ -1187,14 +1189,7 @@ bool build_vpkd3d128(BuilderContext& ctx) {
       // x, y, z: -511 to 511 (a NaN as 0x200), w: 0 to 3 (a NaN as 0); SAT for any lane
       // outside. Guest element 0 (x) is at host index 3, element 3 (w) at index 0.
       constexpr uint32_t kShift[] = {30, 20, 10, 0};
-      for (size_t i = 0; i < 4; i++) {
-        const bool w = i == 0;
-        ctx.println(
-            "\t{}.u32[{}] = rex::ppc::pack_d3d_field({}.u32[{}], 0x{:08X}u, 0x{:08X}u, "
-            "0x{:08X}u, ctx.vscr_sat);",
-            ctx.v_temp(), i, ctx.v(ctx.insn.operands[1]), i, w ? 0x40400000u : 0x403FFE01u,
-            w ? 0x40400003u : 0x404001FFu, w ? 0x40400000u : 0x403FFE00u);
-      }
+      fields(0x403FFE01u, 0x404001FFu, 0x403FFE00u, 0x40400000u, 0x40400003u, 0x40400000u);
       ctx.println("\t{}.u32 = 0;", ctx.temp());
       for (size_t i = 0; i < 4; i++) {
         ctx.println("\t{}.u32 |= ({}.u32[{}] & 0x{:X}) << {};", ctx.temp(), ctx.v_temp(), i,
@@ -1240,12 +1235,7 @@ bool build_vpkd3d128(BuilderContext& ctx) {
       // Output u16 index = (3-i) + 2*shift for element i
       // -32767 to 32767 each (a NaN as 0x8000), SAT for any lane outside. All four
       // fields are taken before the destination is written (it may be the source).
-      for (size_t i = 0; i < 4; i++) {
-        ctx.println(
-            "\t{}.u32[{}] = rex::ppc::pack_d3d_field({}.u32[{}], 0x403F8001u, 0x40407FFFu, "
-            "0x403F8000u, ctx.vscr_sat);",
-            ctx.v_temp(), i, ctx.v(ctx.insn.operands[1]), i);
-      }
+      fields(0x403F8001u, 0x40407FFFu, 0x403F8000u, 0x403F8001u, 0x40407FFFu, 0x403F8000u);
       for (size_t i = 0; i < 4; i++) {
         size_t srcIdx = 3 - i;  // Guest element i is at host array index 3-i
         size_t dstIdx = (3 - i) + (2 * ctx.insn.operands[4]);  // Output also reversed
@@ -1293,14 +1283,7 @@ bool build_vpkd3d128(BuilderContext& ctx) {
       // -524287 to 524287 (a NaN as 0x80000), w: 0 to 15 (a NaN as 0); SAT for
       // any lane outside. Guest element 0 (x) is at host index 3.
       constexpr uint32_t kShift[] = {60, 40, 20, 0};
-      for (size_t i = 0; i < 4; i++) {
-        const bool w = i == 0;
-        ctx.println(
-            "\t{}.u32[{}] = rex::ppc::pack_d3d_field({}.u32[{}], 0x{:08X}u, 0x{:08X}u, "
-            "0x{:08X}u, ctx.vscr_sat);",
-            ctx.v_temp(), i, ctx.v(ctx.insn.operands[1]), i, w ? 0x40400000u : 0x40380001u,
-            w ? 0x4040000Fu : 0x4047FFFFu, w ? 0x40400000u : 0x40380000u);
-      }
+      fields(0x40380001u, 0x4047FFFFu, 0x40380000u, 0x40400000u, 0x4040000Fu, 0x40400000u);
       ctx.println("\t{}.u64 = 0;", ctx.temp());
       for (size_t i = 0; i < 4; i++) {
         ctx.println("\t{}.u64 |= uint64_t({}.u32[{}] & 0x{:X}) << {};", ctx.temp(), ctx.v_temp(), i,

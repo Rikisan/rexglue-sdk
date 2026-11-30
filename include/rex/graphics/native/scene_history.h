@@ -3,6 +3,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <span>
@@ -11,6 +12,18 @@
 namespace rex::graphics::native::scene {
 using Matrix = std::array<float, 16>;  // Row-major, column vectors.
 using DoubleMatrix = std::array<double, 16>;
+// XDK titles store their matrices as either four rows or four columns. The
+// camera block always uses rows; both register layouts require exact bits.
+inline bool CameraRegistersMatch(std::span<const uint32_t> words, const Matrix& pv) {
+  if (words.size() != 16) return false;
+  bool rows = true, columns = true;
+  for (size_t y = 0; y < 4; ++y) for (size_t x = 0; x < 4; ++x) {
+    const uint32_t expected = std::bit_cast<uint32_t>(pv[y * 4 + x]);
+    rows &= words[y * 4 + x] == expected;
+    columns &= words[x * 4 + y] == expected;
+  }
+  return rows || columns;
+}
 inline Matrix Identity() {
   Matrix m{}; for (size_t i = 0; i < 4; ++i) m[i * 5] = 1.f; return m;
 }

@@ -189,7 +189,7 @@ void main() {
 // is in the guest frame (outside it: still, far). Optionally a view of them.
 struct FrameConstants {
   std::array<float, 4> rect{};   // Scene in the frame, output pixels: x, y, width, height.
-  std::array<float, 4> scale{};  // Scene pixels -> frame pixels xy; far depth; view on.
+  std::array<float, 4> scale{};  // Scene pixels -> frame pixels xy; far depth; flags (1 debug, 2 HUDless stretch).
   std::array<int32_t, 4> size{}; // Scene size xy, frame size zw.
   // The previous frame's scene in the frame (the motion's reference; letterbox
   // bars may have moved): motion to its rectangle, output pixels.
@@ -225,11 +225,18 @@ void main() {
   imageStore(frame_depth,pixel,vec4(depth));
   imageStore(frame_motion,pixel,vec4(motion,0.0,0.0));
   if (c.scale.w>0.5) {
-    // Over the frame without the HUD: the scene rectangle must cover the 3D picture exactly.
-    vec3 frame=texelFetch(hudless,pixel,0).rgb;
-    float near=pow(clamp(abs(depth-c.scale.z),0.0,1.0),0.25);
-    vec3 inputs=vec3(clamp(vec2(0.5)+motion/32.0,0.0,1.0),near);
-    imageStore(frame_view,pixel,vec4(inside ? mix(frame,inputs,0.6) : frame*0.3,1.0));
+    // Only a title-authorized complete frame may be stretched. Pixel centers
+    // match a full-screen bilinear copy; the depth/motion rectangle is unchanged.
+    vec4 frame=c.scale.w>=2.0
+        ? textureLod(hudless,(vec2(pixel)+0.5)/vec2(c.size.zw),0.0)
+        : texelFetch(hudless,pixel,0);
+    if (mod(c.scale.w,2.0)>0.5) {
+      // Over the frame without the HUD: the scene rectangle must cover the 3D picture exactly.
+      float near=pow(clamp(abs(depth-c.scale.z),0.0,1.0),0.25);
+      vec3 inputs=vec3(clamp(vec2(0.5)+motion/32.0,0.0,1.0),near);
+      frame=vec4(inside ? mix(frame.rgb,inputs,0.6) : frame.rgb*0.3,1.0);
+    }
+    imageStore(frame_view,pixel,frame);
   }
 }
 )glsl";
@@ -644,9 +651,10 @@ bool SceneFrames::Dispatch(Slot& current, Slot* previous, bool history, bool obj
   commands->CmdVkDispatch((ExtentWidth(current.view) + 7) / 8, (ExtentHeight(current.view) + 7) / 8, 1);
   ++dispatch_count_; return true;
 }
-VkRenderPass SceneFrames::PresentRenderPass(VkFormat format) {
-  if (const auto found = present_passes_.find(format); found != present_passes_.end()) return found->second;
-  VkAttachmentDescription attachment{}; attachment.format = format; attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+VkRenderPass SceneFrames::PresentRenderPass(VkFormat format, VkSampleCountFlagBits samples) {
+  const uint64_t key = uint64_t(uint32_t(format)) << 32 | uint32_t(samples);
+  if (const auto found = present_passes_.find(key); found != present_passes_.end()) return found->second;
+  VkAttachmentDescription attachment{}; attachment.format = format; attachment.samples = samples;
   // LOAD plus a channel write mask preserves the title's destination alpha.
   attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
   attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -658,12 +666,12 @@ VkRenderPass SceneFrames::PresentRenderPass(VkFormat format) {
   info.attachmentCount = 1; info.pAttachments = &attachment; info.subpassCount = 1; info.pSubpasses = &subpass;
   const auto* device = submitter_->vulkan_device(); VkRenderPass pass = VK_NULL_HANDLE;
   if (device->functions().vkCreateRenderPass(device->device(), &info, nullptr, &pass) != VK_SUCCESS) return VK_NULL_HANDLE;
-  present_passes_.emplace(format, pass); return pass;
+  present_passes_.emplace(key, pass); return pass;
 }
-VkPipeline SceneFrames::PresentPipeline(VkFormat format, uint32_t mask) {
-  const uint64_t key = uint64_t(uint32_t(format)) << 4 | mask;
+VkPipeline SceneFrames::PresentPipeline(VkFormat format, uint32_t mask, VkSampleCountFlagBits samples) {
+  const uint64_t key = uint64_t(uint32_t(format)) << 32 | uint64_t(uint32_t(samples)) << 8 | mask;
   if (const auto found = present_pipelines_.find(key); found != present_pipelines_.end()) return found->second;
-  const auto pass = PresentRenderPass(format); if (!pass) return VK_NULL_HANDLE;
+  const auto pass = PresentRenderPass(format, samples); if (!pass) return VK_NULL_HANDLE;
   std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
   for (auto& stage : stages) { stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; stage.pName = "main"; }
   stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT; stages[0].module = present_vs_;
@@ -677,7 +685,10 @@ VkPipeline SceneFrames::PresentPipeline(VkFormat format, uint32_t mask) {
   raster.polygonMode = VK_POLYGON_MODE_FILL; raster.cullMode = VK_CULL_MODE_NONE;
   raster.frontFace = VK_FRONT_FACE_CLOCKWISE; raster.lineWidth = 1.f;
   VkPipelineMultisampleStateCreateInfo msaa{}; msaa.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-  msaa.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+  // The upscaler input is already resolved. Rasterize its output into every
+  // covered destination sample; LOAD + the RGB write mask preserve alpha per
+  // sample. No multisampled provider inputs or shader changes are needed.
+  msaa.rasterizationSamples = samples;
   VkPipelineColorBlendAttachmentState blend{}; blend.colorWriteMask = mask;
   VkPipelineColorBlendStateCreateInfo blending{}; blending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
   blending.attachmentCount = 1; blending.pAttachments = &blend;
@@ -696,7 +707,7 @@ bool SceneFrames::PresentDebug(RenderTarget& target, uint32_t width, uint32_t he
   const int mode = REXCVAR_GET(native_scene_debug);
   if (mode < 0 || mode > 5 || color_mask > 15) return false;
   if (!retained_ || current_ >= kNoSlot) return Reject("output-no-retained-frame");
-  if (target.depth || target.samples != VK_SAMPLE_COUNT_1_BIT) return Reject("output-format-or-msaa");
+  if (target.depth) return Reject("output-depth-format");
   if (!width || !height || width > target.host_width || height > target.host_height) return Reject("output-extent");
   output_width_ = width; output_height_ = height; output_mask_ = color_mask;
   if (!mode) return true;
@@ -710,7 +721,8 @@ bool SceneFrames::DrawImage(RenderTarget& target, ResolvedTexture& image, VkDesc
                             uint32_t height, uint32_t color_mask, uint32_t x, uint32_t y) {
   if (x + width > target.host_width || y + height > target.host_height) return false;
   const auto* device = submitter_->vulkan_device(); const auto& fn = device->functions(); const auto vk = device->device();
-  const auto pass = PresentRenderPass(target.vk_format); const auto pipeline = PresentPipeline(target.vk_format, color_mask);
+  const auto pass = PresentRenderPass(target.vk_format, target.samples);
+  const auto pipeline = PresentPipeline(target.vk_format, color_mask, target.samples);
   if (!pass || !pipeline) return false;
   auto found = present_framebuffers_.find(&target);
   if (found == present_framebuffers_.end()) {
@@ -841,7 +853,7 @@ bool SceneFrames::Upscale(RenderTarget& target, Slot& slot, bool history) {
                   "and antialiased instead", name, upscaler_->MaxUpscaleRatio(), targets_->scale4() / 4.0);
   }
   auto camera = scene::DeriveCamera(slot.view);
-  const char* skip = target.depth || target.samples != VK_SAMPLE_COUNT_1_BIT || target.fixed16 ? "target format/MSAA" :
+  const char* skip = target.depth || target.fixed16 ? "target format" :
                      !camera.valid ? "no perspective camera" : nullptr;
   bool created = false;
   // Scene drawn below the scale (native_scene_upscale): the output goes to the
@@ -975,6 +987,10 @@ void SceneFrames::Report(const std::filesystem::path& path) {
        << ",\"upscaled_width\":" << upscaled_.host_width << ",\"upscaled_height\":" << upscaled_.host_height
        << ",\"locked_volume_frames\":" << locked_frames_
        << ",\"frame_generation\":{\"written\":" << fg_written_ << ",\"hudless\":" << fg_hudless_count_
+       << ",\"hudless_stretched\":" << fg_hudless_stretched_
+       << ",\"hudless_width\":" << hudless_.host_width << ",\"hudless_height\":" << hudless_.host_height
+       << ",\"hudless_guest_width\":" << hudless_guest_width_ << ",\"hudless_guest_height\":" << hudless_guest_height_
+       << ",\"output_width\":" << fg_output_width_ << ",\"output_height\":" << fg_output_height_
        << ",\"skips\":" << fg_skips_ << ",\"last_skip\":\"" << fg_skip_reason_ << "\",\"reset_reasons\":{";
   {
     bool first_reason = true;
@@ -1026,6 +1042,7 @@ void SceneFrames::Report(const std::filesystem::path& path) {
     file << ",\"jitter\":"; JsonArray(file, view.jitter);
     const auto camera = scene::DeriveCamera(view);
     file << ",\"view_id\":" << view.view_id << ",\"delta_time\":" << view.delta_time
+         << ",\"meters_per_unit\":" << view.meters_per_unit
          << ",\"title_reset_reason\":" << view.title_reset_reason << ",\"locked_distance\":" << view.locked_distance
          << ",\"camera\":{\"valid\":" << (camera.valid ? "true" : "false")
          << ",\"near\":" << camera.near_distance << ",\"far\":" << (camera.infinite_far ? -1. : camera.far_distance)
@@ -1036,6 +1053,8 @@ void SceneFrames::Report(const std::filesystem::path& path) {
     if (previous_ < kNoSlot) {
       file << ",\"previous_frame\":" << slots_[previous_].view.frame << ",\"previous_pv\":";
       JsonArray(file, slots_[previous_].view.pv);
+      file << ",\"previous_jitter\":";
+      JsonArray(file, slots_[previous_].view.jitter);
     }
   }
   file << ",\"slots\":[";
@@ -1048,7 +1067,7 @@ void SceneFrames::Report(const std::filesystem::path& path) {
           ",\"jitter_convention\":\"host pixels; scene content moved +x right, +y down\""
           ",\"masks\":\"RGBA8: reactive, camera-locked, sky/far, history coverage\""
           ",\"color_encoding\":\"RGBA16F; retains source range, not automatic HDR\",\"depth_encoding\":\"raw host R32F\""
-          ",\"scope\":\"Camera motion from depth; camera-locked and sky classes; reactive from the opaque snapshot. No per-object motion.\"}\n";
+          ",\"scope\":\"Camera motion from depth; optional per-object motion; camera-locked and sky classes; reactive from the opaque snapshot.\"}\n";
   file.flush(); if (!file) { ++failures_; REXGPU_ERROR("Native scene frame report: {}", path.string()); }
 }
 
@@ -1067,10 +1086,10 @@ void SceneFrames::NoteFrameMarker(const title::SceneMarker& marker) {
   }
 }
 
-bool SceneFrames::SnapshotHudless(RenderTarget& color, uint32_t guest_width, uint32_t guest_height) {
+bool SceneFrames::SnapshotHudless(RenderTarget& color, uint32_t guest_width, uint32_t guest_height, bool stretch) {
   if (!submitter_ || !fg_building_.retained || fg_building_.hudless) return false;
   const uint32_t width = ScaleSize(guest_width, color.scale4), height = ScaleSize(guest_height, color.scale4);
-  const char* skip = color.depth || color.samples != VK_SAMPLE_COUNT_1_BIT ? "hudless-target-format" :
+  const char* skip = color.depth ? "hudless-target-format" :
       color.layout == VK_IMAGE_LAYOUT_UNDEFINED ? "hudless-undefined" :
       !width || !height || width > color.host_width || height > color.host_height ? "hudless-extent" : nullptr;
   if (skip) { ++fg_skips_; fg_skip_reason_ = skip; ++fg_skip_reasons_[skip]; return false; }
@@ -1086,7 +1105,7 @@ bool SceneFrames::SnapshotHudless(RenderTarget& color, uint32_t guest_width, uin
     ++failures_; return false;
   }
   hudless_guest_width_ = guest_width; hudless_guest_height_ = guest_height;
-  fg_building_.hudless = true; ++fg_hudless_count_;
+  fg_building_.hudless = true; fg_building_.hudless_stretch = stretch; ++fg_hudless_count_;
   return true;
 }
 
@@ -1152,19 +1171,23 @@ bool SceneFrames::WriteFrameGeneration(const ui::vulkan::VulkanPresenter::FrameG
     ++fg_implicit_ends_;
   }
   const auto& f = fg_ended_;
+  fg_output_width_ = output_width; fg_output_height_ = output_height;
+  const bool size_matches = hudless_.host_width == output_width && hudless_.host_height == output_height &&
+      hudless_guest_width_ == guest_width && hudless_guest_height_ == guest_height;
+  const bool stretch_hudless = f.hudless_stretch && !size_matches;
   const char* skip = !submitter_ ? "no-consumer" : !f.retained ? "no-view" : !f.hudless ? "no-hudless" :
       f.slot >= kNoSlot || slots_[f.slot].lease != f.lease || f.slot != current_ ? "slot-reused" :
       !output_width || !output_height || !guest_width || !guest_height ? "no-output" :
-      hudless_.host_width != output_width || hudless_.host_height != output_height ||
-      hudless_guest_width_ != guest_width || hudless_guest_height_ != guest_height ? "hudless-size" :
+      !hudless_.image || (!size_matches && !f.hudless_stretch) ? "hudless-size" :
       !targets.depth || !targets.motion || !targets.depth_view || !targets.motion_view ? "no-targets" : nullptr;
   auto& slot = slots_[f.slot < kNoSlot ? f.slot : 0];
   if (!skip && (ndc_depth_.host_width < slot.view.width || ndc_depth_.host_height < slot.view.height))
     skip = "depth-size";
   const bool debug_view = targets.debug == 4;
+  const bool write_hudless = debug_view || stretch_hudless;
   if (!skip && !EnsureFrameGenerationPipeline()) skip = "pipeline";
   bool created = false;
-  if (!skip && debug_view &&
+  if (!skip && write_hudless &&
       !EnsureShared(fg_view_, VK_FORMAT_R16G16B16A16_SFLOAT, true, created, output_width, output_height))
     skip = "view-image";
   if (skip) { ++fg_skips_; fg_skip_reason_ = skip; ++fg_skip_reasons_[skip]; fg_ended_ = {}; return false; }
@@ -1182,18 +1205,18 @@ bool SceneFrames::WriteFrameGeneration(const ui::vulkan::VulkanPresenter::FrameG
   // The presenter's images: whole images rewritten, earlier contents dropped.
   ImageBarrier(fn, commands, targets.depth, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
   ImageBarrier(fn, commands, targets.motion, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-  if (debug_view)
+  if (write_hudless)
     TransitionTrackedImage(fn, commands, fg_view_.image, VK_IMAGE_ASPECT_COLOR_BIT, fg_view_.layout, VK_IMAGE_LAYOUT_GENERAL);
   TransitionTrackedImage(fn, commands, hudless_.image, VK_IMAGE_ASPECT_COLOR_BIT, hudless_.layout,
                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   std::array<VkDescriptorImageInfo, 6> infos{};
   infos[0] = {nearest_, slot.images[kMotion].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
   infos[1] = {nearest_, ndc_depth_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-  infos[2] = {nearest_, hudless_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  infos[2] = {linear_, hudless_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
   infos[3] = {VK_NULL_HANDLE, targets.depth_view, VK_IMAGE_LAYOUT_GENERAL};
   infos[4] = {VK_NULL_HANDLE, targets.motion_view, VK_IMAGE_LAYOUT_GENERAL};
-  // Without the diagnostics view the shader doesn't write binding 5.
-  infos[5] = {VK_NULL_HANDLE, debug_view ? fg_view_.view : targets.motion_view, VK_IMAGE_LAYOUT_GENERAL};
+  // Without a stretch or diagnostics the shader doesn't write binding 5.
+  infos[5] = {VK_NULL_HANDLE, write_hudless ? fg_view_.view : targets.motion_view, VK_IMAGE_LAYOUT_GENERAL};
   std::array<VkWriteDescriptorSet, 6> writes{};
   for (uint32_t i = 0; i < writes.size(); ++i) {
     writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; writes[i].dstSet = fg_sets_[set_index];
@@ -1213,7 +1236,7 @@ bool SceneFrames::WriteFrameGeneration(const ui::vulkan::VulkanPresenter::FrameG
   FrameConstants constants{};
   constants.rect = {float(rx), float(ry), float(rw), float(rh)};
   constants.scale = {float(rw / view.width), float(rh / view.height), camera.ndc_inverted ? 0.f : 1.f,
-                     debug_view ? 1.f : 0.f};
+                     (debug_view ? 1.f : 0.f) + (stretch_hudless ? 2.f : 0.f)};
   constants.size = {int32_t(view.width), int32_t(view.height), int32_t(output_width), int32_t(output_height)};
   fg_scale_ = {constants.scale[0], constants.scale[1]};
   // The frame this one's motion refers to: the scene retained before it (a
@@ -1250,13 +1273,14 @@ bool SceneFrames::WriteFrameGeneration(const ui::vulkan::VulkanPresenter::FrameG
                ui::vulkan::VulkanPresenter::kGuestOutputInternalLayout);
   ImageBarrier(fn, commands, targets.motion, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
                ui::vulkan::VulkanPresenter::kGuestOutputInternalLayout);
-  ResolvedTexture& source = debug_view ? fg_view_ : hudless_;
-  if (debug_view)
+  ResolvedTexture& source = write_hudless ? fg_view_ : hudless_;
+  if (write_hudless)
     TransitionTrackedImage(fn, commands, fg_view_.image, VK_IMAGE_ASPECT_COLOR_BIT, fg_view_.layout,
                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   hudless.view = source.view; hudless.width = output_width; hudless.height = output_height;
   fg_written_frame_ = f; fg_ended_ = {};
   ++fg_written_;
+  if (stretch_hudless) ++fg_hudless_stretched_;
   return true;
 }
 

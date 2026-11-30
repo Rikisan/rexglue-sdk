@@ -408,6 +408,35 @@ void NativeCommandProcessor::InvalidateGpuMemory() {
   }
 }
 
+void NativeCommandProcessor::InitializeTrace() {
+  CommandProcessor::InitializeTrace();
+  if (!context_ready_ || !shared_memory_) {
+    return;
+  }
+
+  // Cached CPU data must be read again during the captured frame. Data the
+  // GPU wrote (resolves and memory exports) is not in guest RAM: save its
+  // current bytes before any packets of the new frame can overwrite them.
+  shared_memory_->PrepareForTraceDownload();
+  const auto& ranges = shared_memory_->trace_download_ranges();
+  std::vector<const uint8_t*> data;
+  readback_.ReadNow(ranges.data(), ranges.size(), data);
+  uint64_t downloaded = 0;
+  for (size_t i = 0; i < ranges.size(); ++i) {
+    if (!data[i]) {
+      REXGPU_ERROR("GPU trace: native could not download memory {:08X} ({} bytes)",
+                   ranges[i].first, ranges[i].second);
+      continue;
+    }
+    trace_writer_.WriteMemoryRead(ranges[i].first, ranges[i].second, data[i]);
+    downloaded += ranges[i].second;
+  }
+  shared_memory_->ReleaseTraceDownloadRanges();
+  REXGPU_INFO("GPU trace: native saved {} bytes of GPU-written memory; CPU caches invalidated. "
+              "Previous-frame EDRAM surfaces are not captured",
+              downloaded);
+}
+
 void NativeCommandProcessor::TracePlaybackWroteMemory(uint32_t base_ptr, uint32_t length) {
   if (shared_memory_) {
     shared_memory_->MemoryInvalidationCallback(base_ptr, length, true);

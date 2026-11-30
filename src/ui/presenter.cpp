@@ -667,6 +667,7 @@ bool Presenter::RefreshGuestOutput(
     uint32_t frontbuffer_width, uint32_t frontbuffer_height, uint32_t display_aspect_ratio_x,
     uint32_t display_aspect_ratio_y,
     std::function<bool(GuestOutputRefreshContext& context)> refresher) {
+  AwaitPendingFrameGenerationOutput();
   SaveRequestedScreenshot();
   GuestOutputProperties& writable_properties =
       guest_output_properties_[guest_output_mailbox_writable_];
@@ -720,6 +721,49 @@ bool Presenter::RefreshGuestOutput(
     PaintGuestOutput();
   }
   return is_active;
+}
+
+void Presenter::AwaitPendingFrameGenerationOutput() {
+  if (!IsFrameGenerationActive()) return;
+  // UI painting can be slower than the producer's refresh-rate cap (validation,
+  // NGX, overlays). Replacing an unacquired ready image loses the frame the
+  // next motion vectors reference, forcing a new temporal history. Wait on
+  // the producer, while the submission and UI threads keep making progress.
+  const auto start = std::chrono::steady_clock::now();
+  const auto deadline = start + std::chrono::milliseconds(100);
+  uint64_t pending_frame = 0;
+  bool waited = false, timed_out = false;
+  while (IsFrameGenerationActive()) {
+    const uint32_t state = guest_output_mailbox_acquired_and_ready_.load(std::memory_order_acquire);
+    const uint32_t ready = state >> 2;
+    if ((state & 3) == ready) break;
+    const auto& inputs = guest_output_properties_[ready].frame_generation;
+    if (!inputs.valid || !inputs.generate) break;
+    {
+      std::lock_guard<std::mutex> lock(paint_mode_mutex_);
+      // No consumer while hidden/disconnected; never wait for the UI from the
+      // UI itself. Keep shutdown, resize and window recovery able to proceed.
+      if (paint_mode_ == PaintMode::kNone || !window_ || window_->app_context().IsInUIThread()) break;
+    }
+    pending_frame = inputs.frame;
+    if (!waited) { waited = true; ++frame_generation_mailbox_waits_; }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      timed_out = true; ++frame_generation_mailbox_timeouts_; break;
+    }
+    // A host rate limit may have declined the previous paint without acquiring
+    // its image. Retry it (or request a UI paint); waiting alone would leave
+    // that ready frame stranded until another refresh replaced it.
+    PaintGuestOutput();
+    if (std::chrono::steady_clock::now() >= deadline) continue;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  if (waited && (frame_generation_mailbox_waits_ <= 4 || frame_generation_mailbox_waits_ % 300 == 0))
+    REXLOG_INFO("Frame generation mailbox: frame {}, {} waits, {} timeouts, last wait {:.2f} ms",
+                pending_frame, frame_generation_mailbox_waits_, frame_generation_mailbox_timeouts_,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+  if (timed_out && frame_generation_mailbox_timeouts_ <= 4)
+    REXLOG_WARN("Frame generation mailbox: consumer did not acquire frame {} within 100 ms; allowing recovery",
+                pending_frame);
 }
 
 void Presenter::PublishGuestOutput() {

@@ -100,3 +100,46 @@ TEST_CASE("A fetch of an unknown opcode disassembles", "[graphics][shader]") {
   std::string disassembly = DisassembleSingleFetch(2, 0);
   CHECK(disassembly.find("tfetch_unknown") != std::string::npos);
 }
+
+TEST_CASE("Indexed constants preserve proof of direct camera reads", "[graphics][shader]") {
+  for (uint32_t base : {0u, 62u, 252u}) {
+    for (bool reads_last : {false, true}) {
+      CAPTURE(base, reads_last);
+      // Three vector adds: c[base]+c[base+1], c[base+2]+c[base+3]
+      // (or c[base+2]+c[base+2]), c42[a0]+r0.
+      // Dynamic addressing expands the translator's bitmap to all 256 constants,
+      // but must not invent the missing last read or a direct read of c42.
+      const uint32_t ucode[] = {
+          1 | (3 << 12),
+          uint32_t(ucode::ControlFlowOpcode::kExecEnd) << 12,
+          0,
+          0b1111 << 16,
+          0,
+          (base << 16) | ((base + 1) << 8) | (1 << 29),
+          0b1111 << 16,
+          0,
+          ((base + 2) << 16) | ((base + (reads_last ? 3 : 2)) << 8) | (1 << 29),
+          0b1111 << 16,
+          (uint32_t(1) << 31) | (1 << 29),
+          (42 << 16) | (1 << 30) | (1 << 29),
+      };
+      DxbcShader shader(xenos::ShaderType::kVertex, 0, ucode, std::size(ucode),
+                        std::endian::native);
+      rex::string::StringBuffer ucode_disasm_buffer;
+      shader.AnalyzeUcode(ucode_disasm_buffer);
+
+      CHECK(shader.constant_register_map().float_dynamic_addressing);
+      CHECK(((shader.constant_register_map().float_bitmap[base >> 6] >> (base & 63)) & 1) == 1);
+      CHECK(shader.ReadsFloatConstantsStatically(base, 3));
+      CHECK(shader.ReadsFloatConstantsStatically(base, 4) == reads_last);
+      CHECK_FALSE(shader.ReadsFloatConstantsStatically(42, 1));
+      CHECK_FALSE(shader.ReadsFloatConstantsStatically(253, 4));
+      CHECK_FALSE(shader.ReadsFloatConstantsStatically(UINT32_MAX, 4));
+      CHECK_FALSE(shader.ReadsFloatConstantsStatically(0, UINT32_MAX));
+      CHECK(shader.ReadsFloatConstantsStatically(256, 0));
+      CHECK_FALSE(shader.ReadsFloatConstantsStatically(257, 0));
+      shader.AnalyzeUcode(ucode_disasm_buffer);
+      CHECK(shader.ReadsFloatConstantsStatically(base, 4) == reads_last);
+    }
+  }
+}
