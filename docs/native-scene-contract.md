@@ -84,6 +84,11 @@ Versions 3 and 4 cannot use the flag; unknown flags and its use on other points 
 `native_scene_frames` (restart), `native_scene_debug` 0-5 (5: pixels with object motion), `native_scene_object_motion` (restart), `native_scene_jitter` phases (0 off),
 `native_scene_frame_images` (diagnostics).
 
+Debug output scales the retained view's active rectangle into the pre-HUD
+target. Its grow-only allocation may be larger (for example after 2x native AA
+switches to 1x scene upscale); unused texels are not part of the preview.
+Nearest sampling preserves individual diagnostic pixels at the active edge.
+
 ## Outputs per slot
 
 | Image | Format | Content |
@@ -146,7 +151,10 @@ Native-resolution AA: at `kSceneEnd` the output replaces the scene color (RGB), 
 `swap_post_effect` is skipped (logged). Jitter phases come from the provider unless `native_scene_jitter`
 is set. Cvars: `native_fsr_sharpness`, `native_fsr_color_space` (auto by guest format / srgb / linear / hdr; XeSS:
 srgb/linear = LDR input), `native_fsr_reactive`, `native_fsr_debug_checking`, `native_xess_responsive_mask`.
-Report: `frame-consumer.json` `upscaler` / `upscaled` / `upscaler_skips`; one line for players in
+Report: `frame-consumer.json` `upscaler` / `upscaled` / `upscaler_skips`, plus
+`upscaler_skip_reasons` and `last_upscaler_skip_frame/session`. Reasons survive later
+successful frames; their first occurrence is logged with its title frame/session.
+One line for players in
 `logs/upscaler.log` (version and GPU, or why not), shown by the launcher. Launcher rows: `docs/launcher.md`
 (the title lists them in `[common] enable`).
 
@@ -188,8 +196,125 @@ requests and allows recovery after a 100 ms deadline, without waiting from the U
 or when painting is disabled or the window is detached. A paint call itself may block;
 100 ms is a loop deadline, not a hard bound on the entire refresh. This changes producer
 pacing when the consumer falls behind. Logs report mailbox waits and timeouts.
-`frame_generation` reports include HUDless guest/host sizes, output size and stretch count;
+`frame_generation` reports include HUDless guest/host sizes, guest/output sizes,
+the scene rectangle in output pixels, the last written world scale and stretch count;
 the scene report also includes `previous_jitter` and `meters_per_unit`.
+
+The FSR Vulkan bridges share `rex/ui/vulkan/fsr_spirv.h`: at shader-module creation,
+32-bit scalar 2D storage images use `Unknown` format with read/write-without-format
+capabilities. Image types accessed through `OpImageTexelPointer` retain their
+concrete formats; modules using float image atomics are conservatively unchanged.
+Identical image types and dependent pointer, sampled-image and function types are
+coalesced, with type references updated separately from numeric literals. Without
+this step, normalization can create invalid duplicate non-aggregate types. Modules
+with decorated merged types or recursive pointers are left unchanged.
+Both device features must be available and enabled; otherwise FSR reports unavailable.
+Provider binaries are unchanged. The format-only adapter failed WET's rebuilt
+validation run; the coalescing revision then passed SR Vulkan/synchronization
+validation on 634 retained frames. WET's DLSS FG
+debug-4 input run passed Vulkan/synchronization checks with 293 written input sets;
+debug 4 suppresses generation and does not validate generated frames. Actual DLSS
+generation was subsequently observed, but failed render-pass and synchronization
+validation, including NGX-owned resource layouts. The presenter now shares subpass
+dependencies between the swapchain and HUDless passes, and its NGX boundary
+barriers cover all command stages and memory accesses. The rebuilt run recorded
+610 generated frames and no render-pass compatibility errors, but synchronization
+hazards and NGX resource-layout errors remain under `nv.ngx.dlssg.Evaluate`.
+This does not establish a clean DLSS FG path or the cause of those diagnostics.
+
+The remaining clear/copy hazards and layout messages have counterparts in
+[NVIDIA issue 84](https://github.com/NVIDIA-RTX/Streamline/issues/84), acknowledged
+as nvbug 5482287. The presenter now prefills the generated output from the real
+frame with transfer synchronization, and requests
+`NVSDK_NGX_DLSSG_EvalFlags_UpdateOnlyInsideExtents`: NGX preserves the pixels
+outside the scene rectangle instead of its default copy there. This uses the
+pinned SDK's public API and leaves the DLL unchanged. It targets the copy path;
+NGX-internal clears/layouts remain a separate issue. The changed evaluation path
+was exercised by WET's `final-dlss-rect` run: 630 generated frames and no reported
+copy hazards. NGX-owned clear/fill/layout errors remain, so strict validation
+still fails. This is not a clean DLSS FG qualification.
+DLSS FG's `mvecScale` now normalizes the pixel displacement by the depth/motion
+image's width and height, as required by the pinned `nvsdk_ngx_params_dlssg.h`;
+the earlier scale 1 followed SR's pixel convention. The clip-space jitter
+conversion is unchanged. The rebuilt run logged the normalized factors and the
+user reported excellent visuals; broader motion-quality coverage is still limited.
+
+SR provider switches now wait for DLSS SR's deferred replays before destroying
+the upscaler object (retiring its NGX handle alone did not protect the replay's
+user pointer). SR history is valid only when the provider's last dispatched
+scene lease equals the scene referenced by the motion vectors. Off/skipped
+intervals and provider changes request a reset; the lease advances on dispatch,
+even if write-back subsequently fails. Reports include `upscaler_history_resets`.
+WET's `final-lifecycle` run exercised the changes without a crash (14 SR reset
+requests, 1041 AMD generated frames, no capture losses). It did expose a XeSS
+queue API conflict: the pinned runtime calls `vkGetDeviceQueue`, which is invalid
+for AMD FG's internally synchronized queues. XeSS context creation now rejects
+that combination before entering the DLL, with an explicit reason. XeSS with FG
+off/DLSS and AMD FG with FSR/DLSS SR keep their paths. This guard is pending a
+rebuilt check; it restricts a combination, rather than making it supported.
+
+Diagnostic consumer reports now persist once a second at frame end instead of
+every 300 title frames. Under heavy validation the old interval left WET's final
+snapshot at frame 1800 while the producer reached 2081 and switched SR again;
+the host hard-exits before SDK teardown. The new cadence also awaits a rebuilt
+check. Persisted counters describe their snapshot, not necessarily process totals.
+
+WET's first AMD FG run recorded 408 generated frames, but failed validation:
+timeline semaphores were not enabled, proxy pipelines had zero static line width,
+replacement images ended in `PRESENT_SRC_KHR`, and RGB stores targeted RGBA images.
+The SDK now enables supported timeline semaphores when AMD FG is requested and
+checks the enabled feature before creating its proxy. Replacement images end
+in `SHADER_READ_ONLY_OPTIMAL` as required by AMD; a swapchain-kind change also
+invalidates the cached render pass. The shader bridge expands float3 storage
+writes to float4 with opaque alpha, preserving RGB and leaving float4 writes alone.
+The rebuilt WET menu/level-restart run recorded 1094 generated frames and no
+timeline/layout/RGB component-count diagnostics. It still reported integer
+optical-flow format mismatches, two zero-static-line-width errors and three
+concurrent queue-access errors during generation switches.
+
+The AMD swapchain imports its Vulkan pipeline/wait calls directly, bypassing
+the backend's proc-address bridge; the ineffective pipeline correction was removed.
+AMD FG now enables supported `wideLines` and
+`VK_KHR_internally_synchronized_queues`, creating all device queues with its
+internally-synchronized flag and retrieving them via `vkGetDeviceQueue2`.
+This covers private proxy waits concurrent with its own presents and the renderer's
+submissions. Unsupported features make AMD FG unavailable with an explicit reason;
+other rendering modes keep their existing queue creation. The shader adapter now
+also normalizes non-atomic uint/sint storage images used by optical flow.
+The tested RTX 4080 supports both queue/pipeline features; a temporary device
+and flagged queues in all six families passed Vulkan validation. Integer/atomic
+SPIR-V references pass `spirv-val`. The rebuilt WET `fg-fsr3-queues-fix` run then
+passed Vulkan/synchronization validation across a menu/level restart: 876 generated
+frames, 903 retained SR frames all processed, 901 FG input sets and no rendering,
+queue threading or storage-format errors. Object-motion capture had no budget
+skips or dropped frames; all 949 views reached scene end, with no failed SDK
+commands. This validates the AMD fixes on the tested RTX 4080; it does not resolve
+the separate DLSS FG evaluation diagnostics or establish coverage on other GPUs.
+
+Queue policy, revised (pending a rebuilt check). The concurrent accesses came from
+`ffxConfigure` switching generation on/off (AMD's own `vkQueueWaitIdle` on its
+present queue and `vkDeviceWaitIdle`, on the caller's thread) while its presenter
+thread presented and the renderer submitted. `amd_fidelityfx_framegeneration_vk.dll`
+imports `vkQueueSubmit`, `vkQueuePresentKHR`, `vkQueueWaitIdle` and
+`vkDeviceWaitIdle` from vulkan-1.dll; `VulkanFrameGeneration::Create` loads that DLL
+beside the loader and redirects those imports in memory (the file is unchanged, MIT):
+each call takes the queue's `VulkanDevice::Queue` lock like the renderer's, and
+`vkDeviceWaitIdle` waits for each queue in turn under its lock, never holding all
+(no deadlock with a batch awaiting a later submit). The backend's proc-address
+bridge returns the same hooks. Queues are created with flags 0 again, so XeSS's
+`vkGetDeviceQueue` is valid and XeSS SR works with AMD FG; XeSS context calls
+(create, init, destroy) hold `VulkanDevice::AcquireAllQueues` because XeSS submits
+and waits on its own queue. `vulkan_internally_synchronized_queues` (default off)
+restores the previous policy for A/B; XeSS is then rejected as before. AMD FG no
+longer requires the extension (UHD 770 lacks it). FG context destruction now follows
+AMD's order: Configure(off), WaitForPresents, destroy. Not covered: a provider loaded
+from elsewhere (AMD's driver-side FSR 4) keeps its direct calls.
+
+FSR storage formats: formatless access needs each bound format to support it
+(VUID-vkCmdDispatch-OpTypeImage-07027/07028), beyond the global features. The FSR
+proc-address bridges now check the formats of every storage image FidelityFX
+creates (and the RGBA16F upscaler output) with `VkFormatProperties3`, once each,
+and log `lacks formatless storage access` for a missing one.
 
 Protocol compatibility does not provide C++ binary compatibility: the new Shader and
 Presenter members require rebuilding the runtime, GPU plugins and title together.
@@ -203,6 +328,77 @@ else after half a real frame). History follows the frame the motion refers to (`
 without a scene in between (cutscenes give the scene every other frame) don't break it. Linearized depth scale:
 `native_dlss_frame_generation_depth_scale` (0 = near in meters / 0.2 mm); `native_dlss_frame_generation_hudless`
 (off: the final frame only). The same real frame limit as AMD's. Not yet: Reflex, HDR output.
+
+Qualification notes: the opt-in internally synchronized queues and the XeSS
+rejection they need are local integration choices, not a general AMD restriction
+on third-party SR. Queue host synchronization does not replace context
+serialization or GPU resource lifetime synchronization. The 0.2 mm automatic DLSS
+depth scale is an inherited SDK heuristic, not a required NVIDIA conversion.
+NGX's default is 1.0. BackbufferFrameID now follows NGX's contract: +1 per real
+backbuffer, including those presented without generation (pending a rebuilt
+check); history continuity still follows `previous_frame`, and the DLSS stats
+line counts evaluations that continued over such backbuffers. WET's remaining
+DLSS-G diagnostics are inside `nv.ngx.dlssg.Evaluate` between NGX's own commands
+(two fills of its buffer without a barrier, a clear after its own transition,
+its images expected in GENERAL): not fixable by caller barriers; the layer's
+duplicate limit hid later repeats. See the
+[pinned NVIDIA definitions](https://github.com/NVIDIA/DLSS/blob/9981c6350dc58c0ce21f024fd65e31e851c31689/include/nvsdk_ngx_defs_dlssg.h).
+FG statistics count enabled generation paths / recorded evaluations, not
+independently verified optical interpolation or monitor scanout. Passing one
+WET run does not qualify these changes for every title, GPU or provider version.
+
+## DLSS Frame Generation: interim acceptance (NVIDIA issue open)
+
+With the pinned DLSS 310.9.16 (`nvngx_dlssg.dll`, the newest public release as of
+1 December 2026; Streamline 2.14.16 of the same day lists no such fix), Vulkan
+synchronization validation reports errors inside `nv.ngx.dlssg.Evaluate` between
+NGX's own commands: a `vkCmdFillBuffer` write-after-write on its own buffer in every
+evaluation, and in each feature's first evaluation clear-after-transition hazards
+and `VUID-vkCmdDraw-None-09600` on its own images. Caller barriers cannot order
+commands inside NGX. This matches
+[NVIDIA Streamline issue 84](https://github.com/NVIDIA-RTX/Streamline/issues/84)
+(open, labels bug/ack, nvbug 5482287).
+
+Until NVIDIA ships a fix, DLSS FG is accepted when a run under validation and
+synchronization validation has no error other than these NGX-internal ones, the
+layer's duplicate-message limit was not reached
+(`VK_LAYER_DUPLICATE_MESSAGE_LIMIT=1000000`), generation is evidenced (more shown
+than real frames) and the picture is checked by eye. WET's checker expresses this as
+`scene_trace_report.py --allow-ngx-internal` (a strict run without it still fails,
+as it should). WET runs on RTX 4080 meeting it: DLSS SR + DLSS FG with menu/level
+reload (498 NGX lines, 0 other), FSR SR + DLSS FG with four swapchain recreations
+(305 NGX lines, 0 other). Re-run strictly when a newer `nvngx_dlssg.dll` is pinned;
+drop the allowance once it is clean.
+
+## Compatibility of the local changes for other titles
+
+Source: the title protocol (`title_scene.h`, markers, protocol 5) and title-facing
+cvars are unchanged; producers of PDZ, Fuse, GoldenEye and PDR need no edits. The
+only new cvar, `vulkan_internally_synchronized_queues`, defaults to off.
+
+Binary: class layouts in public headers changed (`VulkanDevice`, `VulkanPresenter`
+paint context, `SceneFrames`, `NativeCommandProcessor`, both FG classes): rebuild
+runtime, GPU plugins and title together.
+
+Behavior changes in shared paths (not regression-tested outside WET / RTX 4080):
+
+| Change | Applies to | Effect to check elsewhere |
+|---|---|---|
+| Presenter render-pass dependencies (ALL_COMMANDS/MEMORY, no BY_REGION) | every Vulkan presenter | correct and conservative; cost not measured |
+| Device enables supported int16/float16, formatless storage, compute derivatives | Vulkan GPU emulation devices (native and xenos) | enable-if-supported only; no new device requirement |
+| FSR SR/FG require formatless storage reads/writes; FG also wideLines, timeline semaphores | FSR providers | unavailable (with a reason) on GPUs lacking them, where they ran with validation errors before |
+| FSR SPIR-V adapter rewrites provider shaders | every FSR SR/FG | validated on FSR 3.1.6 kernels only; FSR 4 (RDNA 4) kernels untested |
+| AMD FG: queue imports under the renderer's locks, flags-0 queues, AMD's destruction order | AMD FG | closest to the original queue setup; XeSS SR + AMD FG now allowed |
+| XeSS context calls hold all queue locks | XeSS SR | short stall on XeSS creation/initialization |
+| DLSS SR destructor waits for deferred replays | DLSS SR | short stall on provider switch/shutdown |
+| SR history resets when the provider missed the previous scene | every SR | more (correct) resets after off/skip/switch |
+| DLSS FG motion scale 1/size (was 1), output prefill + `UpdateOnlyInsideExtents`, BackbufferFrameID per backbuffer | DLSS FG | per NGX contract; recheck visuals, fast motion and cutscenes where the scene comes every other frame (PDZ) |
+| Object-motion image `TRANSFER_DST` usage | object motion | validation fix |
+| Reports every second, new report fields | with a report directory | diagnostics only |
+
+A per-title smoke run before adopting: FG off baseline, one SR, AMD FG and DLSS FG
+each with validation and synchronization validation, a cutscene and a level
+restart.
 
 ## Limits
 

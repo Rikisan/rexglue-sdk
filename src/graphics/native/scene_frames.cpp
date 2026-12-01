@@ -393,6 +393,7 @@ void SceneFrames::Shutdown() {
   fg_set_layout_ = VK_NULL_HANDLE; fg_shader_ = VK_NULL_HANDLE; fg_sets_ = {}; fg_set_retire_ = {};
   fg_building_ = fg_ended_ = fg_written_frame_ = {};
   upscaled_set_ = VK_NULL_HANDLE; upscaler_attempted_ = upscaler_active_ = false;
+  upscaler_lease_ = 0;
   if (linear_) fn.vkDestroySampler(vk, linear_, nullptr);
   if (nearest_) fn.vkDestroySampler(vk, nearest_, nullptr);
   if (pipeline_) fn.vkDestroyPipeline(vk, pipeline_, nullptr);
@@ -520,7 +521,9 @@ bool SceneFrames::Retain(RenderTarget& color, RenderTarget& depth) {
     const auto* device = submitter_->vulkan_device();
     std::array<VkDescriptorImageInfo, 2> images{}; std::array<VkWriteDescriptorSet, 2> writes{};
     for (size_t i = 0; i < 2; ++i) {
-      images[i] = {linear_, slot.images[i == 0 ? kColor : kDebug].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      // Debug views use the active scene rectangle, which may be smaller than
+      // the allocation. Nearest sampling keeps its edge out of stale texels.
+      images[i] = {nearest_, slot.images[i == 0 ? kColor : kDebug].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
       writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; writes[i].dstSet = slot.present_sets[i];
       writes[i].descriptorCount = 1; writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; writes[i].pImageInfo = &images[i];
     }
@@ -714,12 +717,14 @@ bool SceneFrames::PresentDebug(RenderTarget& target, uint32_t width, uint32_t he
   auto& slot = slots_[current_];
   slot.retire = std::max(slot.retire, submitter_->current());
   if (!DrawImage(target, slot.images[mode == 1 ? kColor : kDebug], slot.present_sets[mode == 1 ? 0 : 1], width, height,
-                 color_mask)) { ++failures_; return false; }
+                 color_mask, 0, 0, slot.view.width, slot.view.height)) { ++failures_; return false; }
   ++debug_count_; return true;
 }
 bool SceneFrames::DrawImage(RenderTarget& target, ResolvedTexture& image, VkDescriptorSet set, uint32_t width,
-                            uint32_t height, uint32_t color_mask, uint32_t x, uint32_t y) {
-  if (x + width > target.host_width || y + height > target.host_height) return false;
+                            uint32_t height, uint32_t color_mask, uint32_t x, uint32_t y,
+                            uint32_t source_width, uint32_t source_height) {
+  if (!width || !height || x + width > target.host_width || y + height > target.host_height ||
+      source_width > image.host_width || source_height > image.host_height) return false;
   const auto* device = submitter_->vulkan_device(); const auto& fn = device->functions(); const auto vk = device->device();
   const auto pass = PresentRenderPass(target.vk_format, target.samples);
   const auto pipeline = PresentPipeline(target.vk_format, color_mask, target.samples);
@@ -746,8 +751,12 @@ bool SceneFrames::DrawImage(RenderTarget& target, ResolvedTexture& image, VkDesc
   VkRect2D scissor{{int32_t(x), int32_t(y)}, {width, height}};
   commands->CmdVkSetViewport(0, 1, &viewport); commands->CmdVkSetScissor(0, 1, &scissor);
   commands->CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout_, 0, 1, &set, 0, nullptr);
-  // Texels 1:1: the image may be larger than the part drawn (it keeps the largest view).
-  const float constants[]{1.f / float(image.host_width), 1.f / float(image.host_height), float(x), float(y)};
+  // Normally texels 1:1. Debug scales only the current scene rectangle, not
+  // its grow-only allocation (e.g. a 1x scene in an earlier 2x allocation).
+  const float source_scale_x = source_width ? float(source_width) / float(width) : 1.f;
+  const float source_scale_y = source_height ? float(source_height) / float(height) : 1.f;
+  const float constants[]{source_scale_x / float(image.host_width), source_scale_y / float(image.host_height),
+                           float(x), float(y)};
   commands->CmdVkPushConstants(present_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(constants), constants);
   commands->CmdVkDraw(3, 1, 0, 0); commands->CmdVkEndRenderPass(); targets_->NoteGraphicsStateChange();
   return true;
@@ -814,17 +823,25 @@ bool SceneFrames::UpscaleFits() const {
   // The scene's own scale (1x) to the output's.
   return UpscaleWithin(upscaler_ ? upscaler_->MaxUpscaleRatio() : 0.0, targets_->scale4(), targets_->scene_scale4());
 }
+bool SceneFrames::NoteUpscalerSkip(const scene::View& view, const std::string& reason) {
+  ++upscaler_skips_;
+  last_upscaler_skip_frame_ = view.frame; last_upscaler_skip_session_ = view.session;
+  if (++upscaler_skip_reasons_[reason] == 1)
+    REXGPU_WARN("Temporal upscaler skipped frame {} of session {}: {}", view.frame, view.session, reason);
+  return false;
+}
 bool SceneFrames::Upscale(RenderTarget& target, Slot& slot, bool history) {
   // The provider (AMD FSR or Intel XeSS) switches while running: the other one
   // is released (after its GPU work) and the wanted one loaded once.
   const UpscalerProvider provider = TemporalUpscalerProvider();
   if (provider != upscaler_provider_) {
     upscaler_.reset();
+    upscaler_lease_ = 0;
     upscaler_provider_ = provider; upscaler_attempted_ = false;
   }
   const std::string name = UpscalerName(provider);
   if (!upscaler_) {
-    if (upscaler_attempted_) return false;
+    if (upscaler_attempted_) return NoteUpscalerSkip(slot.view, upscaler_state_);
     upscaler_attempted_ = true;
     std::string reason;
     upscaler_ = TemporalUpscaler::Load(provider, *submitter_, reason);
@@ -832,7 +849,7 @@ bool SceneFrames::Upscale(RenderTarget& target, Slot& slot, bool history) {
       upscaler_state_ = "unavailable: " + reason;
       WriteUpscalerStatus(*submitter_, name + " unavailable: " + reason);
       REXGPU_WARN("Temporal upscaler: {} unavailable, the original image is kept: {}", name, reason);
-      return false;
+      return NoteUpscalerSkip(slot.view, upscaler_state_);
     }
     upscaler_state_ = "loaded";
   }
@@ -842,7 +859,7 @@ bool SceneFrames::Upscale(RenderTarget& target, Slot& slot, bool history) {
     REXGPU_ERROR("Temporal upscaler: {} failed ({}); disabled, the original image is kept", name, error);
     upscaler_state_ = "failed: " + error; upscaler_.reset();
     WriteUpscalerStatus(*submitter_, name + " failed (" + error + ")");
-    return false;
+    return NoteUpscalerSkip(slot.view, upscaler_state_);
   }
   // native_scene_upscale above the provider's ratio: native-resolution AA instead.
   const bool limited = REXCVAR_GET(native_scene_upscale) && !UpscaleFits();
@@ -872,7 +889,7 @@ bool SceneFrames::Upscale(RenderTarget& target, Slot& slot, bool history) {
   if (!skip && !EnsureShared(upscaled_, VK_FORMAT_R16G16B16A16_SFLOAT, true, created, extent_output_width,
                              extent_output_height))
     skip = "output image";
-  if (skip) { ++upscaler_skips_; upscaler_state_ = std::string("skipped: ") + skip; return false; }
+  if (skip) { upscaler_state_ = std::string("skipped: ") + skip; return NoteUpscalerSkip(slot.view, skip); }
   const auto* device = submitter_->vulkan_device(); const auto& fn = device->functions();
   if (created) {
     VkDescriptorImageInfo info{linear_, upscaled_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -880,7 +897,8 @@ bool SceneFrames::Upscale(RenderTarget& target, Slot& slot, bool history) {
     write.descriptorCount = 1; write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; write.pImageInfo = &info;
     fn.vkUpdateDescriptorSets(device->device(), 1, &write, 0, nullptr);
   }
-  auto* commands = submitter_->OpenOutsideRenderPass(); if (!commands) return false;
+  auto* commands = submitter_->OpenOutsideRenderPass();
+  if (!commands) { upscaler_state_ = "skipped: no command buffer"; return NoteUpscalerSkip(slot.view, "no command buffer"); }
   slot.retire = std::max(slot.retire, submitter_->current());
   PadColor(commands, slot);
   for (ResolvedTexture* image : {&slot.images[kColor], &ndc_depth_, &slot.images[kMotion], &slot.images[kMasks]})
@@ -895,11 +913,18 @@ bool SceneFrames::Upscale(RenderTarget& target, Slot& slot, bool history) {
   frame.reactive = reactive ? &slot.images[kMasks] : nullptr; frame.output = &upscaled_;
   frame.width = render_width; frame.height = render_height; frame.jitter = slot.view.jitter;
   frame.output_width = extent_output_width; frame.output_height = extent_output_height;
-  frame.reset = !history; frame.camera = camera;
+  // The motion refers to the previous retained scene, which this provider
+  // may not have processed (SR off, a skipped dispatch, or a provider switch).
+  frame.reset = !history || !upscaler_lease_ || upscaler_lease_ != previous_lease_;
+  frame.camera = camera;
   frame.delta_ms = slot.view.delta_time * 1000.f; frame.meters_per_unit = slot.view.meters_per_unit;
   if (!upscaler_->Dispatch(frame)) {
-    ++upscaler_skips_; upscaler_state_ = "skipped: " + upscaler_->last_error(); return false;
+    upscaler_state_ = "skipped: " + upscaler_->last_error();
+    return NoteUpscalerSkip(slot.view, upscaler_->last_error());
   }
+  // The provider advances even if the following write-back fails.
+  upscaler_lease_ = slot.lease;
+  if (frame.reset) ++upscaler_history_resets_;
   targets_->NoteGraphicsStateChange();  // The provider leaves its own bindings.
   // Back into the title's scene color before its composition: RGB only, the
   // title's destination alpha stays.
@@ -915,7 +940,7 @@ bool SceneFrames::Upscale(RenderTarget& target, Slot& slot, bool history) {
   if (!DrawImage(*output, upscaled_, upscaled_set_, output_width, output_height, 7, output_x, output_y)) {
     ++failures_; upscaler_state_ = "failed: write-back";
     WriteUpscalerStatus(*submitter_, name + " failed (output)");
-    return false;
+    return NoteUpscalerSkip(slot.view, "write-back");
   }
   if (output != &target) targets_->edram().Written(*output, rect, kEdramPartMain);
   ++upscaled_count_;
@@ -982,16 +1007,30 @@ void SceneFrames::Report(const std::filesystem::path& path) {
        << ",\"debug_outputs\":" << debug_count_ << ",\"busy_skips\":" << busy_skips_ << ",\"rejected\":" << rejected_
        << ",\"failures\":" << failures_ << ",\"resets\":" << resets_ << ",\"title_resets\":" << title_resets_
        << ",\"jittered\":" << jittered_ << ",\"jitter_draws\":" << jitter_draws_ << ",\"opaque_snapshots\":" << opaque_count_
-       << ",\"upscaler\":\"" << upscaler_state_ << "\",\"upscaled\":" << upscaled_count_
+       << ",\"upscaler\":" << std::quoted(upscaler_state_) << ",\"upscaled\":" << upscaled_count_
        << ",\"upscaler_skips\":" << upscaler_skips_
-       << ",\"upscaled_width\":" << upscaled_.host_width << ",\"upscaled_height\":" << upscaled_.host_height
+       << ",\"upscaler_history_resets\":" << upscaler_history_resets_
+       << ",\"last_upscaler_skip_frame\":" << last_upscaler_skip_frame_
+       << ",\"last_upscaler_skip_session\":" << last_upscaler_skip_session_
+       << ",\"upscaler_skip_reasons\":{";
+  {
+    bool first = true;
+    for (const auto& [reason, count] : upscaler_skip_reasons_) {
+      file << (first ? "" : ",") << std::quoted(reason) << ':' << count;
+      first = false;
+    }
+  }
+  file << "},\"upscaled_width\":" << upscaled_.host_width << ",\"upscaled_height\":" << upscaled_.host_height
        << ",\"locked_volume_frames\":" << locked_frames_
        << ",\"frame_generation\":{\"written\":" << fg_written_ << ",\"hudless\":" << fg_hudless_count_
        << ",\"hudless_stretched\":" << fg_hudless_stretched_
        << ",\"hudless_width\":" << hudless_.host_width << ",\"hudless_height\":" << hudless_.host_height
        << ",\"hudless_guest_width\":" << hudless_guest_width_ << ",\"hudless_guest_height\":" << hudless_guest_height_
        << ",\"output_width\":" << fg_output_width_ << ",\"output_height\":" << fg_output_height_
-       << ",\"skips\":" << fg_skips_ << ",\"last_skip\":\"" << fg_skip_reason_ << "\",\"reset_reasons\":{";
+       << ",\"guest_output_width\":" << fg_guest_output_width_ << ",\"guest_output_height\":" << fg_guest_output_height_
+       << ",\"meters_per_unit\":" << fg_meters_per_unit_ << ",\"scene_rect\":";
+  JsonArray(file, fg_rect_);
+  file << ",\"skips\":" << fg_skips_ << ",\"last_skip\":\"" << fg_skip_reason_ << "\",\"reset_reasons\":{";
   {
     bool first_reason = true;
     for (const auto& [reason, count] : reset_reasons_) {
@@ -1172,6 +1211,7 @@ bool SceneFrames::WriteFrameGeneration(const ui::vulkan::VulkanPresenter::FrameG
   }
   const auto& f = fg_ended_;
   fg_output_width_ = output_width; fg_output_height_ = output_height;
+  fg_guest_output_width_ = guest_width; fg_guest_output_height_ = guest_height;
   const bool size_matches = hudless_.host_width == output_width && hudless_.host_height == output_height &&
       hudless_guest_width_ == guest_width && hudless_guest_height_ == guest_height;
   const bool stretch_hudless = f.hudless_stretch && !size_matches;
@@ -1279,6 +1319,7 @@ bool SceneFrames::WriteFrameGeneration(const ui::vulkan::VulkanPresenter::FrameG
                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   hudless.view = source.view; hudless.width = output_width; hudless.height = output_height;
   fg_written_frame_ = f; fg_ended_ = {};
+  fg_meters_per_unit_ = view.meters_per_unit;
   ++fg_written_;
   if (stretch_hudless) ++fg_hudless_stretched_;
   return true;

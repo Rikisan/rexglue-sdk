@@ -123,7 +123,7 @@ struct FgEvaluateInfo {
   uint32_t rect_width = 0, rect_height = 0;
   // The scene in the depth and motion images (aligned with the rectangle above).
   uint32_t render_x = 0, render_y = 0, render_width = 0, render_height = 0;
-  float motion_scale_x = 1, motion_scale_y = 1;  // To motion-image pixels.
+  float motion_scale_x = 1, motion_scale_y = 1;  // To normalized image displacement (pixels: 1 / size).
   float jitter_x = 0, jitter_y = 0;  // Clip space (NGX's DLSS-G convention).
   bool reset = false, depth_inverted = false;
   // On NGX's linearized depth (1 / (1 - depth), or 1 / depth inverted), to

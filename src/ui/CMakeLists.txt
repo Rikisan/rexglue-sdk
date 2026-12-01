@@ -187,6 +187,10 @@ if(REXGLUE_USE_VULKAN AND REXGLUE_DLSS_SDK_DIR)
 endif()
 
 if(REXGLUE_USE_VULKAN)
+    # fsr_spirv.h uses SPIR-V enums only; no glslang library is needed.
+    target_include_directories(rexui SYSTEM PUBLIC
+        $<BUILD_INTERFACE:${REXGLUE_ROOT}/thirdparty/glslang>
+    )
     target_link_libraries(rexui PUBLIC
         Vulkan::Headers
         GPUOpen::VulkanMemoryAllocator

@@ -11,7 +11,8 @@
 
 REXCVAR_DEFINE_STRING(native_temporal_upscaler, "off", "GPU",
     "Temporal upscaler on the title's scene (needs a scene producer; turns native_scene_frames on): off, "
-    "fsr3 (AMD FSR 3.1), fsr4 (AMD FSR 4 where the GPU offers it: Radeon RX 6000 and newer; elsewhere FSR 3.1, "
+    "fsr3 (AMD FSR 3.1; formatless storage-image reads/writes required), "
+    "fsr4 (AMD FSR 4 where the GPU offers it: Radeon RX 6000 and newer; elsewhere FSR 3.1, "
     "noted in logs/upscaler.log), xess (Intel XeSS SR: Intel Arc/Iris Xe, other GPUs with "
     "shaderStorageImageWriteWithoutFormat and mutable descriptors), dlss (NVIDIA DLSS SR, DLAA at native "
     "resolution: GeForce RTX); fsr = fsr3. With native_scene_upscale the "
@@ -34,6 +35,7 @@ REXCVAR_DEFINE_BOOL(native_fsr_reactive, true, "GPU",
 
 #if defined(REX_HAS_FSR_SDK) && REX_HAS_FSR_SDK && defined(_WIN32)
 #define REX_FSR_RUNTIME 1
+#include <rex/ui/vulkan/fsr_spirv.h>
 #include <rex/ui/vulkan/device.h>
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -66,11 +68,25 @@ TemporalUpscaler::ColorSpace TemporalUpscaler::SceneColorSpace(uint32_t color_fo
 #if REX_FSR_RUNTIME
 namespace {
 std::atomic<PFN_vkGetDeviceProcAddr> g_get_device_proc_addr{nullptr};
+VKAPI_ATTR VkResult VKAPI_CALL CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* info,
+    const VkAllocationCallbacks* allocator, VkShaderModule* module) {
+  const auto get = g_get_device_proc_addr.load(std::memory_order_relaxed);
+  const auto create = get ? reinterpret_cast<PFN_vkCreateShaderModule>(get(device, "vkCreateShaderModule")) : nullptr;
+  return ui::vulkan::CreateFsrShaderModule(create, device, info, allocator, module);
+}
+VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice device, const VkImageCreateInfo* info,
+                                           const VkAllocationCallbacks* allocator, VkImage* image) {
+  const auto get = g_get_device_proc_addr.load(std::memory_order_relaxed);
+  const auto create = get ? reinterpret_cast<PFN_vkCreateImage>(get(device, "vkCreateImage")) : nullptr;
+  return ui::vulkan::CreateFsrImage(create, device, info, allocator, image);
+}
 // Some drivers expose Vulkan 1.1+ core entry points but not the KHR aliases
 // the FidelityFX Vulkan backend asks for.
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char* name) {
   const auto get = g_get_device_proc_addr.load(std::memory_order_relaxed);
   if (!get || !name) return nullptr;
+  if (!std::strcmp(name, "vkCreateShaderModule")) return reinterpret_cast<PFN_vkVoidFunction>(CreateShaderModule);
+  if (!std::strcmp(name, "vkCreateImage")) return reinterpret_cast<PFN_vkVoidFunction>(CreateImage);
   if (auto proc = get(device, name)) return proc;
   static constexpr const char* kAliases[][2] = {
       {"vkGetBufferMemoryRequirements2KHR", "vkGetBufferMemoryRequirements2"},
@@ -134,6 +150,11 @@ class FsrUpscaler final : public TemporalUpscaler {
 };
 
 bool FsrUpscaler::Initialize(std::string& reason) {
+  const auto& features = submitter_->vulkan_device()->properties();
+  if (!features.shaderStorageImageReadWithoutFormat || !features.shaderStorageImageWriteWithoutFormat) {
+    reason = "FSR Vulkan needs formatless storage-image reads and writes on this GPU";
+    return false;
+  }
   create_ = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(module_, "ffxCreateContext"));
   destroy_ = reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(module_, "ffxDestroyContext"));
   query_ = reinterpret_cast<PfnFfxQuery>(GetProcAddress(module_, "ffxQuery"));
@@ -145,6 +166,10 @@ bool FsrUpscaler::Initialize(std::string& reason) {
       instance->functions().vkGetInstanceProcAddr(instance->instance(), "vkGetDeviceProcAddr"));
   if (!get) { reason = "vkGetDeviceProcAddr unavailable"; return false; }
   g_get_device_proc_addr.store(get, std::memory_order_relaxed);
+  ui::vulkan::SetFsrStorageFormatDevice(instance->instance(), instance->functions().vkGetInstanceProcAddr,
+                                        device->physical_device(), device->properties().apiVersion);
+  // The output, a storage image FidelityFX views as RGBA16F (dispatch.output).
+  ui::vulkan::FsrStorageFormats::Check(VK_FORMAT_R16G16B16A16_SFLOAT);
   // Available upscaler versions on this device (newest first): the fallback chain.
   VkDeviceContext context{device->device(), device->physical_device(), GetDeviceProcAddr};
   uint64_t count = 0;

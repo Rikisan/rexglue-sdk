@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -124,6 +125,28 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL FfxVkGetDeviceProcAddrCompat(VkDevice d
 #endif  // defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
 
 namespace {
+
+// The HUDless target reuses the swapchain pipelines, so their render passes
+// must have identical subpass dependencies as well as attachment formats.
+// Both targets can be read by frame generation after color output completes.
+std::array<VkSubpassDependency, 2> PaintRenderPassDependencies() {
+  std::array<VkSubpassDependency, 2> dependencies{};
+  dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+  dependencies[0].dstSubpass = 0;
+  dependencies[0].srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+  dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  dependencies[0].srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+  dependencies[0].dstAccessMask =
+      VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+  dependencies[1].srcSubpass = 0;
+  dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+  dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  dependencies[1].dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+  dependencies[1].srcAccessMask =
+      VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+  dependencies[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+  return dependencies;
+}
 
 // vkAcquireNextImageKHR waits without a timeout, and vkQueuePresentKHR runs
 // holding the queue the command processor submits to: either blocking this
@@ -985,8 +1008,10 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
   // paint_context_.DestroySwapchainAndVulkanSurface must be called before
   // returning.
 
-  // Update the render pass to the new format.
-  if (paint_context_.swapchain_render_pass_format != new_swapchain_format) {
+  // The replacement swapchain also changes the pass's final image layout.
+  if (paint_context_.swapchain_render_pass_format != new_swapchain_format ||
+      paint_context_.swapchain_render_pass_frame_generation !=
+          paint_context_.swapchain_frame_generation) {
     util::DestroyAndNullHandle(dfn.vkDestroyRenderPass, device,
                                paint_context_.swapchain_render_pass);
     paint_context_.swapchain_render_pass_format = new_swapchain_format;
@@ -1003,7 +1028,11 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
     render_pass_attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     render_pass_attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     render_pass_attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    render_pass_attachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    // AMD's replacement images are regular images, sampled by its present
+    // callback; only the real swapchain images use PRESENT_SRC_KHR.
+    render_pass_attachment.finalLayout = paint_context_.swapchain_frame_generation
+                                            ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                            : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     VkAttachmentReference render_pass_color_attachment;
     render_pass_color_attachment.attachment = 0;
     render_pass_color_attachment.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -1011,27 +1040,7 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
     render_pass_subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     render_pass_subpass.colorAttachmentCount = 1;
     render_pass_subpass.pColorAttachments = &render_pass_color_attachment;
-    VkSubpassDependency render_pass_dependencies[2];
-    render_pass_dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-    render_pass_dependencies[0].dstSubpass = 0;
-    // srcStageMask is the semaphore wait stage.
-    render_pass_dependencies[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    render_pass_dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    render_pass_dependencies[0].srcAccessMask = VK_ACCESS_MEMORY_READ_BIT;
-    // The main target can be used for UI drawing at any moment, which requires
-    // blending, so VK_ACCESS_COLOR_ATTACHMENT_READ_BIT is also included.
-    render_pass_dependencies[0].dstAccessMask =
-        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    render_pass_dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-    render_pass_dependencies[1].srcSubpass = 0;
-    render_pass_dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-    render_pass_dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    // Semaphores are signaled at VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT.
-    render_pass_dependencies[1].dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-    render_pass_dependencies[1].srcAccessMask =
-        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    render_pass_dependencies[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
-    render_pass_dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+    const auto render_pass_dependencies = PaintRenderPassDependencies();
     VkRenderPassCreateInfo render_pass_create_info;
     render_pass_create_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
     render_pass_create_info.pNext = nullptr;
@@ -1040,8 +1049,8 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
     render_pass_create_info.pAttachments = &render_pass_attachment;
     render_pass_create_info.subpassCount = 1;
     render_pass_create_info.pSubpasses = &render_pass_subpass;
-    render_pass_create_info.dependencyCount = uint32_t(rex::countof(render_pass_dependencies));
-    render_pass_create_info.pDependencies = render_pass_dependencies;
+    render_pass_create_info.dependencyCount = uint32_t(render_pass_dependencies.size());
+    render_pass_create_info.pDependencies = render_pass_dependencies.data();
     VkRenderPass new_render_pass;
     if (dfn.vkCreateRenderPass(device, &render_pass_create_info, nullptr, &new_render_pass) !=
         VK_SUCCESS) {
@@ -1053,6 +1062,8 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
     }
     paint_context_.swapchain_render_pass = new_render_pass;
     paint_context_.swapchain_render_pass_format = new_swapchain_format;
+    paint_context_.swapchain_render_pass_frame_generation =
+        paint_context_.swapchain_frame_generation;
     paint_context_.swapchain_render_pass_clear_load_op =
         render_pass_attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
   }
@@ -1715,6 +1726,9 @@ VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
     dlss_frame_generation->WaitForHeldPresent();
   }
   if (swapchain != VK_NULL_HANDLE) {
+    // The next swapchain counts its presents from 0: a new statistics window.
+    fg_stats_since = {};
+    fg_stats_real = fg_stats_generating = 0;
     completion_timeline.AwaitAllSubmissions();
     if (swapchain_dlss_frame_generation && dlss_frame_generation) {
       dlss_frame_generation->DetachSwapchain();
@@ -1889,7 +1903,7 @@ bool VulkanPresenter::CreateFrameGenerationHudless() {
                                paint_context_.fg_hudless_render_pass);
   }
   if (paint_context_.fg_hudless_render_pass == VK_NULL_HANDLE) {
-    // Compatible with the swapchain pass (same format): its pipelines draw here.
+    // Compatible with the swapchain pass: its pipelines draw here.
     VkAttachmentDescription attachment = {};
     attachment.format = format;
     attachment.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -1904,28 +1918,15 @@ bool VulkanPresenter::CreateFrameGenerationHudless() {
     subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     subpass.colorAttachmentCount = 1;
     subpass.pColorAttachments = &color_reference;
-    // Frame generation reads it in compute work queued after this paint.
-    VkSubpassDependency dependencies[2] = {};
-    dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-    dependencies[0].dstSubpass = 0;
-    dependencies[0].srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    dependencies[0].srcAccessMask = 0;
-    dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    dependencies[1].srcSubpass = 0;
-    dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-    dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    dependencies[1].dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    dependencies[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    const auto dependencies = PaintRenderPassDependencies();
     VkRenderPassCreateInfo render_pass_info = {};
     render_pass_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
     render_pass_info.attachmentCount = 1;
     render_pass_info.pAttachments = &attachment;
     render_pass_info.subpassCount = 1;
     render_pass_info.pSubpasses = &subpass;
-    render_pass_info.dependencyCount = 2;
-    render_pass_info.pDependencies = dependencies;
+    render_pass_info.dependencyCount = uint32_t(dependencies.size());
+    render_pass_info.pDependencies = dependencies.data();
     if (dfn.vkCreateRenderPass(device, &render_pass_info, nullptr,
                                &paint_context_.fg_hudless_render_pass) != VK_SUCCESS) {
       paint_context_.fg_hudless_render_pass = VK_NULL_HANDLE;
@@ -2989,13 +2990,15 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
       REXLOG_INFO(
           "Frame generation (DLSS): {:.1f} real FPS, {:.1f} shown, {} of {} real frames generated ({} new "
           "histories), display {:.0f} Hz, {}; histories in total: {} producer reset, {} after an error, {} "
-          "without a previous frame, {} after a frame without generation{}{}",
+          "without a previous frame, {} after a frame without generation; {} continued over backbuffers "
+          "without generation{}{}",
           double(paint_context_.fg_stats_real) / seconds, double(shown) / seconds,
           generated - paint_context_.fg_stats_presents_base, paint_context_.fg_stats_real,
           resets - paint_context_.fg_stats_resets_base,
           display_refresh_rate(), paint_context_.swapchain_is_fifo ? "FIFO" : "timed pacing",
           dlss_generation->reset_reasons()[0], dlss_generation->reset_reasons()[1],
           dlss_generation->reset_reasons()[2], dlss_generation->reset_reasons()[3],
+          dlss_generation->backbuffer_gaps(),
           dlss_generation->last_error().empty() ? "" : ", last issue: ", dlss_generation->last_error());
       paint_context_.fg_stats_since = now;
       paint_context_.fg_stats_presents_base = generated;

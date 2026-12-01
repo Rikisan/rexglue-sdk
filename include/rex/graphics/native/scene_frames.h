@@ -109,6 +109,7 @@ class SceneFrames {
   void DestroyImage(ResolvedTexture& image);
   bool Dispatch(Slot& current, Slot* previous, bool history, bool objects);
   bool Upscale(RenderTarget& target, Slot& slot, bool history);
+  bool NoteUpscalerSkip(const scene::View& view, const std::string& reason);
   // The slot's colour beyond its view: the view's edge repeated (upscaler input).
   void PadColor(CommandRecorder* commands, Slot& slot);
   // Frame-local image shared by all slots; recreated (after a GPU wait) on resize. True: (re)created.
@@ -117,7 +118,8 @@ class SceneFrames {
                     uint32_t width = 0, uint32_t height = 0);
   // At (x, y) of the target (a scene viewport off the origin).
   bool DrawImage(RenderTarget& target, ResolvedTexture& image, VkDescriptorSet set, uint32_t width,
-                 uint32_t height, uint32_t color_mask, uint32_t x = 0, uint32_t y = 0);
+                 uint32_t height, uint32_t color_mask, uint32_t x = 0, uint32_t y = 0,
+                 uint32_t source_width = 0, uint32_t source_height = 0);
   VkRenderPass PresentRenderPass(VkFormat format, VkSampleCountFlagBits samples);
   VkPipeline PresentPipeline(VkFormat format, uint32_t color_mask, VkSampleCountFlagBits samples);
   // The width x height corner (the view's part of a larger image).
@@ -152,6 +154,11 @@ class SceneFrames {
   uint32_t upscaler_misses_ = 0;
   std::string upscaler_state_ = "off";
   uint64_t upscaled_count_ = 0, upscaler_skips_ = 0;
+  // The retained scene last dispatched to this provider. Scene history alone
+  // may span frames for which SR was off or skipped.
+  uint64_t upscaler_lease_ = 0, upscaler_history_resets_ = 0;
+  std::map<std::string, uint64_t> upscaler_skip_reasons_;
+  uint64_t last_upscaler_skip_frame_ = 0, last_upscaler_skip_session_ = 0;
   uint64_t opaque_retire_ = 0, opaque_color_id_ = 0;  // The snapshot's source (reactive needs the retained colour's).
   scene::View pending_{};
   bool pending_valid_ = false, retained_ = false, opaque_taken_ = false, opaque_valid_ = false;
@@ -216,6 +223,8 @@ class SceneFrames {
   uint64_t fg_written_ = 0, fg_hudless_count_ = 0, fg_skips_ = 0;
   uint64_t fg_hudless_stretched_ = 0;
   uint32_t fg_output_width_ = 0, fg_output_height_ = 0;
+  float fg_meters_per_unit_ = 0;
+  uint32_t fg_guest_output_width_ = 0, fg_guest_output_height_ = 0;
   const char* fg_skip_reason_ = "none";
   std::map<std::string, uint64_t> fg_skip_reasons_;  // Reason -> count (report).
   std::map<std::string, uint64_t> reset_reasons_;    // History resets by reason (report).

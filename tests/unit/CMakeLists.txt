@@ -197,9 +197,11 @@ if(REXGLUE_USE_VULKAN)
     # The native renderer's draw state (Vulkan state values, no device).
     target_sources(unit_tests PRIVATE
         graphics/native_draw_state_test.cpp
+        graphics/fsr_spirv_test.cpp
         graphics/render_area_test.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/native/draw_state.cpp
     )
+    target_include_directories(unit_tests SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/thirdparty/glslang)
 endif()
 
 target_include_directories(unit_tests PRIVATE

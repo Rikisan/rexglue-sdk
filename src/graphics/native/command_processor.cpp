@@ -344,6 +344,7 @@ void NativeCommandProcessor::ShutdownModules() {
   }
   object_motion_.reset();
   scene_frames_init_failed_ = false;
+  scene_report_time_ = {};
   scene_resolve_pass_.reset();
   scene_last_draw_frame_ = 0; scene_last_jittered_ = false; scene_jitter_ = {}; scene_jitter_draws_ = 0;
   memexport_readback_.Shutdown();

@@ -105,6 +105,7 @@ class VulkanDevice {
     bool sampleRateShading = false;
     bool depthClamp = false;
     bool fillModeNonSolid = false;
+    bool wideLines = false;
     bool samplerAnisotropy = false;
     bool occlusionQueryPrecise = false;
     bool vertexPipelineStoresAndAtomics = false;
@@ -116,6 +117,15 @@ class VulkanDevice {
     // Storage images of formats like A2B10G10R10 (the guest output), for the
     // presenter's NVIDIA Image Scaling pass.
     bool shaderStorageImageExtendedFormats = false;
+    bool shaderStorageImageReadWithoutFormat = false;
+    bool shaderStorageImageWriteWithoutFormat = false;
+    // Runtime temporal providers use native 16-bit arithmetic when supported.
+    bool shaderInt16 = false;
+    bool shaderFloat16 = false;
+
+    // VK_KHR_compute_shader_derivatives / VK_NV_compute_shader_derivatives.
+    bool computeDerivativeGroupQuads = false;
+    bool computeDerivativeGroupLinear = false;
 
     // VK_KHR_sampler_mirror_clamp_to_edge (#15, promoted to 1.2)
 
@@ -132,6 +142,12 @@ class VulkanDevice {
     // VK_EXT_host_query_reset (promoted to 1.2)
 
     bool hostQueryReset = false;
+
+    // Vulkan 1.2; required by AMD's replacement swapchain.
+    bool timelineSemaphore = false;
+    // VK_KHR_internally_synchronized_queues, enabled only on request with AMD
+    // FSR frame generation (vulkan_internally_synchronized_queues).
+    bool internallySynchronizedQueues = false;
 
     // VK_KHR_portability_subset (#164)
 
@@ -338,6 +354,12 @@ class VulkanDevice {
                                   const uint32_t queue_index) const {
     return queue_families()[queue_family_index].queues[queue_index]->Acquire();
   }
+  // Every queue at once, for vendor calls that may use or wait for any queue
+  // on their own (Intel XeSS context calls). Never blocks while holding a queue
+  // another thread waits for, so holders of one queue can't deadlock with it.
+  std::vector<std::unique_lock<std::recursive_mutex>> AcquireAllQueues() const;
+  // The queue of this device with that handle; null if none.
+  Queue* FindQueue(VkQueue queue) const;
 
   struct MemoryTypes {
     uint32_t device_local = 0b0;

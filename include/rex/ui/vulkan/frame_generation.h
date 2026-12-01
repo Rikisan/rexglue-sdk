@@ -101,6 +101,9 @@ class VulkanFrameGeneration {
 
   VulkanDevice* device_ = nullptr;
   void* module_ = nullptr;
+  // amd_fidelityfx_framegeneration_vk.dll, its queue imports redirected to
+  // the queues' locks (the proxy's presenter calls Vulkan directly).
+  void* provider_module_ = nullptr;
   struct Functions;
   std::unique_ptr<Functions> functions_;
   void* swapchain_context_ = nullptr;  // ffxContext of the proxy swapchain.

@@ -461,9 +461,10 @@ class VulkanPresenter final : public Presenter {
 
     // Connection-specific.
 
-    // May be reused between connections if the format stays the same.
+    // Reused between connections with the same format and swapchain kind.
     VkRenderPass swapchain_render_pass = VK_NULL_HANDLE;
     VkFormat swapchain_render_pass_format = VK_FORMAT_UNDEFINED;
+    bool swapchain_render_pass_frame_generation = false;
     bool swapchain_render_pass_clear_load_op = false;
 
     VkSurfaceKHR vulkan_surface = VK_NULL_HANDLE;

@@ -738,6 +738,10 @@ bool FgEvaluate(VkCommandBuffer command_buffer, Handle* handle, const FgEvaluate
   NVSDK_NGX_Parameter_SetULL(handle->parameters, NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, info.frame_id);
   NVSDK_NGX_Parameter_SetF(handle->parameters, NVSDK_NGX_DLSSG_Parameter_LinearizedDepth_Scale,
                            info.depth_scale > 0 ? info.depth_scale : 1.f);
+  // The presenter prefills output from the real frame, including everything
+  // outside the scene. Keep those pixels instead of NGX's default copy.
+  NVSDK_NGX_Parameter_SetUI(handle->parameters, NVSDK_NGX_DLSSG_Parameter_EvalFlags,
+                           NVSDK_NGX_DLSSG_EvalFlags_UpdateOnlyInsideExtents);
   const NVSDK_NGX_Result result = NGX_VK_EVALUATE_DLSSG(command_buffer, handle->handle, handle->parameters, &eval, &opt);
   if (NVSDK_NGX_FAILED(result)) {
     error = "evaluate: " + ResultText(uint32_t(result));

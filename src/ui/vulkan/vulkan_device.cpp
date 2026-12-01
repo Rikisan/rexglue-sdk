@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -48,6 +49,12 @@ REXCVAR_DEFINE_BOOL(vulkan_require_fill_mode_non_solid, !REX_PLATFORM_MAC, "UI/V
                     "Require fillModeNonSolid support for Vulkan GPU emulation (disable to "
                     "allow fallback to solid fill for line/point polygon modes)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(vulkan_internally_synchronized_queues, false, "UI/Vulkan",
+                    "With AMD FSR frame generation: create the device's queues internally "
+                    "synchronized (VK_KHR_internally_synchronized_queues, where supported) instead "
+                    "of routing AMD's queue calls through the renderer's queue locks. Intel XeSS SR "
+                    "is then unavailable (its runtime gets queues with vkGetDeviceQueue).")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DECLARE(bool, gpu_device_lost_breadcrumbs);
 REXCVAR_DECLARE(bool, gpu_device_lost_setup_breadcrumbs);
@@ -85,6 +92,8 @@ size_t FeatureStructSize(VkStructureType type) {
                               VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT)
     XE_UI_VULKAN_FEATURE_SIZE(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
                               VkPhysicalDeviceShaderFloat16Int8Features)
+    XE_UI_VULKAN_FEATURE_SIZE(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR,
+                              VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR)
     XE_UI_VULKAN_FEATURE_SIZE(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
                               VkPhysicalDeviceShaderIntegerDotProductFeatures)
     XE_UI_VULKAN_FEATURE_SIZE(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES, VkPhysicalDevice8BitStorageFeatures)
@@ -432,6 +441,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 
   bool ext_EXT_present_mode_fifo_latest_ready = false;
   bool ext_KHR_present_mode_fifo_latest_ready = false;
+  bool ext_KHR_internally_synchronized_queues = false;
   if (with_swapchain) {
     // #2.
     XE_UI_VULKAN_STRUCT_EXTENSION(KHR_swapchain)
@@ -441,6 +451,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       // every one.
       XE_UI_VULKAN_LOCAL_EXTENSION(EXT_present_mode_fifo_latest_ready)
       XE_UI_VULKAN_LOCAL_EXTENSION(KHR_present_mode_fifo_latest_ready)
+      if (VulkanFrameGeneration::Requested() && REXCVAR_GET(vulkan_internally_synchronized_queues)) {
+        XE_UI_VULKAN_LOCAL_EXTENSION(KHR_internally_synchronized_queues)
+      }
     }
 #if REX_PLATFORM_WIN32
     // #256. Windows-only extension to control fullscreen exclusive behavior.
@@ -471,6 +484,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   bool ext_EXT_non_seamless_cube_map = false;
   bool ext_KHR_fragment_shader_barycentric = false;
   bool ext_NV_fragment_shader_barycentric = false;
+  bool ext_KHR_compute_shader_derivatives = false;
+  bool ext_NV_compute_shader_derivatives = false;
   if (with_gpu_emulation) {
     // #15.
     XE_UI_VULKAN_LOCAL_PROMOTED_EXTENSION(KHR_sampler_mirror_clamp_to_edge, 1, 2)
@@ -507,6 +522,10 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       // interpolation.
       XE_UI_VULKAN_LOCAL_EXTENSION(KHR_fragment_shader_barycentric)
       XE_UI_VULKAN_LOCAL_EXTENSION(NV_fragment_shader_barycentric)
+      // Runtime FSR shaders use compute derivatives. Enable the advertised
+      // extension and features before a provider is loaded or hot-switched.
+      XE_UI_VULKAN_LOCAL_EXTENSION(KHR_compute_shader_derivatives)
+      XE_UI_VULKAN_LOCAL_EXTENSION(NV_compute_shader_derivatives)
       // Required for non-black YCbCr border color parity with D3D12.
       XE_UI_VULKAN_STRUCT_EXTENSION(EXT_custom_border_color)
       // Required for true null descriptors in bindless texture bindings.
@@ -586,6 +605,13 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   VulkanFeatures<VkPhysicalDeviceVulkan13Features,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES>
       features_1_3;
+  VulkanFeatures<VkPhysicalDeviceInternallySynchronizedQueuesFeaturesKHR,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INTERNALLY_SYNCHRONIZED_QUEUES_FEATURES_KHR>
+      features_KHR_internally_synchronized_queues;
+  // KHR and NV have the same structure type; chain it only once.
+  VulkanFeatures<VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR>
+      features_compute_shader_derivatives;
   VulkanFeatures<VkPhysicalDevicePortabilitySubsetFeaturesKHR,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR>
       features_KHR_portability_subset;
@@ -651,6 +677,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     if (ext_KHR_portability_subset) {
       features_KHR_portability_subset.Link(supported_features_2, device_create_info);
     }
+    if (ext_KHR_compute_shader_derivatives || ext_NV_compute_shader_derivatives) {
+      features_compute_shader_derivatives.Link(supported_features_2, device_create_info);
+    }
     if (ext_1_2_KHR_driver_properties) {
       properties_1_2_KHR_driver_properties.pNext = properties_2.pNext;
       properties_2.pNext = &properties_1_2_KHR_driver_properties;
@@ -692,6 +721,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     }
     if (ext_EXT_present_mode_fifo_latest_ready || ext_KHR_present_mode_fifo_latest_ready) {
       features_KHR_present_mode_fifo_latest_ready.Link(supported_features_2, device_create_info);
+    }
+    if (ext_KHR_internally_synchronized_queues) {
+      features_KHR_internally_synchronized_queues.Link(supported_features_2, device_create_info);
     }
     ifn.vkGetPhysicalDeviceProperties2(physical_device, &properties_2);
     ifn.vkGetPhysicalDeviceFeatures2(physical_device, &supported_features_2);
@@ -824,6 +856,11 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
         std::max(queue_family.queues.size(), max_enabled_queues_per_family);
   }
   const std::vector<float> queue_priorities(max_enabled_queues_per_family, 1.0f);
+  // Opt-in (vulkan_internally_synchronized_queues): by default AMD's queue
+  // calls take the queues' locks (VulkanFrameGeneration), as ours do.
+  const bool internally_synchronized_queues =
+      ext_KHR_internally_synchronized_queues &&
+      features_KHR_internally_synchronized_queues.supported.internallySynchronizedQueues;
   std::vector<VkDeviceQueueCreateInfo> queue_create_infos;
   for (size_t queue_family_index = 0; queue_family_index < device->queue_families_.size();
        ++queue_family_index) {
@@ -834,7 +871,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     VkDeviceQueueCreateInfo& queue_create_info = queue_create_infos.emplace_back();
     queue_create_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
     queue_create_info.pNext = nullptr;
-    queue_create_info.flags = 0;
+    queue_create_info.flags = internally_synchronized_queues
+                                  ? VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR
+                                  : 0;
     queue_create_info.queueFamilyIndex = uint32_t(queue_family_index);
     queue_create_info.queueCount = uint32_t(queue_family.queues.size());
     queue_create_info.pQueuePriorities = queue_priorities.data();
@@ -970,16 +1009,35 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     XE_UI_VULKAN_FEATURE(shaderCullDistance)
     XE_UI_VULKAN_FEATURE(sparseBinding)
     XE_UI_VULKAN_FEATURE(sparseResidencyBuffer)
+    XE_UI_VULKAN_FEATURE(shaderInt16)
+    // Runtime FSR uses formatless float storage images; XeSS also requests
+    // formatless writes through its device requirements.
+    XE_UI_VULKAN_FEATURE(shaderStorageImageReadWithoutFormat)
+    XE_UI_VULKAN_FEATURE(shaderStorageImageWriteWithoutFormat)
   }
   // Presenter (NVIDIA Image Scaling writes the guest output format).
   XE_UI_VULKAN_FEATURE(shaderStorageImageExtendedFormats)
+  if (with_swapchain && VulkanFrameGeneration::Requested()) {
+    // The proxy's imported Vulkan calls bypass the backend proc-address bridge.
+    // Its fullscreen pipelines use a non-unit static line width.
+    XE_UI_VULKAN_FEATURE(wideLines)
+  }
+  if (ext_KHR_internally_synchronized_queues) {
+    XE_UI_VULKAN_FEATURE_2(features_KHR_internally_synchronized_queues, internallySynchronizedQueues)
+  }
 
   if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
+    // AMD's replacement swapchain uses timeline semaphores even with FG disabled
+    // for the current frame (menus and the first present included).
+    if (with_swapchain && VulkanFrameGeneration::Requested()) {
+      XE_UI_VULKAN_FEATURE_2(features_1_2, timelineSemaphore);
+    }
     if (with_gpu_emulation) {
       XE_UI_VULKAN_FEATURE_2(features_1_2, samplerMirrorClampToEdge);
       XE_UI_VULKAN_FEATURE_2(features_1_2, uniformBufferStandardLayout);
       XE_UI_VULKAN_FEATURE_2(features_1_2, scalarBlockLayout);
       XE_UI_VULKAN_FEATURE_2(features_1_2, hostQueryReset);
+      XE_UI_VULKAN_FEATURE_2(features_1_2, shaderFloat16);
     }
   } else {
     if (ext_1_2_KHR_sampler_mirror_clamp_to_edge) {
@@ -1102,6 +1160,10 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 
   if (ext_EXT_present_mode_fifo_latest_ready || ext_KHR_present_mode_fifo_latest_ready) {
     XE_UI_VULKAN_FEATURE_2(features_KHR_present_mode_fifo_latest_ready, presentModeFifoLatestReady)
+  }
+  if (ext_KHR_compute_shader_derivatives || ext_NV_compute_shader_derivatives) {
+    XE_UI_VULKAN_FEATURE_2(features_compute_shader_derivatives, computeDerivativeGroupQuads)
+    XE_UI_VULKAN_FEATURE_2(features_compute_shader_derivatives, computeDerivativeGroupLinear)
   }
 
 #undef XE_UI_VULKAN_LIMIT
@@ -1321,13 +1383,31 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
         ifn.vkGetDeviceProcAddr(device->device_, "vkGetQueueCheckpointDataNV"));
   }
 
+  const auto get_device_queue2 =
+      internally_synchronized_queues
+          ? reinterpret_cast<PFN_vkGetDeviceQueue2>(
+                ifn.vkGetDeviceProcAddr(device->device_, "vkGetDeviceQueue2"))
+          : nullptr;
+  if (internally_synchronized_queues && !get_device_queue2) {
+    REXLOG_ERROR("Internally synchronized Vulkan queues require vkGetDeviceQueue2");
+    return nullptr;
+  }
   for (size_t queue_family_index = 0; queue_family_index < device->queue_families_.size();
        ++queue_family_index) {
     QueueFamily& queue_family = device->queue_families_[queue_family_index];
     for (size_t queue_index = 0; queue_index < queue_family.queues.size(); ++queue_index) {
       VkQueue queue;
-      dfn.vkGetDeviceQueue(device->device_, uint32_t(queue_family_index), uint32_t(queue_index),
-                           &queue);
+      if (get_device_queue2) {
+        VkDeviceQueueInfo2 queue_info{};
+        queue_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2;
+        queue_info.flags = VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR;
+        queue_info.queueFamilyIndex = uint32_t(queue_family_index);
+        queue_info.queueIndex = uint32_t(queue_index);
+        get_device_queue2(device->device_, &queue_info, &queue);
+      } else {
+        dfn.vkGetDeviceQueue(device->device_, uint32_t(queue_family_index), uint32_t(queue_index),
+                             &queue);
+      }
       queue_family.queues[queue_index] = std::make_unique<Queue>(queue);
     }
   }
@@ -1492,6 +1572,41 @@ void VulkanDevice::LogBreadcrumbs(bool query_lost_device) const {
       }
     }
   }
+}
+
+std::vector<std::unique_lock<std::recursive_mutex>> VulkanDevice::AcquireAllQueues() const {
+  std::vector<std::recursive_mutex*> mutexes;
+  for (const QueueFamily& family : queue_families_)
+    for (const std::unique_ptr<Queue>& queue : family.queues) mutexes.push_back(&queue->mutex);
+  std::vector<std::unique_lock<std::recursive_mutex>> locks;
+  if (mutexes.empty()) return locks;
+  // std::lock's scheme for a run-time count: wait for one, try the rest; on a
+  // busy one let all go and wait for that one first.
+  size_t first = 0;
+  for (;;) {
+    locks.clear();
+    locks.emplace_back(*mutexes[first]);
+    size_t busy = mutexes.size();
+    for (size_t i = 1; i < mutexes.size(); ++i) {
+      const size_t index = (first + i) % mutexes.size();
+      std::unique_lock<std::recursive_mutex> lock(*mutexes[index], std::try_to_lock);
+      if (!lock.owns_lock()) {
+        busy = index;
+        break;
+      }
+      locks.push_back(std::move(lock));
+    }
+    if (busy == mutexes.size()) return locks;
+    first = busy;
+    std::this_thread::yield();
+  }
+}
+
+VulkanDevice::Queue* VulkanDevice::FindQueue(VkQueue queue) const {
+  for (const QueueFamily& family : queue_families_)
+    for (const std::unique_ptr<Queue>& candidate : family.queues)
+      if (candidate->queue == queue) return candidate.get();
+  return nullptr;
 }
 
 bool VulkanDevice::SetLost() noexcept {

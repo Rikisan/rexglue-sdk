@@ -151,6 +151,7 @@ class NativeCommandProcessor : public NullCommandProcessor {
   bool ProcessSceneFrameMarker(const title::SceneMarker& marker);
   bool scene_frames_init_failed_ = false;
   uint64_t scene_probe_count_ = 0;
+  std::chrono::steady_clock::time_point scene_report_time_{};
   uint64_t scene_last_draw_frame_ = 0, scene_last_draw_ordinal_ = 0;
   uint64_t scene_last_vs_hash_ = 0, scene_last_ps_hash_ = 0;
   uint32_t scene_last_system_flags_ = 0;

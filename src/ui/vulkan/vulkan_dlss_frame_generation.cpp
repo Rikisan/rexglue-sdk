@@ -177,7 +177,10 @@ void VulkanDlssFrameGeneration::ReleaseFeature() {
   reset_next_ = true;
 }
 
-void VulkanDlssFrameGeneration::NoteFrameWithoutGeneration() { generating_ = false; }
+void VulkanDlssFrameGeneration::NoteFrameWithoutGeneration() {
+  generating_ = false;
+  ++frame_id_;  // A backbuffer all the same (NGX's BackbufferFrameID).
+}
 
 namespace {
 void Barrier(const VulkanDevice::Functions& dfn, VkCommandBuffer command_buffer, VkImage image,
@@ -218,28 +221,38 @@ void Copy(const VulkanDevice::Functions& dfn, VkCommandBuffer command_buffer, Vk
 bool VulkanDlssFrameGeneration::Record(VkCommandBuffer command_buffer, const Frame& frame, VkImage real,
                                        VkImage generated) {
   const auto& dfn = device_->functions();
-  constexpr VkPipelineStageFlags kCompute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+  ++frame_id_;  // This real backbuffer, generated from or not.
+  // NGX records shader, transfer and layout-transition work, not only compute.
+  constexpr VkPipelineStageFlags kNgx = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
   constexpr VkPipelineStageFlags kTransfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
   // The real frame (its pass ended, PRESENT_SRC_KHR) into NGX's backbuffer.
   Barrier(dfn, command_buffer, real, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
           VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, kTransfer,
           VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-  Barrier(dfn, command_buffer, backbuffer_, kCompute, 0, VK_IMAGE_LAYOUT_UNDEFINED, kTransfer,
+  Barrier(dfn, command_buffer, backbuffer_, kNgx,
+          VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, kTransfer,
           VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
   Copy(dfn, command_buffer, real, swapchain_format_, backbuffer_, format_, extent_);
   Barrier(dfn, command_buffer, backbuffer_, kTransfer, VK_ACCESS_TRANSFER_WRITE_BIT,
-          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kCompute, VK_ACCESS_SHADER_READ_BIT,
+          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kNgx, VK_ACCESS_MEMORY_READ_BIT,
           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-  Barrier(dfn, command_buffer, output_, kTransfer, 0, VK_IMAGE_LAYOUT_UNDEFINED, kCompute,
-          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL);
+  Barrier(dfn, command_buffer, output_, kNgx,
+          VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, kTransfer,
+          VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+  // Keep the pixels outside the scene rectangle ourselves. FgEvaluate asks
+  // NGX to update only that rectangle, avoiding its default full-image copy
+  // whose shader-only barriers don't cover transfer accesses (nvbug 5482287).
+  // The real image is still TRANSFER_SRC_OPTIMAL, including any letterbox/UI.
+  Copy(dfn, command_buffer, real, swapchain_format_, output_, format_, extent_);
+  Barrier(dfn, command_buffer, output_, kTransfer, VK_ACCESS_TRANSFER_WRITE_BIT,
+          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kNgx,
+          VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL);
   // The inputs painted or written before (the frame without the HUD, depth, motion).
   VkMemoryBarrier inputs{};
   inputs.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-  inputs.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-  inputs.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  dfn.vkCmdPipelineBarrier(command_buffer,
-                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           kCompute, 0, 1, &inputs, 0, nullptr, 0, nullptr);
+  inputs.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+  inputs.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+  dfn.vkCmdPipelineBarrier(command_buffer, kNgx, kNgx, 0, 1, &inputs, 0, nullptr, 0, nullptr);
 
   bool generated_frame = false;
   const bool inputs_ok = frame.depth && frame.motion && frame.render_width && frame.render_height &&
@@ -259,6 +272,9 @@ bool VulkanDlssFrameGeneration::Record(VkCommandBuffer command_buffer, const Fra
       REXLOG_INFO("DLSS frame generation: feature {}x{} at {},{} of {}x{}, depth/motion {}x{}", frame.rect_width,
                   frame.rect_height, frame.rect_x, frame.rect_y, extent_.width, extent_.height, frame.render_width,
                   frame.render_height);
+      REXLOG_INFO("DLSS frame generation: output prefilled; NGX updates the scene rectangle only");
+      REXLOG_INFO("DLSS frame generation: pixel motion normalized by ({:g}, {:g})",
+                  1.f / float(frame.render_width), 1.f / float(frame.render_height));
       VulkanFrameGeneration::WriteStatus(*device_, "NVIDIA DLSS Frame Generation " + version_);
     } else {
       feature_failed_ = true;  // Not again each frame.
@@ -286,7 +302,10 @@ bool VulkanDlssFrameGeneration::Record(VkCommandBuffer command_buffer, const Fra
     // The depth and motion images cover the rectangle (their pixels: the motion's units).
     info.render_width = frame.render_width;
     info.render_height = frame.render_height;
-    info.motion_scale_x = info.motion_scale_y = 1.f;
+    // NGX DLSS-G's mvecScale normalizes the pixel displacement to image
+    // coordinates (nvsdk_ngx_params_dlssg.h); DLSS SR instead takes pixels.
+    info.motion_scale_x = 1.f / float(frame.render_width);
+    info.motion_scale_y = 1.f / float(frame.render_height);
     // Clip space (NGX's DLSS-G: not pixels as DLSS SR): pixels of the depth
     // image, content moved +x right, +y down; clip y up.
     info.jitter_x = 2.f * frame.jitter_x / float(frame.render_width);
@@ -329,8 +348,12 @@ bool VulkanDlssFrameGeneration::Record(VkCommandBuffer command_buffer, const Fra
     info.near_distance = frame.camera_near;
     info.far_distance = frame.camera_far > 0 ? frame.camera_far : 1.0e6f;
     info.fov_y = frame.fov_y; info.aspect = frame.aspect;
-    // Consecutive per backbuffer NGX gets (a jump would read as a cut).
-    info.frame_id = ++frame_id_;
+    // NGX's BackbufferFrameID: +1 per fully rendered backbuffer, also those
+    // presented without generation (nvsdk_ngx_defs_dlssg.h); a step over 1
+    // tells NGX backbuffers went between. Counted when the history continues.
+    info.frame_id = frame_id_;
+    if (!info.reset && evaluated_frame_id_ && frame_id_ != evaluated_frame_id_ + 1) ++backbuffer_gaps_;
+    evaluated_frame_id_ = frame_id_;
     last_frame_ = frame.frame;
     std::string error;
     if (ngx::FgEvaluate(command_buffer, feature_, info, error)) {
@@ -352,7 +375,10 @@ bool VulkanDlssFrameGeneration::Record(VkCommandBuffer command_buffer, const Fra
   Barrier(dfn, command_buffer, generated, kTransfer, 0, VK_IMAGE_LAYOUT_UNDEFINED, kTransfer,
           VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
   if (generated_frame && debug != 1) {
-    Barrier(dfn, command_buffer, output_, kCompute, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL,
+    // NGX also records transfers and layout transitions. A compute-only source
+    // misses their writes even when evaluation finishes in GENERAL layout.
+    Barrier(dfn, command_buffer, output_, kNgx,
+            VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL,
             kTransfer, VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     Copy(dfn, command_buffer, output_, format_, generated, swapchain_format_, extent_);
     if (debug == 2) {

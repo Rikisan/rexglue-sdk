@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include <fmt/format.h>
@@ -44,6 +45,7 @@ REXCVAR_DEFINE_BOOL(native_frame_generation_debug_checking, false, "GPU",
 
 #if defined(REX_HAS_FSR_SDK) && REX_HAS_FSR_SDK && defined(_WIN32)
 #define REX_FSR_FG_RUNTIME 1
+#include <rex/ui/vulkan/fsr_spirv.h>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -89,10 +91,146 @@ std::atomic<PFN_vkGetDeviceProcAddr> g_get_device_proc_addr{nullptr};
 // and the presenter: the proxy submits to it under the device's queue lock.
 std::atomic<VulkanDevice*> g_game_device{nullptr};
 
+// AMD's frame generation DLL (the proxy swapchain: its presenter thread, and
+// waits inside Configure when generation switches on or off) calls the queue
+// functions straight from vulkan-1.dll. Its imports of them are redirected
+// here (RedirectQueueImports): each takes the queue's lock, as the renderer's
+// calls do (VulkanDevice::Queue), so the queues need no internal sync.
+struct VulkanQueueFunctions {
+  PFN_vkQueueSubmit queue_submit = nullptr;
+  PFN_vkQueuePresentKHR queue_present = nullptr;
+  PFN_vkQueueWaitIdle queue_wait_idle = nullptr;
+  PFN_vkDeviceWaitIdle device_wait_idle = nullptr;
+} g_vulkan;
+
+VulkanDevice::Queue* LockedQueue(VkQueue queue) {
+  VulkanDevice* device = g_game_device.load(std::memory_order_acquire);
+  return device ? device->FindQueue(queue) : nullptr;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo* submits,
+                                           VkFence fence) {
+  if (VulkanDevice::Queue* locked = LockedQueue(queue)) {
+    const VulkanDevice::Queue::Acquisition acquisition = locked->Acquire();
+    return g_vulkan.queue_submit(queue, count, submits, fence);
+  }
+  return g_vulkan.queue_submit(queue, count, submits, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL QueuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
+  if (VulkanDevice::Queue* locked = LockedQueue(queue)) {
+    const VulkanDevice::Queue::Acquisition acquisition = locked->Acquire();
+    return g_vulkan.queue_present(queue, info);
+  }
+  return g_vulkan.queue_present(queue, info);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL QueueWaitIdle(VkQueue queue) {
+  if (VulkanDevice::Queue* locked = LockedQueue(queue)) {
+    const VulkanDevice::Queue::Acquisition acquisition = locked->Acquire();
+    return g_vulkan.queue_wait_idle(queue);
+  }
+  return g_vulkan.queue_wait_idle(queue);
+}
+
+// Each queue in turn under its lock: the work submitted before the call done,
+// as with the whole device. Never all locks at once: a batch waiting for a
+// later submit by another thread can't block it forever.
+VKAPI_ATTR VkResult VKAPI_CALL DeviceWaitIdle(VkDevice device) {
+  VulkanDevice* game = g_game_device.load(std::memory_order_acquire);
+  if (!game || game->device() != device) return g_vulkan.device_wait_idle(device);
+  VkResult result = VK_SUCCESS;
+  for (const VulkanDevice::QueueFamily& family : game->queue_families()) {
+    for (const std::unique_ptr<VulkanDevice::Queue>& queue : family.queues) {
+      const VulkanDevice::Queue::Acquisition acquisition = queue->Acquire();
+      const VkResult queue_result = g_vulkan.queue_wait_idle(queue->queue);
+      if (queue_result != VK_SUCCESS && result == VK_SUCCESS) result = queue_result;
+    }
+  }
+  return result;
+}
+
+const std::pair<const char*, PFN_vkVoidFunction> kQueueHooks[] = {
+    {"vkQueueSubmit", reinterpret_cast<PFN_vkVoidFunction>(QueueSubmit)},
+    {"vkQueuePresentKHR", reinterpret_cast<PFN_vkVoidFunction>(QueuePresent)},
+    {"vkQueueWaitIdle", reinterpret_cast<PFN_vkVoidFunction>(QueueWaitIdle)},
+    {"vkDeviceWaitIdle", reinterpret_cast<PFN_vkVoidFunction>(DeviceWaitIdle)}};
+
+PFN_vkVoidFunction QueueHook(const char* name) {
+  for (const auto& [hook_name, hook] : kQueueHooks)
+    if (!std::strcmp(name, hook_name)) return hook;
+  return nullptr;
+}
+
+// Points the module's vulkan-1.dll imports of the queue functions at the hooks
+// (the DLL file is unchanged). The number of hooked imports (again: counted).
+size_t RedirectQueueImports(HMODULE module) {
+  HMODULE vulkan = GetModuleHandleW(L"vulkan-1.dll");
+  if (!module || !vulkan) return 0;
+  g_vulkan.queue_submit = reinterpret_cast<PFN_vkQueueSubmit>(GetProcAddress(vulkan, "vkQueueSubmit"));
+  g_vulkan.queue_present = reinterpret_cast<PFN_vkQueuePresentKHR>(GetProcAddress(vulkan, "vkQueuePresentKHR"));
+  g_vulkan.queue_wait_idle = reinterpret_cast<PFN_vkQueueWaitIdle>(GetProcAddress(vulkan, "vkQueueWaitIdle"));
+  g_vulkan.device_wait_idle = reinterpret_cast<PFN_vkDeviceWaitIdle>(GetProcAddress(vulkan, "vkDeviceWaitIdle"));
+  if (!g_vulkan.queue_submit || !g_vulkan.queue_present || !g_vulkan.queue_wait_idle ||
+      !g_vulkan.device_wait_idle)
+    return 0;
+  auto* base = reinterpret_cast<uint8_t*>(module);
+  const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+  const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+  const IMAGE_DATA_DIRECTORY& imports = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+  if (!imports.VirtualAddress) return 0;
+  size_t hooked = 0;
+  for (auto* entry = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + imports.VirtualAddress); entry->Name;
+       ++entry) {
+    if (lstrcmpiA(reinterpret_cast<const char*>(base + entry->Name), "vulkan-1.dll")) continue;
+    auto* names = reinterpret_cast<IMAGE_THUNK_DATA*>(
+        base + (entry->OriginalFirstThunk ? entry->OriginalFirstThunk : entry->FirstThunk));
+    auto* slots = reinterpret_cast<IMAGE_THUNK_DATA*>(base + entry->FirstThunk);
+    for (; names->u1.AddressOfData; ++names, ++slots) {
+      if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+      const auto* by_name = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData);
+      const PFN_vkVoidFunction hook = QueueHook(by_name->Name);
+      if (!hook) continue;
+      const auto value = reinterpret_cast<ULONG_PTR>(hook);
+      if (slots->u1.Function != value) {
+        DWORD protection = 0;
+        if (!VirtualProtect(&slots->u1.Function, sizeof(slots->u1.Function), PAGE_READWRITE, &protection))
+          continue;
+        slots->u1.Function = value;
+        VirtualProtect(&slots->u1.Function, sizeof(slots->u1.Function), protection, &protection);
+      }
+      ++hooked;
+    }
+  }
+  return hooked;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* info,
+    const VkAllocationCallbacks* allocator, VkShaderModule* module) {
+  const auto get = g_get_device_proc_addr.load(std::memory_order_relaxed);
+  const auto create = get ? reinterpret_cast<PFN_vkCreateShaderModule>(get(device, "vkCreateShaderModule")) : nullptr;
+  return CreateFsrShaderModule(create, device, info, allocator, module);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice device, const VkImageCreateInfo* info,
+                                           const VkAllocationCallbacks* allocator, VkImage* image) {
+  const auto get = g_get_device_proc_addr.load(std::memory_order_relaxed);
+  const auto create = get ? reinterpret_cast<PFN_vkCreateImage>(get(device, "vkCreateImage")) : nullptr;
+  return CreateFsrImage(create, device, info, allocator, image);
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char* name) {
   const auto get = g_get_device_proc_addr.load(std::memory_order_relaxed);
-  if (!get || !name) return nullptr;
-  if (auto proc = get(device, name)) return proc;
+  if (!get || !name)
+    return nullptr;
+  if (!std::strcmp(name, "vkCreateShaderModule"))
+    return reinterpret_cast<PFN_vkVoidFunction>(CreateShaderModule);
+  if (!std::strcmp(name, "vkCreateImage"))
+    return reinterpret_cast<PFN_vkVoidFunction>(CreateImage);
+  if (g_vulkan.queue_submit)
+    if (const PFN_vkVoidFunction hook = QueueHook(name)) return hook;
+  if (auto proc = get(device, name))
+    return proc;
   // Vulkan 1.1+ core entry points some drivers don't expose under the KHR names.
   static constexpr const char* kAliases[][2] = {
       {"vkGetBufferMemoryRequirements2KHR", "vkGetBufferMemoryRequirements2"},
@@ -230,6 +368,19 @@ std::unique_ptr<VulkanFrameGeneration> VulkanFrameGeneration::Create(VulkanDevic
                                                                      std::string& reason) {
 #if REX_FSR_FG_RUNTIME
   // Next to the executable (staged with the native GPU plugin).
+  if (!device.properties().wideLines) {
+    reason = "FSR Vulkan swapchain needs wideLines enabled for its fullscreen pipelines";
+    return nullptr;
+  }
+  if (!device.properties().timelineSemaphore) {
+    reason = "FSR Vulkan frame generation needs timeline semaphores enabled on this GPU";
+    return nullptr;
+  }
+  if (!device.properties().shaderStorageImageReadWithoutFormat ||
+      !device.properties().shaderStorageImageWriteWithoutFormat) {
+    reason = "FSR Vulkan needs formatless storage-image reads and writes on this GPU";
+    return nullptr;
+  }
   HMODULE module = LoadLibraryW(L"amd_fidelityfx_loader_vk.dll");
   if (!module) {
     reason = "amd_fidelityfx_loader_vk.dll not found next to the executable";
@@ -257,6 +408,29 @@ std::unique_ptr<VulkanFrameGeneration> VulkanFrameGeneration::Create(VulkanDevic
     return nullptr;
   }
   g_get_device_proc_addr.store(get, std::memory_order_relaxed);
+  SetFsrStorageFormatDevice(instance->instance(), instance->functions().vkGetInstanceProcAddr,
+                            device.physical_device(), device.properties().apiVersion);
+  g_game_device.store(&device, std::memory_order_release);
+  // The provider DLL beside the loader (the file it uses; kept loaded with
+  // ours): its queue calls under the queues' locks before any of it runs.
+  wchar_t loader_path[MAX_PATH];
+  const DWORD loader_length = GetModuleFileNameW(module, loader_path, MAX_PATH);
+  const std::filesystem::path provider_name = L"amd_fidelityfx_framegeneration_vk.dll";
+  const std::filesystem::path provider_path =
+      loader_length && loader_length < MAX_PATH
+          ? std::filesystem::path(loader_path).parent_path() / provider_name
+          : provider_name;
+  generation->provider_module_ = LoadLibraryW(provider_path.c_str());
+  const size_t hooked = RedirectQueueImports(static_cast<HMODULE>(generation->provider_module_));
+  if (hooked >= std::size(kQueueHooks)) {
+    REXLOG_INFO("FSR frame generation: AMD's queue calls take the renderer's queue locks ({} imports){}",
+                hooked, device.properties().internallySynchronizedQueues ? "; queues internally synchronized" : "");
+  } else if (!device.properties().internallySynchronizedQueues) {
+    REXLOG_WARN("FSR frame generation: {} of {} AMD queue imports redirected ({}); its presenter's queue calls "
+                "may race the renderer's (vulkan_internally_synchronized_queues covers them where supported)",
+                hooked, std::size(kQueueHooks),
+                generation->provider_module_ ? "unexpected imports" : "amd_fidelityfx_framegeneration_vk.dll not loaded");
+  }
   // The frame generation and swapchain versions on this device, newest first.
   VkDeviceContext context{device.device(), device.physical_device(), GetDeviceProcAddr};
   ListVersions(f.query, context, FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION, generation->version_ids_,
@@ -278,7 +452,6 @@ std::unique_ptr<VulkanFrameGeneration> VulkanFrameGeneration::Create(VulkanDevic
     generation->fallback_note_ = " (FSR 4 unavailable on this GPU)";
     REXLOG_WARN("FSR frame generation: FSR 4 is not offered for this GPU, FSR 3 instead");
   }
-  g_game_device.store(&device, std::memory_order_release);
   return generation;
 #else
   (void)device;
@@ -291,6 +464,9 @@ VulkanFrameGeneration::~VulkanFrameGeneration() {
 #if REX_FSR_FG_RUNTIME
   // The presenter destroys the swapchain (DestroySwapchain) first.
   if (module_) FreeLibrary(static_cast<HMODULE>(module_));
+  if (provider_module_) FreeLibrary(static_cast<HMODULE>(provider_module_));
+  // Redirected imports of a module the loader keeps call through unlocked.
+  g_game_device.store(nullptr, std::memory_order_release);
 #endif
 }
 
@@ -407,7 +583,8 @@ bool VulkanFrameGeneration::CreateSwapchain(VkSurfaceKHR surface, const VkSwapch
   ffxOverrideVersion override_version{};
   override_version.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
   const std::vector<size_t> order = FsrVersionOrder(swapchain_names_, major_);
-  // The proxy may wait on the game queue (idle) while creating: not under its lock here.
+  // The proxy may wait on the game queue (idle) while creating: not under its
+  // lock here (its redirected queue calls take the locks themselves).
   ffxReturnCode_t result = FFX_API_RETURN_ERROR;
   for (size_t i = 0; i < std::max<size_t>(order.size(), 1); ++i) {
     swapchain_context_ = nullptr;
@@ -519,8 +696,11 @@ uint64_t VulkanFrameGeneration::PresentCount(VkSwapchainKHR swapchain) const {
 void VulkanFrameGeneration::DestroyContext(VkSwapchainKHR swapchain) {
 #if REX_FSR_FG_RUNTIME
   if (!context_) return;
-  // Disabling waits for the proxy's work that uses the context's resources.
-  Configure(swapchain, false, nullptr);
+  // AMD's order: generation off, the proxy's presents (and the generation work
+  // they wait for) done, then the context with the resources they used.
+  if (!Configure(swapchain, false, nullptr))
+    REXLOG_WARN("FSR frame generation: disabling before the context's destruction failed");
+  WaitForPresents();
   functions_->destroy(reinterpret_cast<ffxContext*>(&context_), nullptr);
 #else
   (void)swapchain;

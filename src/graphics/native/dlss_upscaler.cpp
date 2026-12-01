@@ -106,7 +106,13 @@ bool DlssUpscaler::Initialize(std::string& reason) {
   return true;
 }
 
-DlssUpscaler::~DlssUpscaler() { RetireFeature(); }
+DlssUpscaler::~DlssUpscaler() {
+  RetireFeature();
+  // CmdExternal keeps this as Replay's user pointer, including its counters
+  // and failure flag. Retiring the NGX handle alone doesn't keep this alive
+  // when the SR provider is switched or the scene consumer shuts down.
+  submitter_->AwaitAll();
+}
 
 void DlssUpscaler::RetireFeature() {
   if (!feature_) return;

@@ -119,6 +119,9 @@ class VulkanDlssFrameGeneration {
   // frame between went without generation).
   std::array<uint64_t, 4> reset_reasons() const { return reset_reasons_; }
   uint64_t held_presents() const { return held_presents_; }
+  // Evaluations continuing a history over backbuffers presented without
+  // generation (their frame ID steps by more than 1).
+  uint64_t backbuffer_gaps() const { return backbuffer_gaps_; }
   // A frame was generated recently (the refresher holds the real frame rate).
   bool generating() const { return generating_; }
 
@@ -147,7 +150,9 @@ class VulkanDlssFrameGeneration {
   ngx::Handle* feature_ = nullptr;
   uint32_t feature_width_ = 0, feature_height_ = 0, feature_render_width_ = 0, feature_render_height_ = 0;
   bool feature_failed_ = false;
-  uint64_t frame_id_ = 1;  // +1 per backbuffer given to NGX (consecutive: one history).
+  uint64_t frame_id_ = 1;  // +1 per real backbuffer, generated from or not (NGX's contract).
+  uint64_t evaluated_frame_id_ = 0;  // The backbuffer last given to NGX.
+  uint64_t backbuffer_gaps_ = 0;
   uint64_t last_frame_ = 0;  // The producer frame of that backbuffer.
   bool reset_next_ = true;
   uint64_t generated_frames_ = 0, held_presents_ = 0, resets_ = 0;

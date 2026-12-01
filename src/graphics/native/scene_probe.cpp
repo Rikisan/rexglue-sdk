@@ -347,8 +347,16 @@ bool NativeCommandProcessor::ProcessSceneFrameMarker(const title::SceneMarker& m
       // The host may hard-exit after title termination; persist during the
       // stream too rather than relying on ShutdownContext being reached.
       scene_frames_->NoteJitterDraws(scene_jitter_draws_);
-      if (!directory.empty() && ((marker.flags & title::kSceneCapture) || marker.frame == 1 || marker.frame % 300 == 0))
-        scene_frames_->Report(directory / "frame-consumer.json");
+      if (!directory.empty()) {
+        // A 300-frame interval becomes tens of seconds under validation and
+        // can miss the final provider switch before the host hard-exits.
+        const auto now = std::chrono::steady_clock::now();
+        if ((marker.flags & title::kSceneCapture) || marker.frame == 1 ||
+            now - scene_report_time_ >= std::chrono::seconds(1)) {
+          scene_frames_->Report(directory / "frame-consumer.json");
+          scene_report_time_ = now;
+        }
+      }
       // Jitter the next frame's scene draws into the targets this frame retained.
       scene_jitter_ = {};
       // Explicit phase count, else what the temporal upscaler asks for.

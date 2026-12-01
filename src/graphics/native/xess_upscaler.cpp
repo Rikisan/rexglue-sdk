@@ -119,6 +119,14 @@ class XessUpscaler final : public TemporalUpscaler {
 };
 
 bool XessUpscaler::Initialize(std::string& reason) {
+  // The pinned XeSS runtime retrieves its own queue with vkGetDeviceQueue,
+  // invalid for internally synchronized queues (01841), which only the opt-in
+  // vulkan_internally_synchronized_queues creates. Its context API accepts
+  // neither queue flags nor Vulkan proc callbacks: rejected before the DLL.
+  if (submitter_->vulkan_device()->properties().internallySynchronizedQueues) {
+    reason = "XeSS SR needs ordinary Vulkan queues; restart with vulkan_internally_synchronized_queues off";
+    return false;
+  }
   create_context_ = Get<decltype(create_context_)>("xessVKCreateContext");
   build_pipelines_ = Get<decltype(build_pipelines_)>("xessVKBuildPipelines");
   build_status_ = Get<decltype(build_status_)>("xessGetPipelineBuildStatus");
@@ -140,8 +148,13 @@ bool XessUpscaler::Initialize(std::string& reason) {
              (device->xess_note().empty() ? std::string("unknown") : device->xess_note());
     return false;
   }
-  const xess_result_t result = create_context_(device->vulkan_instance()->instance(), device->physical_device(),
-                                               device->device(), &context_);
+  xess_result_t result;
+  {
+    // XeSS submits to and waits for its queue itself: no other queue use meanwhile.
+    const auto queues = device->AcquireAllQueues();
+    result = create_context_(device->vulkan_instance()->instance(), device->physical_device(), device->device(),
+                             &context_);
+  }
   if (result != XESS_RESULT_SUCCESS || !context_) {
     context_ = nullptr;
     reason = "context creation failed: " + ui::vulkan::XessResultText(result);
@@ -177,9 +190,12 @@ bool XessUpscaler::Initialize(std::string& reason) {
 
 XessUpscaler::~XessUpscaler() {
   submitter_->AwaitAll();  // Replayed executes reference the context.
-  // A pending background build finishes before the context goes.
-  if (context_) destroy_context_(context_);
   const auto* device = submitter_->vulkan_device();
+  // A pending background build finishes before the context goes.
+  if (context_) {
+    const auto queues = device->AcquireAllQueues();
+    destroy_context_(context_);
+  }
   if (pipeline_cache_) {
     SaveCache();
     device->functions().vkDestroyPipelineCache(device->device(), pipeline_cache_, nullptr);
@@ -240,7 +256,11 @@ bool XessUpscaler::Init(uint32_t input_width, uint32_t input_height, uint32_t ou
   params.outputResolution = output; params.qualitySetting = init_quality_; params.initFlags = flags;
   params.pipelineCache = pipeline_cache_;
   const uint64_t start = GetTickCount64();
-  const xess_result_t result = init_(context_, &params);
+  xess_result_t result;
+  {
+    const auto queues = submitter_->vulkan_device()->AcquireAllQueues();
+    result = init_(context_, &params);
+  }
   if (result != XESS_RESULT_SUCCESS) {
     // Not again each frame: the provider is given up (SceneFrames sees failed()).
     last_error_ = "init failed: " + ui::vulkan::XessResultText(result);
