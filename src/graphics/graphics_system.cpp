@@ -177,9 +177,9 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
 
   // Guest vblank timer based on the configured guest video mode, paced like
   // xenia-canary's frame limiter: on Windows, missed vblanks are dropped rather
-  // than delivered in a burst, and 90% of the period is slept with the rest
-  // spun; elsewhere, paced to a deadline, giving up beats more than
-  // kMaxVblankCatchUp late.
+  // than delivered in a burst, and the period is slept up to its last
+  // millisecond with the rest spun; elsewhere, paced to a deadline, giving up
+  // beats more than kMaxVblankCatchUp late.
   vsync_worker_running_ = true;
   vsync_worker_thread_ = system::object_ref<system::XHostThread>(
       new system::XHostThread(kernel_state_, 128 * 1024, 0, [this]() {
@@ -212,13 +212,28 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
           const uint64_t vsync_interval_ticks =
               std::max(uint64_t(1), uint64_t(double(guest_tick_frequency) / vblank_rate_hz));
           const uint64_t current_time = chrono::Clock::QueryGuestTickCount();
-          if (current_time - last_frame_time >= vsync_interval_ticks) {
+          const uint64_t elapsed_ticks = current_time - last_frame_time;
+          if (elapsed_ticks >= vsync_interval_ticks) {
             // Drop the missed beats: a burst of vblanks after a stall would make
             // the title fast-forward through several frames at once.
             last_frame_time = current_time;
             MarkVblank();
-            // Sleep for 90% of the period, spin for the rest.
-            rex::thread::Sleep(std::chrono::microseconds(int64_t(period_ns * 0.9 / 1000.0)));
+            continue;
+          }
+          // Sleep toward the deadline and spin only its end: the
+          // high-resolution timer can wake most of a millisecond late (edge
+          // 19a9d5b27). Sleeping a fixed 90% of the period spun about 1.7 ms
+          // of every 60 Hz period, a tenth of a core and its SMT sibling. The
+          // spin is the last millisecond, but no more than a tenth of the
+          // period: a whole millisecond would be 14% of a core at 144 Hz and
+          // 24% at 240 Hz.
+          const double remaining_ns =
+              double(vsync_interval_ticks - elapsed_ticks) * period_ns /
+              double(vsync_interval_ticks);
+          const double spin_ns = std::min(1000000.0, period_ns * 0.1);
+          const int64_t sleep_us = int64_t((remaining_ns - spin_ns) / 1000.0);
+          if (sleep_us > 0) {
+            rex::thread::Sleep(std::chrono::microseconds(sleep_us));
           }
 #else
           MarkVblank();

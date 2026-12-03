@@ -254,6 +254,34 @@ const std::array<float, 4> ShaderInterpreter::GetFloatConstant(uint32_t address,
   return value;
 }
 
+float ShaderInterpreter::Max4(const float lanes[4]) {
+  float result = lanes[3];
+  for (uint32_t i = 3; i-- > 0;) {
+    if (std::isgreaterequal(lanes[i], result)) {
+      result = lanes[i];
+    }
+  }
+  return result;
+}
+
+bool ShaderInterpreter::MulsPrev2Multiplies(float previous_scalar, float src0_b) {
+  return std::isgreater(previous_scalar, -FLT_MAX) && std::isgreater(src0_b, 0.0f);
+}
+
+float ShaderInterpreter::CubeMajorAxisTimes2(float major_axis) {
+  if (std::isnan(major_axis)) {
+    return major_axis;
+  }
+  if (major_axis == 0.0f) {
+    return 0.0f;
+  }
+  float result = major_axis * 2.0f;
+  if (std::isinf(result) && !std::isinf(major_axis)) {
+    return major_axis < 0.0f ? -FLT_MAX : FLT_MAX;
+  }
+  return result;
+}
+
 float ShaderInterpreter::ReduceFloatPrecision(float value, uint32_t mantissa_bits) {
   assert_true(mantissa_bits > 0 && mantissa_bits < 23);
 
@@ -482,21 +510,10 @@ void ShaderInterpreter::ExecuteAluInstruction(ucode::AluInstruction instr) {
           vector_result[2] = x;
           vector_result[3] = x_negative ? 1.0f : 0.0f;
         }
-        vector_result[2] *= 2.0f;
+        vector_result[2] = CubeMajorAxisTimes2(vector_result[2]);
       } break;
       case ucode::AluVectorOpcode::kMax4: {
-        if (std::isgreaterequal(vector_operands[0][0], vector_operands[0][1]) &&
-            std::isgreaterequal(vector_operands[0][0], vector_operands[0][2]) &&
-            std::isgreaterequal(vector_operands[0][0], vector_operands[0][3])) {
-          vector_result[0] = vector_operands[0][0];
-        } else if (std::isgreaterequal(vector_operands[0][1], vector_operands[0][2]) &&
-                   std::isgreaterequal(vector_operands[0][1], vector_operands[0][3])) {
-          vector_result[0] = vector_operands[0][1];
-        } else if (std::isgreaterequal(vector_operands[0][2], vector_operands[0][3])) {
-          vector_result[0] = vector_operands[0][2];
-        } else {
-          vector_result[0] = vector_operands[0][3];
-        }
+        vector_result[0] = Max4(vector_operands[0]);
         replicate_vector_result_x = true;
       } break;
       case ucode::AluVectorOpcode::kSetpEqPush: {
@@ -690,8 +707,7 @@ void ShaderInterpreter::ExecuteAluInstruction(ucode::AluInstruction instr) {
                                    : 0.0f;
     } break;
     case ucode::AluScalarOpcode::kMulsPrev2: {
-      if (state_.previous_scalar == -FLT_MAX || !std::isfinite(state_.previous_scalar) ||
-          !std::isfinite(scalar_operands[1]) || std::islessequal(scalar_operands[1], 0.0f)) {
+      if (!MulsPrev2Multiplies(state_.previous_scalar, scalar_operands[1])) {
         state_.previous_scalar = -FLT_MAX;
       } else {
         // Direct3D 9 behavior (0 or denormal * anything = +0).

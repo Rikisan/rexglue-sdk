@@ -22,6 +22,7 @@
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/math.h>
+#include <rex/ui/dxgi_present_mode.h>
 #include <rex/ui/flags.h>
 #include <rex/ui/surface_win.h>
 
@@ -486,12 +487,12 @@ Presenter::PaintResult D3D11Presenter::PaintAndPresentImpl(bool execute_ui_drawe
 
   // Present as soon as possible, without waiting for vsync, allowing tearing
   // for variable refresh rate where possible; present_vsync waits for the host
-  // display instead (see the D3D12 presenter).
-  const bool present_vsync = REXCVAR_GET(present_vsync);
+  // display instead, keeping the queued frames (see GetDxgiPresentMode).
+  const DxgiPresentMode present_mode =
+      GetDxgiPresentMode(REXCVAR_GET(present_vsync), swap_chain_allows_tearing_);
   HRESULT present_result = swap_chain_->Present(
-      present_vsync ? 1 : 0,
-      DXGI_PRESENT_RESTART |
-          (!present_vsync && swap_chain_allows_tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0));
+      present_mode.sync_interval, (present_mode.restart ? DXGI_PRESENT_RESTART : 0u) |
+                                      (present_mode.allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0u));
   // The flip model unbinds the back buffer on Present.
   context->OMSetRenderTargets(0, nullptr, nullptr);
   provider_.LogD3D11DebugMessages();

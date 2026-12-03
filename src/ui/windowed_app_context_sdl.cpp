@@ -25,6 +25,11 @@
 
 namespace rex::ui {
 
+namespace {
+// An event handled for this long is logged (RunMainMessageLoop).
+constexpr uint64_t kSlowEventNs = 1'000'000'000;
+}  // namespace
+
 SDLWindowedAppContext::~SDLWindowedAppContext() {
   if (event_watch_registered_) {
     SDL_RemoveEventWatch(WatchEvent, this);
@@ -86,19 +91,38 @@ void SDLWindowedAppContext::PlatformQuitFromUIThread() {
 
 int SDLWindowedAppContext::RunMainMessageLoop() {
   while (!HasQuitFromUIThread()) {
+    // SDL_WaitEvent pumps the OS's messages only once the events queued
+    // before its last pump are handled: a long run of our own wakeups (posts
+    // from other threads) kept them waiting, and Windows shows a window that
+    // answers no messages for 5 s as hung. Pump before every event.
+    SDL_PumpEvents();
+    if (HasQuitFromUIThread()) {
+      break;
+    }
     SDL_Event event;
     if (!SDL_WaitEvent(&event)) {
       REXLOG_ERROR("SDL_WaitEvent failed: {}", SDL_GetError());
       return EXIT_FAILURE;
     }
+    const uint64_t dispatch_start_ns = SDL_GetTicksNS();
     ProcessEvent(event);
+    const uint64_t dispatch_ns = SDL_GetTicksNS() - dispatch_start_ns;
+    if (dispatch_ns >= kSlowEventNs) {
+      // A modal dialog run from a callback counts too.
+      REXLOG_WARN("UI loop: one {} event (type {}) kept it from the OS's messages for {:.1f} ms",
+                  event.type == wakeup_event_type_  ? "callback"
+                  : event.type == paint_event_type_ ? "paint"
+                                                    : "window or input",
+                  event.type, double(dispatch_ns) / 1.0e6);
+    }
   }
   return EXIT_SUCCESS;
 }
 
 void SDLWindowedAppContext::ProcessEvent(SDL_Event& event) {
   if (event.type == wakeup_event_type_) {
-    ExecutePendingFunctionsFromUIThread();
+    // A bounded batch, so the loop gets back to the OS's messages.
+    DispatchPendingFunctionsFromUIThread();
     return;
   }
   if (event.type == paint_event_type_) {

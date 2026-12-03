@@ -9,6 +9,7 @@
  *              See LICENSE file in the project root for full license text.
  */
 #include <rex/input/mnk/mnk_input_driver.h>
+#include <rex/input/mnk/focus_recovery.h>
 
 #include <rex/cvar.h>
 #include <rex/input/input.h>
@@ -23,6 +24,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <optional>
 #include <string_view>
 
 REXCVAR_DEFINE_BOOL(mnk_mode, false, "Input", "Enable keyboard/mouse controller emulation");
@@ -330,7 +333,7 @@ bool IsMouseLookActive() {
 }
 
 MnkInputDriver::MnkInputDriver(rex::ui::Window* window, size_t window_z_order)
-    : InputDriver(window, window_z_order) {}
+    : InputDriver(window, window_z_order), physical_key_held_(rex::ui::IsPhysicalKeyHeld) {}
 
 MnkInputDriver::~MnkInputDriver() {
   // Detach handled by OnClosing / OnDestroying; if the window outlives the
@@ -348,6 +351,9 @@ void MnkInputDriver::OnWindowAvailable(rex::ui::Window* window) {
       std::lock_guard lock(state_mutex_);
       attached_window_ = window;
       mouse_capture_update_.emplace([this] { ApplyMouseCaptureFromUIThread(); });
+      // Not captured yet: the first poll that wants the capture asks for it.
+      mouse_capture_requested_.store(false, std::memory_order_relaxed);
+      mouse_capture_retry_ = false;
     }
     window->AddInputListener(this, window_z_order());
     window->AddListener(this);
@@ -382,6 +388,9 @@ void MnkInputDriver::DetachFromWindow() {
       if (mouse_capture_update_)
         mouse_capture_update_->CancelFromUIThread();
       mouse_capture_update_.reset();
+      // Released below; a window attached later asks anew.
+      mouse_capture_requested_.store(false, std::memory_order_relaxed);
+      mouse_capture_retry_ = false;
     }
     ReleaseMouseCaptureFromUIThread(window);
     window->RemoveInputListener(this);
@@ -511,11 +520,18 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   std::lock_guard lock(state_mutex_);
   // A wheel notch's key held long enough and seen by a poll goes up first.
   ReleaseWheelLocked();
+  ReleaseLiftedRecoveredKeysLocked();
   // A key pressed and released between two polls counts as held for one, or
   // the title never sees a quick tap.
   bool keys_seen[256];
+  // Without the keys held across a focus loss (SynchronizeFocusedKeyboard):
+  // they move the sticks again but press no button until pressed anew.
+  bool action_keys[256];
+  bool any_recovered = false;
   for (size_t i = 0; i < 256; i++) {
     keys_seen[i] = key_down_[i] || key_tapped_[i];
+    action_keys[i] = keys_seen[i] && !recovered_keys_[i];
+    any_recovered = any_recovered || recovered_keys_[i];
   }
   for (size_t i = 0; i < 2; i++) {
     if (wheel_release_ns_[i]) {
@@ -524,6 +540,11 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   }
   std::memset(key_tapped_, 0, sizeof(key_tapped_));
   const BindMatcher binds_held(keys_seen, key_down_);
+  std::optional<BindMatcher> recovered_binds;
+  if (any_recovered) {
+    recovered_binds.emplace(action_keys, key_down_);
+  }
+  const BindMatcher& action_binds = recovered_binds ? *recovered_binds : binds_held;
   // Of two opposite stick keys the one pressed last wins, as a stick goes
   // straight from one side to the other; cancelling to the centre turned a
   // quick left-then-right into no input.
@@ -534,39 +555,39 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   };
 
   uint16_t buttons = 0;
-  if (binds_held.Pressed(REXCVAR_GET(keybind_a)))
+  if (action_binds.Pressed(REXCVAR_GET(keybind_a)))
     buttons |= X_INPUT_GAMEPAD_A;
-  if (binds_held.Pressed(REXCVAR_GET(keybind_b)))
+  if (action_binds.Pressed(REXCVAR_GET(keybind_b)))
     buttons |= X_INPUT_GAMEPAD_B;
-  if (binds_held.Pressed(REXCVAR_GET(keybind_x)))
+  if (action_binds.Pressed(REXCVAR_GET(keybind_x)))
     buttons |= X_INPUT_GAMEPAD_X;
-  if (binds_held.Pressed(REXCVAR_GET(keybind_y)))
+  if (action_binds.Pressed(REXCVAR_GET(keybind_y)))
     buttons |= X_INPUT_GAMEPAD_Y;
-  if (binds_held.Pressed(REXCVAR_GET(keybind_left_shoulder)))
+  if (action_binds.Pressed(REXCVAR_GET(keybind_left_shoulder)))
     buttons |= X_INPUT_GAMEPAD_LEFT_SHOULDER;
-  if (binds_held.Pressed(REXCVAR_GET(keybind_right_shoulder)))
+  if (action_binds.Pressed(REXCVAR_GET(keybind_right_shoulder)))
     buttons |= X_INPUT_GAMEPAD_RIGHT_SHOULDER;
-  if (binds_held.Pressed(REXCVAR_GET(keybind_lstick_press)))
+  if (action_binds.Pressed(REXCVAR_GET(keybind_lstick_press)))
     buttons |= X_INPUT_GAMEPAD_LEFT_THUMB;
-  if (binds_held.Pressed(REXCVAR_GET(keybind_rstick_press)))
+  if (action_binds.Pressed(REXCVAR_GET(keybind_rstick_press)))
     buttons |= X_INPUT_GAMEPAD_RIGHT_THUMB;
-  if (binds_held.Pressed(REXCVAR_GET(keybind_back)))
+  if (action_binds.Pressed(REXCVAR_GET(keybind_back)))
     buttons |= X_INPUT_GAMEPAD_BACK;
-  if (binds_held.Pressed(REXCVAR_GET(keybind_start)))
+  if (action_binds.Pressed(REXCVAR_GET(keybind_start)))
     buttons |= X_INPUT_GAMEPAD_START;
-  if (binds_held.Pressed(REXCVAR_GET(keybind_guide)))
+  if (action_binds.Pressed(REXCVAR_GET(keybind_guide)))
     buttons |= X_INPUT_GAMEPAD_GUIDE;
-  if (binds_held.Pressed(REXCVAR_GET(keybind_dpad_up)))
+  if (action_binds.Pressed(REXCVAR_GET(keybind_dpad_up)))
     buttons |= X_INPUT_GAMEPAD_DPAD_UP;
-  if (binds_held.Pressed(REXCVAR_GET(keybind_dpad_down)))
+  if (action_binds.Pressed(REXCVAR_GET(keybind_dpad_down)))
     buttons |= X_INPUT_GAMEPAD_DPAD_DOWN;
-  if (binds_held.Pressed(REXCVAR_GET(keybind_dpad_left)))
+  if (action_binds.Pressed(REXCVAR_GET(keybind_dpad_left)))
     buttons |= X_INPUT_GAMEPAD_DPAD_LEFT;
-  if (binds_held.Pressed(REXCVAR_GET(keybind_dpad_right)))
+  if (action_binds.Pressed(REXCVAR_GET(keybind_dpad_right)))
     buttons |= X_INPUT_GAMEPAD_DPAD_RIGHT;
 
-  uint8_t lt = binds_held.Pressed(REXCVAR_GET(keybind_left_trigger)) ? 0xFF : 0;
-  uint8_t rt = binds_held.Pressed(REXCVAR_GET(keybind_right_trigger)) ? 0xFF : 0;
+  uint8_t lt = action_binds.Pressed(REXCVAR_GET(keybind_left_trigger)) ? 0xFF : 0;
+  uint8_t rt = action_binds.Pressed(REXCVAR_GET(keybind_right_trigger)) ? 0xFF : 0;
 
   // The game polls at its own rate (several times a frame at times), so the
   // ramp and the mouse speed go by the time between polls.
@@ -750,9 +771,15 @@ void MnkInputDriver::EnqueueRawKeystroke(const rex::ui::KeyEvent& e, bool down) 
   PushKeystroke(ks);
 }
 
-void MnkInputDriver::RefreshBoundKeystrokesLocked() {
+void MnkInputDriver::RefreshBoundKeystrokesLocked(bool emit_events) {
   const auto binds = PadBinds();
-  const BindMatcher binds_held(key_down_);
+  // Keys held across a focus loss send no keystroke until pressed anew (a
+  // menu must not take them as a press).
+  bool action_keys[256];
+  for (size_t i = 0; i < 256; ++i) {
+    action_keys[i] = key_down_[i] && !recovered_keys_[i];
+  }
+  const BindMatcher binds_held(action_keys, key_down_);
   uint32_t pressed = 0;
   for (size_t i = 0; i < binds.size(); i++) {
     if (binds_held.Pressed(binds[i].keys)) {
@@ -764,7 +791,7 @@ void MnkInputDriver::RefreshBoundKeystrokesLocked() {
   // modifiers, so Shift alone can flip several of them at once.
   const uint32_t changed = pressed ^ bound_pressed_;
   bound_pressed_ = pressed;
-  if (!changed) {
+  if (!changed || !emit_events) {
     return;
   }
   for (size_t i = 0; i < binds.size(); i++) {
@@ -776,23 +803,42 @@ void MnkInputDriver::RefreshBoundKeystrokesLocked() {
 }
 
 void MnkInputDriver::QueueMouseCaptureUpdate(bool should_capture) {
-  mouse_capture_requested_.store(should_capture, std::memory_order_relaxed);
   rex::ui::WindowedAppContext* app_context = nullptr;
   std::optional<rex::ui::DeferredCall> call;
   {
     std::lock_guard lock(state_mutex_);
-    if (attached_window_) {
-      // The app context outlives the window, including during detach.
-      app_context = &attached_window_->app_context();
-      call = mouse_capture_update_;
+    // Nothing is recorded without a window: the first poll after it is
+    // attached asks for the capture.
+    if (!attached_window_ || !mouse_capture_update_) {
+      return;
     }
+    // The focus is read under the lock, where OnLostFocus withdraws the
+    // request: a poll that saw the focus before its loss cannot renew the
+    // request after it.
+    should_capture = should_capture && has_focus_;
+    // The guest polls up to thousands of times a second. Only a change (or a
+    // post the UI loop refused) needs the UI thread: posting for every poll
+    // kept the UI loop busy with callbacks that changed nothing.
+    const bool changed =
+        mouse_capture_requested_.exchange(should_capture, std::memory_order_relaxed) !=
+        should_capture;
+    if (!changed && !mouse_capture_retry_) {
+      return;
+    }
+    mouse_capture_retry_ = false;
+    // The app context outlives the window, including during detach.
+    app_context = &attached_window_->app_context();
+    call = mouse_capture_update_;
   }
-  if (call) {
-    // Posting enters SDL's event lock. Never hold state_mutex_ here: a UI
-    // event may already hold the SDL lock while waiting for state_mutex_.
-    call->Queue([app_context](std::function<void()> callback) {
-      return app_context->CallInUIThreadDeferred(std::move(callback));
-    });
+  // Posting enters SDL's event lock. Never hold state_mutex_ here: a UI
+  // event may already hold the SDL lock while waiting for state_mutex_.
+  const bool posted = call->Queue([app_context](std::function<void()> callback) {
+    return app_context->CallInUIThreadDeferred(std::move(callback));
+  });
+  if (!posted) {
+    // The request stays recorded; the next poll posts it again.
+    std::lock_guard lock(state_mutex_);
+    mouse_capture_retry_ = true;
   }
 }
 
@@ -801,7 +847,8 @@ void MnkInputDriver::ApplyMouseCaptureFromUIThread() {
   if (!window) {
     return;
   }
-  bool should_capture = mouse_capture_requested_.load(std::memory_order_relaxed);
+  // A request posted just before a focus loss is not applied after it.
+  bool should_capture = mouse_capture_requested_.load(std::memory_order_relaxed) && has_focus_;
   if (should_capture == mouse_captured_) {
     return;
   }
@@ -858,6 +905,10 @@ void MnkInputDriver::RecenterCursorFromUIThread(int32_t x, int32_t y) {
 
 void MnkInputDriver::SetKeyState(uint16_t vk, bool down) {
   if (vk < 256) {
+    if (!down) {
+      // Released: a press from now on is a real one.
+      recovered_keys_[vk] = false;
+    }
     // Auto-repeat neither taps nor reorders.
     if (down && !key_down_[vk]) {
       key_tapped_[vk] = true;
@@ -1039,13 +1090,16 @@ void MnkInputDriver::OnMouseWheel(rex::ui::MouseEvent& e) {
 
 void MnkInputDriver::OnLostFocus(rex::ui::UISetupEvent&) {
   has_focus_ = false;
-  // Withdraw the request too, or an update queued before the focus loss grabs
-  // the cursor straight back.
-  mouse_capture_requested_.store(false, std::memory_order_relaxed);
   {
     std::lock_guard lock(state_mutex_);
+    // Withdraw the request too, or an update queued before the focus loss
+    // grabs the cursor straight back. Under the lock: a poll then either ran
+    // before (and is overridden) or sees the focus lost.
+    mouse_capture_requested_.store(false, std::memory_order_relaxed);
+    mouse_capture_retry_ = false;
     std::memset(key_down_, 0, sizeof(key_down_));
     std::memset(key_tapped_, 0, sizeof(key_tapped_));
+    std::memset(recovered_keys_, 0, sizeof(recovered_keys_));
     std::memset(wheel_release_ns_, 0, sizeof(wheel_release_ns_));
     std::memset(wheel_polled_, 0, sizeof(wheel_polled_));
     // Releases landing on another window never arrive here as key-ups.
@@ -1067,7 +1121,42 @@ void MnkInputDriver::OnLostFocus(rex::ui::UISetupEvent&) {
 }
 
 void MnkInputDriver::OnGotFocus(rex::ui::UISetupEvent&) {
+  // The keys still held from before the loss (SDL released them all then and
+  // does not press them again): a held movement key moves on at once instead
+  // of after the key repeat's delay, and the repeat, arriving as a fresh
+  // press, does not trigger the key's button.
+  bool physical[256] = {};
+  if (IsEnabled() && !IsPassthroughEnabled() && attached_window_ &&
+      rex::ui::QueryFocusedPhysicalKeyboard(*attached_window_, physical)) {
+    SynchronizeFocusedKeyboard(physical);
+  }
   has_focus_ = true;
+}
+
+void MnkInputDriver::ReleaseLiftedRecoveredKeysLocked() {
+  // SDL may never send their releases (rex::ui::IsPhysicalKeyHeld): a key
+  // held across the loss and let go before any key repeat stayed down.
+  bool released = false;
+  for (uint16_t vk = 0; vk < 256; ++vk) {
+    if (recovered_keys_[vk] && !(physical_key_held_ && physical_key_held_(vk))) {
+      recovered_keys_[vk] = false;
+      key_down_[vk] = false;
+      released = true;
+    }
+  }
+  if (released) {
+    // Nothing was sent for them; this keeps the binds' state in step.
+    RefreshBoundKeystrokesLocked();
+  }
+}
+
+void MnkInputDriver::SynchronizeFocusedKeyboard(const bool (&physical)[256]) {
+  std::lock_guard lock(state_mutex_);
+  RestoreKeyboardLevels(physical, key_down_, key_tapped_, key_press_seq_, press_seq_);
+  std::copy(std::begin(key_down_), std::end(key_down_), std::begin(recovered_keys_));
+  // The sticks only: buttons (polled) and keystrokes (menus) wait for a new
+  // press after the recovered key's release.
+  RefreshBoundKeystrokesLocked(false);
 }
 
 }  // namespace rex::input::mnk

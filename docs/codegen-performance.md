@@ -4,16 +4,18 @@ Options that make the generated guest code cheaper on the host CPU. Most of them
 
 Instruction counts below are static counts of one FP-heavy translation unit of Perfect Dark Zero (`recomp.26.cpp`, clang `-O3 -march=x86-64-v2`), not frame times. Check a title with a profile before and after.
 
-## Single-precision denormal operands
+## Single-precision operands outside the single range
 
-Xenon's single-precision arithmetic treats a denormalized double operand specially: `fadds`, `fsubs`, `fmuls` and the single multiply-adds answer with the default QNaN, while `fdivs` and `fsqrts` keep the double result without rounding it to single. Generated code checks every such instruction for it (`rex::ppc::fp_single_denormal_operand`).
+Xenon's single-precision arithmetic treats a finite nonzero double operand outside the single range specially: below 2^-149 (every double denormal included) or from 2^128 up, `fadds`, `fsubs`, `fmuls` and the single multiply-adds answer with the default QNaN, while `fdivs` and `fsqrts` keep the double result without rounding it to single. Operands from 2^-149 to just under 2^128 round as usual. Generated code checks every such instruction for it (`rex::ppc::fp_single_out_of_range_operand`). The key keeps its old name from when only denormal operands were checked.
 
 | Manifest key | Default | Effect |
 |---|---|---|
 | `single_denormal_operand_quirk` | `true` | `false` drops the check: the instruction rounds its result to single as for any other operand. The title regenerates. |
 
-- The check costs about 18 instructions per instruction in the static count (1,232 checks in the unit: 299,401 instructions with the check, 276,836 without, -7.5 %). Its hot path, with no denormal operand, is 9 instructions for two operands and 17 for three (x86-64-v2).
-- Denormal doubles reach single-precision instructions rarely: a value computed in double precision and passed on without `frsp`. A title that never does this behaves the same either way. One that does gets an ordinary rounded result where the console gives a NaN, so check for picture or physics changes.
+- The denormal-only check cost about 18 instructions per instruction in the static count (1,232 checks in the unit: 299,401 instructions with the check, 276,836 without, -7.5 %); its hot path was 9 instructions for two operands and 17 for three (x86-64-v2). The range check (patch 0881) needs a second compare per operand: in a microbenchmark (clang `-O3 -march=x86-64-v2`, independent `fmuls` / `fmadds`, operands from -1000 to 1000) an instruction whose operands are all tested costs 24-45 % more throughput than with the denormal-only test (up to +77 % in single runs), latency about the same.
+- Operands known to be inside the single range are not tested (xenia-edge `bb8bd54d1`): the code generator follows, from each label on, which FPRs were last set by `lfs`, `lfsx`, `lfsu`, `lfsux`, `frsp`, a single-precision add, subtract, multiply or multiply-add, `fdivs` / `fsqrts` of known operands, or `fmr`, `fneg`, `fabs`, `fnabs` of one; a call, a mid-asm hook, a label or any other write forgets it. Those operands go last in `fp_single_out_of_range_operand<N>(...)` (only the first N tested, every one still checked for the NaNs and infinities that take precedence), and with all known there is no test: in the same microbenchmark `fmuls` of two known operands is 46 % faster than with the denormal-only test, `fmadds` with one unknown operand of three about the same. How many checks go away depends on the title: count `fp_single_out_of_range_operand(` and `fp_single_out_of_range_operand<` in the generated sources, and compare frame times.
+- Doubles outside the single range reach single-precision instructions rarely: a value computed in double precision and passed on without `frsp`. A title that never does this behaves the same either way. One that does gets an ordinary rounded result where the console gives a NaN, so check for picture or physics changes.
+- Independent of the key: a NaN result keeps its whole double payload (`rex::ppc::fp_single_result`, `fp_single_madd_result`; only `frsp` rounds a NaN to single). The NaN test already there decides it, so this costs nothing.
 
 ## Link register as 32 bits
 

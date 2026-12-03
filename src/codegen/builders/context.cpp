@@ -563,6 +563,10 @@ void BuilderContext::emit_mid_asm_hook() {
     else if (midAsmHook->second.jumpAddress != 0)
       println("\tgoto loc_{:X};", midAsmHook->second.jumpAddress);
   }
+
+  // The hook may call title code (or set the mode itself), as a call may: the
+  // next floating point instruction sets the mode again (upstream 43c2983d).
+  csrState = CSRState::Unknown;
 }
 
 //=============================================================================

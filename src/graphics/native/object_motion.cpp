@@ -30,6 +30,12 @@ REXCVAR_DEFINE_STRING(native_scene_object_motion_identity, "", "GPU",
     "them: by its first used constants (camera-dependent ones too, so copies can swap while the "
     "camera turns).")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(native_scene_object_motion_depth_band, true, "GPU",
+    "Object motion for a first-person view model: scene draws squeezed into a narrow depth band "
+    "(hands and weapon in front of the scene) are kept even when their pixel shader writes depth, "
+    "matched to the previous frame without their buffers' addresses (often per-frame buffers), and "
+    "camera-locked pixels take their sway. Off: such draws keep zero motion, as before. Read at "
+    "every frame's start.");
 
 namespace rex::graphics::native {
 namespace {
@@ -100,7 +106,15 @@ void main() {
   if (!(abs(at_sample.w) > 1e-20) || !(previous_clip.w > 1e-20)) discard;
   float depth = c.depth.z + clamp(at_sample.z / at_sample.w, 0.0, 1.0) * (c.depth.w - c.depth.z);
   float stored = texelFetch(scene_depth, ivec2(gl_FragCoord.xy), 0).r;
-  if (!(abs(depth - stored) <= 1e-6 + 1e-4 * abs(stored))) discard;
+  // IsObjectMotionVisibleSurface (object_motion_policy.h). A depth band draw
+  // whose pixel shader writes depth (sample_offset.z 1): the visible surface
+  // wherever the retained depth is inside its band. Else its own depth there.
+  if (c.sample_offset.z > 0.5) {
+    float band_min = min(c.depth.z, c.depth.w), band_max = max(c.depth.z, c.depth.w);
+    if (!(stored >= band_min - 1e-4 && stored <= band_max + 1e-4)) discard;
+  } else if (!(abs(depth - stored) <= 1e-6 + 1e-4 * abs(stored))) {
+    discard;
+  }
   vec2 ndc = previous_clip.xy / previous_clip.w - c.jitter.zw;
   float previous_depth =
       c.depth.x + clamp(previous_clip.z / previous_clip.w, 0.0, 1.0) * (c.depth.y - c.depth.x);
@@ -203,6 +217,7 @@ void ObjectMotion::Arm(uint64_t depth_id, uint32_t x, uint32_t y, uint32_t width
     cleared_ = true;
   }
   armed_ = true; depth_id_ = depth_id; x_ = x; y_ = y; width_ = width; height_ = height;
+  depth_band_ = REXCVAR_GET(native_scene_object_motion_depth_band);
 }
 
 bool ObjectMotion::Capture(Draw draw, const float* fingerprint, uint32_t fingerprint_count, uint32_t& base,
@@ -476,6 +491,7 @@ bool ObjectMotion::Record(ResolvedTexture& depth, uint32_t width, uint32_t heigh
     constants.depth[0] = previous.depth_range[0]; constants.depth[1] = previous.depth_range[1];
     constants.depth[2] = draw.depth_range[0]; constants.depth[3] = draw.depth_range[1];
     constants.sample_offset[0] = sample_offset[0]; constants.sample_offset[1] = sample_offset[1];
+    constants.sample_offset[2] = draw.match == ObjectMotionMatch::kDepthBand ? 1.f : 0.f;
     commands->CmdVkPushConstants(pipeline_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                  sizeof(constants), &constants);
     if (draw.index_buffer) {

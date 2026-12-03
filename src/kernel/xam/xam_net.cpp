@@ -28,6 +28,7 @@
 #include <rex/kernel/xboxkrnl/error.h>
 #include <rex/kernel/xboxkrnl/threading.h>
 #include <rex/logging.h>
+#include <rex/net/wsa_startup.h>
 #include <rex/net/xnaddr.h>
 #include <rex/hook.h>
 #include <rex/types.h>
@@ -255,13 +256,19 @@ u32 NetDll_WSAStartup_entry(u32 caller, u16 version, ppc_ptr_t<X_WSADATA> data_p
 #if REX_PLATFORM_WIN32
   WSADATA wsaData;
   ZeroMemory(&wsaData, sizeof(WSADATA));
-  int ret = WSAStartup(version, &wsaData);
+  // Guest sockets run on host Winsock 2.2 whatever the title asks for: a
+  // version the host refuses (0) made the title skip its network setup.
+  int ret = WSAStartup(rex::net::kWsaHostVersion, &wsaData);
+  if (ret) {
+    return ret;
+  }
 
   auto data_out = REX_KERNEL_MEMORY()->TranslateVirtual(data_ptr.guest_address());
 
   if (data_ptr) {
-    data_ptr->version = wsaData.wVersion;
-    data_ptr->version_high = wsaData.wHighVersion;
+    const rex::net::WsaStartupVersions versions = rex::net::WsaStartupGuestVersions(version);
+    data_ptr->version = versions.version;
+    data_ptr->version_high = versions.version_high;
     std::memcpy(&data_ptr->description, wsaData.szDescription, 0x100);
     std::memcpy(&data_ptr->system_status, wsaData.szSystemStatus, 0x80);
     data_ptr->max_sockets = wsaData.iMaxSockets;
@@ -276,7 +283,9 @@ u32 NetDll_WSAStartup_entry(u32 caller, u16 version, ppc_ptr_t<X_WSADATA> data_p
   int ret = 0;
   if (data_ptr) {
     // Guess these values!
-    data_ptr->version = version;
+    const rex::net::WsaStartupVersions versions = rex::net::WsaStartupGuestVersions(version);
+    data_ptr->version = versions.version;
+    data_ptr->version_high = versions.version_high;
     data_ptr->description[0] = '\0';
     data_ptr->system_status[0] = '\0';
     data_ptr->max_sockets = 100;

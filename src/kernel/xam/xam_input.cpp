@@ -193,7 +193,9 @@ u32 XamInputGetKeystrokeEx_entry(mapped_u32 user_index_ptr, u32 flags,
   auto result = ((user_index & 0xFF) == 0xFF || (flags & XINPUT_FLAG_ANY_USER))
                     ? GetKeystrokeAnyUser(is, flags, keystroke)
                     : is->GetKeystroke(user_index, flags, keystroke);
-  if (XSUCCEEDED(result)) {
+  // An X_RESULT: X_ERROR_EMPTY passed XSUCCEEDED and wrote the user index of
+  // a keystroke that was never filled in.
+  if (XRESULT_SUCCEEDED(result)) {
     *user_index_ptr = keystroke->user_index;
   }
   return result;

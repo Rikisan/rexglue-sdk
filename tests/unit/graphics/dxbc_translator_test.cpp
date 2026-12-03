@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <iterator>
 #include <string>
+#include <vector>
 
 #include <rex/graphics/format/ucode.h>
 #include <rex/graphics/pipeline/shader/dxbc.h>
@@ -142,4 +143,116 @@ TEST_CASE("Indexed constants preserve proof of direct camera reads", "[graphics]
       CHECK(shader.ReadsFloatConstantsStatically(base, 4) == reads_last);
     }
   }
+}
+
+// rexglue 545 (Z2): a stacked layer outside the stack with a clamp_z border
+// mode is the border color, also for each layer of a linear filter between
+// layers. The added code must translate for every volume filter choice, with
+// bindful and bindless resources.
+TEST_CASE("Stacked texture fetches with layer filtering translate to DXBC", "[graphics][shader]") {
+  constexpr uint32_t kFetchConst = uint32_t(xenos::TextureFilter::kUseFetchConst);
+  for (xenos::TextureFilter vol_filter :
+       {xenos::TextureFilter::kPoint, xenos::TextureFilter::kLinear,
+        xenos::TextureFilter::kUseFetchConst}) {
+    // exece of one fetch at slot 1 (sequence 0b01), then a nop: tfetch3D r1,
+    // r0.xyz, tf0 with the volume filters, computed LOD, other filters from the
+    // fetch constant.
+    const uint32_t ucode[] = {
+        1 | (1 << 12) | (0b01 << 16),
+        uint32_t(ucode::ControlFlowOpcode::kExecEnd) << 12,
+        0,
+        uint32_t(ucode::FetchOpcode::kTextureFetch) | (1 << 12) | (0b10'01'00u << 26),
+        (0 | (1 << 3) | (2 << 6) | (3 << 9)) | (kFetchConst << 12) | (kFetchConst << 14) |
+            (kFetchConst << 16) | (uint32_t(vol_filter) << 24) | (uint32_t(vol_filter) << 26) |
+            (1u << 28),
+        uint32_t(xenos::FetchOpDimension::k3DOrStacked) << 14,
+    };
+    for (bool bindless : {false, true}) {
+      DxbcShader shader(xenos::ShaderType::kPixel, 0, ucode, std::size(ucode),
+                        std::endian::native);
+      rex::string::StringBuffer ucode_disasm_buffer;
+      shader.AnalyzeUcode(ucode_disasm_buffer);
+      DxbcShaderTranslator translator(rex::ui::GraphicsProvider::GpuVendorID::kNvidia, bindless,
+                                      false);
+      Shader::Translation* translation = shader.GetOrCreateTranslation(
+          translator.GetDefaultPixelShaderModification(
+              shader.GetDynamicAddressableRegisterCount(0)));
+      CHECK(translator.TranslateAnalyzedShader(*translation));
+      CHECK(translation->is_valid());
+    }
+  }
+}
+
+namespace {
+
+// Translates to DXBC with the default modification; empty if not valid.
+std::vector<uint8_t> TranslateDxbc(xenos::ShaderType type, const uint32_t* ucode,
+                                   size_t dword_count) {
+  DxbcShader shader(type, 0, ucode, dword_count, std::endian::native);
+  rex::string::StringBuffer ucode_disasm_buffer;
+  shader.AnalyzeUcode(ucode_disasm_buffer);
+  DxbcShaderTranslator translator(rex::ui::GraphicsProvider::GpuVendorID::kNvidia, true, false);
+  uint32_t register_count = shader.GetDynamicAddressableRegisterCount(0);
+  Shader::Translation* translation = shader.GetOrCreateTranslation(
+      type == xenos::ShaderType::kPixel
+          ? translator.GetDefaultPixelShaderModification(register_count)
+          : translator.GetDefaultVertexShaderModification(register_count));
+  if (!translator.TranslateAnalyzedShader(*translation) || !translation->is_valid()) {
+    return {};
+  }
+  return translation->translated_binary();
+}
+
+}  // namespace
+
+// edge cc7d8c583, 8adec000a: max4 compares the lanes from W down, cube doubles
+// the major axis like mul, muls_prev2 takes its new condition (semantics in
+// alu_reference_test.cpp). Every variant must translate.
+TEST_CASE("max4, cube and muls_prev2 translate to DXBC", "[graphics][shader]") {
+  for (auto vector_opcode : {ucode::AluVectorOpcode::kMax4, ucode::AluVectorOpcode::kCube}) {
+    for (uint32_t mask : {0b0001u, 0b0100u, 0b1111u}) {
+      INFO("vector opcode " << uint32_t(vector_opcode) << ", write mask " << mask);
+      // exece of one ALU instruction at slot 1: the vector operation writes
+      // r1, muls_prev2 writes r2.x; every source is r0.
+      const uint32_t ucode[] = {
+          1 | (1 << 12),
+          uint32_t(ucode::ControlFlowOpcode::kExecEnd) << 12,
+          0,
+          1u | (2u << 8) | (mask << 16) | (0b0001u << 20) |
+              (uint32_t(ucode::AluScalarOpcode::kMulsPrev2) << 26),
+          0u,
+          (uint32_t(vector_opcode) << 24) | (0b111u << 29),
+      };
+      CHECK_FALSE(TranslateDxbc(xenos::ShaderType::kPixel, ucode, std::size(ucode)).empty());
+    }
+  }
+}
+
+// edge 10e2b9646: a vertex shader's computed LOD without register gradients is
+// that of zero gradients, which the register LOD doesn't bias, so the
+// register LOD bit changes nothing there. In a pixel shader it still biases.
+TEST_CASE("A vertex shader's computed LOD ignores the register LOD in DXBC", "[graphics][shader]") {
+  constexpr uint32_t kFetchConst = uint32_t(xenos::TextureFilter::kUseFetchConst);
+  auto translate = [&](xenos::ShaderType type, bool register_lod) {
+    // exece of tfetch2D r1, r0.xy, tf0 at slot 1: computed LOD, filters from
+    // the fetch constant.
+    const uint32_t ucode[] = {
+        1 | (1 << 12) | (0b01 << 16),
+        uint32_t(ucode::ControlFlowOpcode::kExecEnd) << 12,
+        0,
+        uint32_t(ucode::FetchOpcode::kTextureFetch) | (1 << 12) | (0b0100u << 26),
+        (0 | (1 << 3) | (2 << 6) | (3 << 9)) | (kFetchConst << 12) | (kFetchConst << 14) |
+            (kFetchConst << 16) | (1u << 28) | (uint32_t(register_lod) << 29),
+        uint32_t(xenos::FetchOpDimension::k2D) << 14,
+    };
+    return TranslateDxbc(type, ucode, std::size(ucode));
+  };
+  std::vector<uint8_t> vertex_plain = translate(xenos::ShaderType::kVertex, false);
+  std::vector<uint8_t> vertex_register = translate(xenos::ShaderType::kVertex, true);
+  REQUIRE_FALSE(vertex_plain.empty());
+  CHECK(vertex_plain == vertex_register);
+  std::vector<uint8_t> pixel_plain = translate(xenos::ShaderType::kPixel, false);
+  std::vector<uint8_t> pixel_register = translate(xenos::ShaderType::kPixel, true);
+  REQUIRE_FALSE(pixel_plain.empty());
+  CHECK(pixel_plain != pixel_register);
 }

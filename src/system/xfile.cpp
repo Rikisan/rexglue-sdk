@@ -15,6 +15,7 @@
 #include <rex/memory.h>
 #include <rex/stream.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/file_segments.h>
 #include <rex/system/xevent.h>
 #include <rex/system/xfile.h>
 #include <rex/thread/mutex.h>
@@ -300,6 +301,65 @@ X_STATUS XFile::ReadScatter(uint32_t segments_guest_address, uint32_t length, ui
     NotifyCompletion(result, uint32_t(read_total), apc_context);
   }
 
+  return result;
+}
+
+X_STATUS XFile::WriteGather(uint32_t segments_guest_address, uint32_t length,
+                            uint64_t byte_offset, uint32_t* out_bytes_written,
+                            uint32_t apc_context) {
+  std::lock_guard<std::mutex> lock(file_lock_);
+  async_event_->Reset();
+  if (byte_offset == uint64_t(-1)) {
+    // Write from current position.
+    byte_offset = position_;
+  } else if (byte_offset == kEndOfFile) {
+    // The entry's size is only refreshed on request.
+    entry()->update();
+    byte_offset = entry()->size();
+  }
+
+  auto segments =
+      reinterpret_cast<rex::be<uint32_t>*>(memory()->TranslateVirtual(segments_guest_address));
+  X_STATUS result = X_STATUS_SUCCESS;
+  uint64_t written_total = 0;
+  for (uint32_t i = 0; i < FileSegmentCount(length); ++i) {
+    const uint32_t segment_address = segments[i];
+    const uint32_t segment_length = FileSegmentLength(length, i);
+    // As in Write: a read watch on physical memory would fail the host's
+    // system call instead of being triggered.
+    if (UINT32_MAX - segment_address >= segment_length - 1) {
+      memory()->TriggerPhysicalMemoryCallbacks(
+          rex::thread::global_critical_region::AcquireDirect(), segment_address, segment_length,
+          false, true);
+    }
+    size_t bytes_written = 0;
+    result = file_->WriteSync(
+        std::span<const uint8_t>(memory()->TranslateVirtual(segment_address), segment_length),
+        size_t(byte_offset + written_total), &bytes_written);
+    if (XFAILED(result)) {
+      break;
+    }
+    written_total += bytes_written;
+    if (bytes_written != segment_length) {
+      break;
+    }
+  }
+  // A zero-length write leaves the position alone.
+  if (written_total) {
+    position_ = byte_offset + written_total;
+  }
+
+  XIOCompletion::IONotification notify;
+  notify.apc_context = apc_context;
+  notify.num_bytes = uint32_t(written_total);
+  notify.status = result;
+  NotifyIOCompletionPorts(notify);
+
+  if (out_bytes_written) {
+    *out_bytes_written = uint32_t(written_total);
+  }
+
+  async_event_->Set();
   return result;
 }
 

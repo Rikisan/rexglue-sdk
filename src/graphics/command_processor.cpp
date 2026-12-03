@@ -24,6 +24,7 @@
 #include <rex/perf/counter.h>
 #include <rex/chrono/clock.h>
 #include <rex/graphics/command_processor.h>
+#include <rex/graphics/draw_resolution_scale_request.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/graphics_system.h>
 #include <rex/graphics/pipeline/shader/shader.h>
@@ -34,6 +35,7 @@
 #include <rex/graphics/util/display_transfer.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/xenos.h>
+#include <rex/graphics/xenos_event_write.h>
 #include <rex/hash.h>
 #include <rex/logging.h>
 #include <rex/math.h>
@@ -80,6 +82,13 @@ REXCVAR_DEFINE_BOOL(gpu_register_group_survey, false, "GPU",
                     "fetch, ...) as the draw before set it: what skipping per-draw work for "
                     "unchanged state could save at most; compares about 3,400 registers a draw, "
                     "so it costs CPU time")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(gpu_tiled_draw_survey, false, "GPU",
+                    "With frame_stats_interval: log the predicated draws a frame, how many "
+                    "frames are drawn in tiles (predicated tiling) and how many draws repeat one "
+                    "an earlier tile of the frame drew, with their command processor time: what "
+                    "drawing the first tile over the whole frame could save at most")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(gpu_plain_register_ranges, true, "GPU",
@@ -294,12 +303,10 @@ ReadbackResolveMode ParseReadbackResolveMode(std::string_view value) {
   return ReadbackResolveMode::kDisabled;
 }
 
-// The pending RequestDrawResolutionScale request, packed as
-// x | y << 8 | force_rebuild << 16 | kDrawResolutionScaleRequestValid, 0 if
-// none. Static rather than a member so the cvar change callbacks don't need the
-// command processor (they may run on any thread at any time).
-constexpr uint32_t kDrawResolutionScaleRequestForceRebuild = UINT32_C(1) << 16;
-constexpr uint32_t kDrawResolutionScaleRequestValid = UINT32_C(1) << 17;
+// The pending RequestDrawResolutionScale request (packed as in
+// draw_resolution_scale_request.h), 0 if none. Static rather than a member so
+// the cvar change callbacks don't need the command processor (they may run on
+// any thread at any time).
 std::atomic<uint32_t> pending_draw_resolution_scale_request{0};
 
 // Set by display_output_transfer's change callback (any thread), taken at the
@@ -440,10 +447,8 @@ void CommandProcessor::Shutdown() {
 void CommandProcessor::RequestDrawResolutionScale(uint32_t x, uint32_t y, bool force_rebuild) {
   x = std::clamp(x, UINT32_C(1), TextureCache::kMaxDrawResolutionScaleAlongAxis);
   y = std::clamp(y, UINT32_C(1), TextureCache::kMaxDrawResolutionScaleAlongAxis);
-  pending_draw_resolution_scale_request.store(
-      x | (y << 8) | (force_rebuild ? kDrawResolutionScaleRequestForceRebuild : 0) |
-          kDrawResolutionScaleRequestValid,
-      std::memory_order_release);
+  // Merged: a forced rebuild not taken yet stays forced.
+  StoreDrawResolutionScaleRequest(pending_draw_resolution_scale_request, x, y, force_rebuild);
 }
 
 bool CommandProcessor::TakeDrawResolutionScaleRequest(uint32_t& x_out, uint32_t& y_out,
@@ -676,9 +681,17 @@ void CommandProcessor::ShutdownContext() {
 }
 
 void CommandProcessor::InitializeRingBuffer(uint32_t ptr, uint32_t size_log2) {
+  // Both pointers go back to the start of the new ring together, with the
+  // worker held (0xBAADF00D: nothing to read) until they do. Resetting only
+  // the read pointer let the worker run the new ring up to the old ring's
+  // write pointer, out of step with the title's commands (canary, edge
+  // bc33e74f3). A title initializes its ring once; this matters for a second
+  // initialization (an in-process relaunch).
+  write_ptr_index_ = 0xBAADF00D;
   read_ptr_index_ = 0;
   primary_buffer_ptr_ = ptr;
   primary_buffer_size_ = uint32_t(1) << (size_log2 + 3);
+  write_ptr_index_ = 0;
 }
 
 void CommandProcessor::EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_size_log2) {
@@ -2082,6 +2095,7 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
   // & 1 == predicate - when set, we do bin check to see if we should execute
   // the packet. Only type 3 packets are affected.
   // We also skip predicated swaps, as they are never valid (probably?).
+  current_packet_predicated_ = (packet & 1) != 0;
   if (packet & 1) {
     bool any_pass = (bin_select_ & bin_mask_) != 0;
     if (!any_pass || opcode == PM4_XE_SWAP) {
@@ -2370,6 +2384,11 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
     frame_stats_enabled_ = true;
     pm4_survey_active_ = REXCVAR_GET(gpu_pm4_survey);
     register_group_survey_active_ = REXCVAR_GET(gpu_register_group_survey);
+    // The frame that ends here, then the census for the next one.
+    if (tiled_draw_survey_active_) {
+      tiled_draw_survey_.EndFrame();
+    }
+    tiled_draw_survey_active_ = REXCVAR_GET(gpu_tiled_draw_survey);
     if (stats_shared_memory) {
       stats_shared_memory->SetUploadStatsEnabled(true);
     }
@@ -2429,6 +2448,12 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
                       groups_line.empty() ? std::string("no draws") : groups_line);
         }
         register_group_survey_.ResetCounts();
+        if (REXCVAR_GET(gpu_tiled_draw_survey)) {
+          const std::string tiled_line = tiled_draw_survey_.Format(
+              summary.frames, rex::chrono::Clock::QueryHostTickFrequency());
+          REXGPU_INFO("Tiled draws: {}", tiled_line.empty() ? std::string("no draws") : tiled_line);
+        }
+        tiled_draw_survey_.ResetCounts();
         if (stats_shared_memory) {
           REXGPU_INFO("Shared memory uploads: {}",
                       stats_shared_memory->FormatUploadStats(stats_shared_memory->TakeUploadStats(),
@@ -2442,6 +2467,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
       indirect_buffer_survey_.ResetCounts();
       pm4_survey_.ResetCounts();
       register_group_survey_.ResetCounts();
+      tiled_draw_survey_.ResetCounts();
       frame_stats_wait_targets_.clear();
     }
     frame_stats_last_swap_tick_ = now;
@@ -2457,6 +2483,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
     frame_stats_enabled_ = false;
     pm4_survey_active_ = false;
     register_group_survey_active_ = false;
+    tiled_draw_survey_active_ = false;
     frame_stats_last_swap_tick_ = 0;
     frame_stats_draw_ticks_ = 0;
     frame_stats_draws_ = 0;
@@ -2585,14 +2612,15 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         // The memory may be written by a guest thread that is waiting for a
         // resolve to be copied back.
         ProcessResolveFetches();
-
-        if (!worker_running_) {
-          // Short-circuited exit.
-          return false;
-        }
       } else {
         rex::thread::MaybeYield();
         ProcessResolveFetches();
+      }
+      // Short-circuited exit, also from a short poll (wait below 0x100, which
+      // spins): a title spinning on one must not hold up shutdown or an
+      // in-process relaunch (edge 811732525).
+      if (!worker_running_) {
+        return false;
       }
     }
   } while (!matched);
@@ -2774,7 +2802,12 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
   auto endianness = static_cast<xenos::Endian>(address & 0x3);
   address &= ~0x3;
   data_value = GpuSwap(data_value, endianness);
-  StoreCompletionRelease(memory_->TranslatePhysical(address), data_value);
+  // An address in the guest's writeback range lands in the 0x7F000000 window,
+  // which is the first 16 MiB of physical memory.
+  const uint32_t physical_address =
+      EventWriteShdPhysicalAddress(address, register_file_->values[XE_GPU_REG_WRITEBACK_START],
+                                   register_file_->values[XE_GPU_REG_WRITEBACK_SIZE]);
+  StoreCompletionRelease(memory_->TranslatePhysical(physical_address), data_value);
   return true;
 }
 
@@ -3049,6 +3082,34 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
           frame_stats_draw_ticks_ += draw_ticks;
           ++frame_stats_draws_;
           frame_stats_busy_ticks_total_ += draw_ticks;
+          if (tiled_draw_survey_active_) {
+            // What the draw draws: the initiator, the index buffer and offset,
+            // the shaders and the first vertex buffer.
+            uint32_t key_words[9] = {
+                vgt_draw_initiator.value,
+                register_file_->values[XE_GPU_REG_VGT_DMA_BASE],
+                register_file_->values[XE_GPU_REG_VGT_DMA_SIZE],
+                register_file_->values[XE_GPU_REG_VGT_INDX_OFFSET],
+            };
+            if (active_vertex_shader_) {
+              const uint64_t vs_hash = active_vertex_shader_->ucode_data_hash();
+              key_words[4] = uint32_t(vs_hash);
+              key_words[5] = uint32_t(vs_hash >> 32);
+              if (!active_vertex_shader_->vertex_bindings().empty()) {
+                key_words[6] = register_file_
+                                   ->GetVertexFetch(
+                                       active_vertex_shader_->vertex_bindings()[0].fetch_constant)
+                                   .address;
+              }
+            }
+            if (active_pixel_shader_) {
+              const uint64_t ps_hash = active_pixel_shader_->ucode_data_hash();
+              key_words[7] = uint32_t(ps_hash);
+              key_words[8] = uint32_t(ps_hash >> 32);
+            }
+            tiled_draw_survey_.Observe(current_packet_predicated_, bin_select_,
+                                       XXH3_64bits(key_words, sizeof(key_words)), draw_ticks);
+          }
         }
       }
       viz_draw_predicate_ = {};

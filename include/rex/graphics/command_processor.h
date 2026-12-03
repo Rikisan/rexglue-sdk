@@ -28,6 +28,7 @@
 #include <rex/graphics/frame_stats.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/register_groups.h>
+#include <rex/graphics/tiled_draw_survey.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/trace_writer.h>
 #include <rex/graphics/title_scene.h>
@@ -755,6 +756,12 @@ class CommandProcessor {
   // gpu_register_group_survey (doc 21 Y14): set at swaps like pm4_survey_active_.
   bool register_group_survey_active_ = false;
   register_groups::RegisterGroupSurvey register_group_survey_;
+  // gpu_tiled_draw_survey (doc 21 NV22): set at swaps like pm4_survey_active_.
+  bool tiled_draw_survey_active_ = false;
+  TiledDrawSurvey tiled_draw_survey_;
+  // Whether the type 3 packet being executed has the predicate bit (passed the
+  // bin check), for gpu_tiled_draw_survey.
+  bool current_packet_predicated_ = false;
 
   // The retired counter advances as intervals retire. The speculative counter
   // tracks the latest queued report so fast modes can monotonically write

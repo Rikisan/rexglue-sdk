@@ -64,6 +64,27 @@ struct TransferFilter {
     }
     return false;
   }
+
+  // Whether a rule can leave out a transfer from a depth target into a
+  // k_16_16 colour target (ColorRenderTargetFormat 4), of any format and
+  // sample count. Unreal Engine 3 titles read depth through a k_16_16 view of
+  // the same EDRAM for motion blur: without that transfer, objects moving with
+  // the camera get the camera's blur (gears-of-war-2 issue #26, sdk 0095).
+  // Any rule skipping transfers (NV15) has to keep these.
+  static constexpr uint32_t kColorFormat16_16 = 4;
+  bool CanDropDepthToColor16_16() const {
+    for (const TransferRule& rule : rules) {
+      const bool source_can_be_depth = rule.source.any || rule.source.depth;
+      const bool destination_can_be_16_16 =
+          rule.destination.any || (!rule.destination.depth &&
+                                   (rule.destination.format == UINT32_MAX ||
+                                    rule.destination.format == kColorFormat16_16));
+      if (source_can_be_depth && destination_can_be_16_16) {
+        return true;
+      }
+    }
+    return false;
+  }
 };
 
 namespace transfer_filter_detail {

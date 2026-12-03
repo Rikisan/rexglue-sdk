@@ -16,6 +16,8 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
+#include <string>
 
 #define UTF_CPP_CPLUSPLUS 201703L  // -fno-char8_t
 #include <utf8.h>
@@ -26,6 +28,8 @@
 #include <rex/logging.h>
 #include <rex/platform.h>
 #include <rex/ui/flags.h>
+#include <rex/ui/focus_log.h>
+#include <rex/ui/physical_keyboard.h>
 #include <rex/ui/sdl_virtual_key.h>
 #include <rex/ui/sdl_fullscreen_mode.h>
 
@@ -43,7 +47,80 @@
 
 namespace rex::ui {
 
+bool QueryFocusedPhysicalKeyboard(const Window& window, bool (&keys)[256]) {
+  std::memset(keys, 0, sizeof(keys));
+#if REX_PLATFORM_WIN32
+  // SDL's key state was reset at the focus loss and is not read back when the
+  // focus returns (WIN_UpdateFocus): the system's state is the truth here.
+  const HWND hwnd = static_cast<HWND>(window.GetNativeWindowHandle());
+  if (!hwnd || GetForegroundWindow() != hwnd) {
+    return false;
+  }
+  for (uint16_t key = 1; key < 256; ++key) {
+    if (IsPhysicalKeyboardKey(key)) {
+      keys[key] = (GetAsyncKeyState(key) & 0x8000) != 0;
+    }
+  }
+  // Keys held for another window must not leak in if the focus moved meanwhile.
+  if (GetForegroundWindow() != hwnd) {
+    std::memset(keys, 0, sizeof(keys));
+    return false;
+  }
+#else
+  // SDL reconciles its key state with the system's when the focus returns.
+  const auto* sdl_window = dynamic_cast<const WindowSDL*>(&window);
+  if (!sdl_window || !sdl_window->sdl_window_ || !window.HasFocus() ||
+      SDL_GetKeyboardFocus() != sdl_window->sdl_window_) {
+    return false;
+  }
+  int count = 0;
+  const bool* state = SDL_GetKeyboardState(&count);
+  for (int scancode = 1; state && scancode < count; ++scancode) {
+    if (!state[scancode]) {
+      continue;
+    }
+    const auto key = static_cast<uint16_t>(TranslateSDLScancode(SDL_Scancode(scancode)));
+    if (IsPhysicalKeyboardKey(key)) {
+      keys[key] = true;
+    }
+  }
+#endif
+  return true;
+}
+
+bool IsPhysicalKeyHeld(uint16_t key) {
+#if REX_PLATFORM_WIN32
+  return IsPhysicalKeyboardKey(key) && (GetAsyncKeyState(key) & 0x8000) != 0;
+#else
+  (void)key;
+  return true;
+#endif
+}
+
 namespace {
+
+#if REX_PLATFORM_WIN32
+// The program now in the foreground: its file name only (focus_log.h) and
+// its process id.
+std::string ForegroundExecutable(DWORD& pid_out) {
+  pid_out = 0;
+  const HWND foreground = GetForegroundWindow();
+  if (foreground) {
+    GetWindowThreadProcessId(foreground, &pid_out);
+  }
+  std::string path;
+  if (HANDLE process =
+          pid_out ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid_out) : nullptr) {
+    wchar_t image[MAX_PATH] = {};
+    DWORD length = MAX_PATH;
+    if (QueryFullProcessImageNameW(process, 0, image, &length)) {
+      utf8::utf16to8(image, image + length, std::back_inserter(path));
+    }
+    CloseHandle(process);
+  }
+  return std::string(ExecutableFileName(path));
+}
+#endif
 
 // SDL timer callback (runs on SDL's timer thread): defer the actual hide to
 // the UI thread. The deferred function only touches the global SDL cursor and
@@ -544,11 +621,27 @@ void WindowSDL::HandleWindowEvent(SDL_Event& event) {
       break;
     }
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
+      if (focus_lost_ns_) {
+        REXLOG_INFO("Window: focus back after {:.3f} s",
+                    double(SDL_GetTicksNS() - focus_lost_ns_) * 1e-9);
+        focus_lost_ns_ = 0;
+      }
       OnFocusUpdate(true, destruction_receiver);
       break;
-    case SDL_EVENT_WINDOW_FOCUS_LOST:
+    case SDL_EVENT_WINDOW_FOCUS_LOST: {
+      // Which program took it: a notification, overlay or launcher stealing
+      // the focus is told apart from an Alt+Tab by the user.
+      focus_lost_ns_ = SDL_GetTicksNS();
+#if REX_PLATFORM_WIN32
+      DWORD pid = 0;
+      const std::string executable = ForegroundExecutable(pid);
+      REXLOG_INFO("Window: focus lost to {} (process {})", executable, uint32_t(pid));
+#else
+      REXLOG_INFO("Window: focus lost");
+#endif
       OnFocusUpdate(false, destruction_receiver);
       break;
+    }
     case SDL_EVENT_WINDOW_EXPOSED:
       // The platform cannot retain the previous image; force the paint.
       OnPaint(true);

@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -23,6 +24,7 @@
 #include <rex/dbg.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/kernel/xboxkrnl/threading.h>
+#include <rex/kernel/xboxkrnl/wait_rules.h>
 #include <rex/logging.h>
 #include <rex/hook.h>
 #include <rex/types.h>
@@ -199,20 +201,21 @@ u32 NtResumeThread_entry(u32 handle, mapped_u32 suspend_count_ptr) {
   return result;
 }
 
+// Returns the previous suspend count, not a status, as KeSuspendThread does
+// (upstream 3dfaf6d9).
 u32 KeResumeThread_entry(mapped_void thread_ptr) {
-  X_STATUS result = X_STATUS_SUCCESS;
+  uint32_t previous_suspend_count = 0;
   auto thread = XObject::GetNativeObject<XThread>(REX_KERNEL_STATE(), thread_ptr);
   if (thread) {
     REXKRNL_TRACE("[KeResumeThread] ptr={:08X} thread={}", thread_ptr.guest_address(),
                   thread->name());
-    result = thread->Resume();
+    thread->Resume(&previous_suspend_count);
   } else {
     REXKRNL_WARN("[KeResumeThread] ptr={:08X} NOT FOUND", thread_ptr.guest_address());
-    result = X_STATUS_INVALID_HANDLE;
   }
 
-  REXKRNL_TRACE("[KeResumeThread] -> {:#x}", result);
-  return result;
+  REXKRNL_TRACE("[KeResumeThread] -> {}", previous_suspend_count);
+  return previous_suspend_count;
 }
 
 u32 NtSuspendThread_entry(u32 handle, mapped_u32 suspend_count_ptr) {
@@ -249,7 +252,8 @@ u32 NtSuspendThread_entry(u32 handle, mapped_u32 suspend_count_ptr) {
     result = X_STATUS_INVALID_HANDLE;
   }
 
-  if (suspend_count_ptr) {
+  // A failed call leaves the caller's count alone.
+  if (suspend_count_ptr && XSUCCEEDED(result)) {
     *suspend_count_ptr = suspend_count;
   }
 
@@ -705,27 +709,25 @@ u32 NtCreateMutant_entry(mapped_u32 handle_out, ppc_ptr_t<X_OBJECT_ATTRIBUTES> o
   return X_STATUS_SUCCESS;
 }
 
-u32 NtReleaseMutant_entry(u32 mutant_handle, u32 unknown) {
-  // This doesn't seem to be supported.
-  // int32_t previous_count_ptr = SHIM_GET_ARG_32(2);
-
-  // Whatever arg 1 is all games seem to set it to 0, so whether it's
-  // abandon or wait we just say false. Which is good, cause they are
-  // both ignored.
-  assert_zero(unknown);
+u32 NtReleaseMutant_entry(u32 mutant_handle, mapped_u32 previous_count_ptr) {
+  // NtReleaseMutant(MutantHandle, PreviousCount): the second argument is the
+  // optional pointer to the previous count, written when the release succeeds
+  // (most titles pass null; upstream f6681467).
   uint32_t priority_increment = 0;
   bool abandon = false;
   bool wait = false;
 
-  X_STATUS result = X_STATUS_SUCCESS;
-
   auto mutant = REX_KERNEL_OBJECTS()->LookupObject<XMutant>(mutant_handle);
-  if (mutant) {
-    result = mutant->ReleaseMutant(priority_increment, abandon, wait);
-  } else {
-    result = X_STATUS_INVALID_HANDLE;
+  if (!mutant) {
+    return X_STATUS_INVALID_HANDLE;
   }
-
+  // A release by a thread that doesn't own the mutant fails (titles test
+  // ownership that way) and leaves the caller's count alone.
+  int32_t previous_count = 0;
+  X_STATUS result = mutant->ReleaseMutant(priority_increment, abandon, wait, &previous_count);
+  if (XSUCCEEDED(result) && previous_count_ptr) {
+    *previous_count_ptr = static_cast<uint32_t>(previous_count);
+  }
   return result;
 }
 
@@ -893,6 +895,9 @@ uint32_t xeNtWaitForMultipleObjectsEx(uint32_t count, rex::be<uint32_t>* handles
   assert_true(wait_type <= 1);
   DeliverKernelApcsAtShim();
 
+  if (count > kMaximumWaitObjects) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
   std::vector<object_ref<XObject>> objects;
   for (uint32_t n = 0; n < count; n++) {
     uint32_t object_handle = handles[n];
@@ -901,6 +906,11 @@ uint32_t xeNtWaitForMultipleObjectsEx(uint32_t count, rex::be<uint32_t>* handles
       return X_STATUS_INVALID_PARAMETER;
     }
     objects.push_back(std::move(object));
+  }
+  // A wait for all can't name an object twice, by any handle (the host
+  // refuses such a wait too, with no status the title expects).
+  if (WaitAllNamesAnObjectTwice(wait_type, std::span<const object_ref<XObject>>(objects))) {
+    return X_STATUS_INVALID_PARAMETER_MIX;
   }
 
   auto result = XObject::WaitMultiple(count, reinterpret_cast<XObject**>(objects.data()), wait_type,

@@ -18,11 +18,13 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <queue>
 #include <string>
 #include <unordered_set>
+#include <utility>
 
 namespace rex::input::mnk {
 
@@ -64,6 +66,17 @@ class MnkInputDriver final : public InputDriver,
   void OnLostFocus(rex::ui::UISetupEvent& e) override;
   void OnGotFocus(rex::ui::UISetupEvent& e) override;
 
+  // UI thread, as the focus returns (OnGotFocus reads `physical` with
+  // rex::ui::QueryFocusedPhysicalKeyboard): the keyboard keys held across the
+  // loss are down again without a press. They move the sticks; their buttons
+  // and keystrokes wait until they are released and pressed again.
+  void SynchronizeFocusedKeyboard(const bool (&physical)[256]);
+  // Tests: replaces rex::ui::IsPhysicalKeyHeld, which releases a recovered
+  // key whose key-up SDL never sends.
+  void SetPhysicalKeyHeldQuery(std::function<bool(uint16_t)> query) {
+    physical_key_held_ = std::move(query);
+  }
+
  private:
   bool IsEnabled() const;
   void SetKeyState(uint16_t vk, bool down);
@@ -75,11 +88,15 @@ class MnkInputDriver final : public InputDriver,
   void EnqueueRawKeystroke(const rex::ui::KeyEvent& e, bool down);
   /// Re-evaluates every bind against the current key state and queues a
   /// keystroke for each pad button that changed. Call with state_mutex_ held
-  /// after any key or mouse button moves.
-  void RefreshBoundKeystrokesLocked();
+  /// after any key or mouse button moves. Without emit_events only the state
+  /// is taken (keys recovered at a focus return).
+  void RefreshBoundKeystrokesLocked(bool emit_events = true);
   /// The packet number for a polled state: it advances only when the state
   /// differs from the last one polled. Call with state_mutex_ held.
   uint32_t PacketNumberForLocked(const X_INPUT_GAMEPAD& gamepad);
+  /// Lets go of the recovered keys the keyboard no longer holds. Call with
+  /// state_mutex_ held, while focused.
+  void ReleaseLiftedRecoveredKeysLocked();
 
   // Called from the guest thread. The rest of the capture path stays on the UI
   // thread, since every Window call in it reaches SDL.
@@ -95,6 +112,10 @@ class MnkInputDriver final : public InputDriver,
 
   std::mutex state_mutex_;
   bool key_down_[256] = {};
+  // Under state_mutex_: keys down again since a focus return
+  // (SynchronizeFocusedKeyboard), until released: no button or keystroke.
+  bool recovered_keys_[256] = {};
+  std::function<bool(uint16_t)> physical_key_held_;
   // Under state_mutex_: keys that went down since the last GetDeviceState (a
   // tap released before the poll still counts once), and the order of the
   // presses (press_seq_ counts them) for opposite stick keys.
@@ -135,8 +156,12 @@ class MnkInputDriver final : public InputDriver,
   rex::ui::Window::CursorVisibility precapture_cursor_visibility_ =
       rex::ui::Window::CursorVisibility::kVisible;
 
-  // Guest thread to UI thread. The queued flag coalesces the posts.
+  // Guest thread to UI thread: the capture the polls ask for. Written under
+  // state_mutex_ (a post only when it changes); the UI thread reads it.
   std::atomic<bool> mouse_capture_requested_{false};
+  // Under state_mutex_: the UI loop refused the last post, so the next poll
+  // posts again even without a change.
+  bool mouse_capture_retry_ = false;
   // Published/copied under state_mutex_; canceled on the UI thread at detach.
   std::optional<rex::ui::DeferredCall> mouse_capture_update_;
 

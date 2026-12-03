@@ -72,6 +72,8 @@ namespace {
 //   kf:     b kf_set                          sets r11 below the read, but
 //   kf_use: stw r11,0(r3); blr                on the path before it
 //   kf_set: li r11,5; b kf_use
+//   (padding)
+//   fm:     fadd f1,f1,f1; fadd f1,f1,f1; blr   FP mode around mid-asm hooks
 //
 //   .rodata vtable: p0, p1, h_loop
 //           table1: w1_c0, w1_c1, w1_c2, w1_c0, w1_c1, 0
@@ -90,7 +92,8 @@ constexpr uint32_t kMain = 0x82000000, kT = 0x82000018, kF = 0x82000020, kP0 = 0
                    kKw = 0x8200025C, kKh = 0x82000264, kKz = 0x8200026C,
                    kKt = 0x82000274, kKq = 0x8200027C, kKa = 0x82000284,
                    kKe = 0x82000290, kKx = 0x8200029C, kKb = 0x820002A8,
-                   kKl = 0x820002B0, kKn = 0x820002C4, kKf = 0x820002D8;
+                   kKl = 0x820002B0, kKn = 0x820002C4, kKf = 0x820002D8,
+                   kFm = 0x820002F0;
 
 const std::vector<uint32_t> kTextWords = {
     // main
@@ -164,6 +167,8 @@ const std::vector<uint32_t> kTextWords = {
     0x39600000, 0x396B0001, 0x2C0B0004, 0x4180FFF8, 0x4E800020,
     // kf, kf_use, kf_set
     0x4800000C, 0x91630000, 0x4E800020, 0x39600005, 0x4BFFFFF4,
+    // padding; fm
+    0x00000000, 0xFC21082A, 0xFC21082A, 0x4E800020,
 };
 
 const std::vector<uint32_t> kRodataWords = {
@@ -527,6 +532,61 @@ TEST_CASE("A function reading its caller's register shares registers", "[codegen
       INFO(kb);
       CHECK(kb.find("\tctx.r11 = r11;\n\tsub_820002B0(ctx, base);") != std::string::npos);
     }
+  }
+}
+
+namespace {
+
+// fm, with a mid-asm hook named ModeHook at `address` unless it is 0: the
+// code emitted for it.
+std::string EmitFm(uint32_t hook_address, bool after_instruction) {
+  RecompilerConfig config;
+  FunctionConfig kf;
+  kf.size = 20;
+  config.functions[kKf] = kf;
+  FunctionConfig fm;
+  fm.size = 12;
+  config.functions[kFm] = fm;
+  if (hook_address) {
+    MidAsmHook hook;
+    hook.name = "ModeHook";
+    hook.afterInstruction = after_instruction;
+    config.midAsmHooks[hook_address] = hook;
+  }
+  auto [ctx, error] = AnalyzeSynthetic(std::move(config));
+  INFO(error);
+  REQUIRE(error.empty());
+  return EmitFunction(ctx, kFm);
+}
+
+size_t CountOf(const std::string& text, const std::string& what) {
+  size_t count = 0;
+  for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1)) {
+    ++count;
+  }
+  return count;
+}
+
+}  // namespace
+
+// upstream 43c2983d: a hook may call title code that changes the FP mode, so
+// the floating point instruction after it sets the mode again.
+TEST_CASE("The FP mode is set again after a mid-asm hook", "[codegen][midasm][csr]") {
+  // Without a hook the second fadd keeps the mode the first one set.
+  const std::string plain = EmitFm(0, false);
+  INFO(plain);
+  CHECK(CountOf(plain, "FlushMode") == 1);
+
+  // A hook before the second fadd, and one after the first.
+  for (auto [address, after] : {std::pair{kFm + 4, false}, std::pair{kFm, true}}) {
+    const std::string body = EmitFm(address, after);
+    INFO(body);
+    // The call (rfind: past a declaration, if one is emitted).
+    const size_t call = body.rfind("ModeHook(");
+    REQUIRE(call != std::string::npos);
+    CHECK(CountOf(body, "FlushMode") == 2);
+    // Set again after the call, with the check (the mode is not known).
+    CHECK(body.find("\tctx.fpscr.disableFlushMode();", call) != std::string::npos);
   }
 }
 

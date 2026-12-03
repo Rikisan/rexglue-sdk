@@ -4476,9 +4476,14 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
                 builder.createBinOp(
                     spv::OpIAdd, type_uint,
                     builder.createBinOp(spv::OpIMul, type_uint,
-                                        builder.makeUintConstant(dest_tile_width_samples >>
-                                                                 uint32_t(key.source_msaa_samples >=
-                                                                          xenos::MsaaSamples::k4X)),
+                                        // The host depth source's tile width, with its own
+                                        // MSAA, which differs from the colour source's when
+                                        // the host depth comes from another MSAA mode (as in
+                                        // D3D12 and D3D11; edge 624cec7f0).
+                                        builder.makeUintConstant(
+                                            dest_tile_width_samples >>
+                                            uint32_t(key.host_depth_source_msaa_samples >=
+                                                     xenos::MsaaSamples::k4X)),
                                         host_depth_source_tile_index_x),
                     host_depth_source_tile_pixel_x));
             spv::Id host_depth_source_pixel_y_int = builder.createUnaryOp(
@@ -4486,9 +4491,10 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
                 builder.createBinOp(
                     spv::OpIAdd, type_uint,
                     builder.createBinOp(spv::OpIMul, type_uint,
-                                        builder.makeUintConstant(dest_tile_height_samples >>
-                                                                 uint32_t(key.source_msaa_samples >=
-                                                                          xenos::MsaaSamples::k2X)),
+                                        builder.makeUintConstant(
+                                            dest_tile_height_samples >>
+                                            uint32_t(key.host_depth_source_msaa_samples >=
+                                                     xenos::MsaaSamples::k2X)),
                                         host_depth_source_tile_index_y),
                     host_depth_source_tile_pixel_y));
             // Load the host depth source.

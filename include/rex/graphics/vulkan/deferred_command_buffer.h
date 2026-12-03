@@ -13,9 +13,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 #include <rex/assert.h>
+#include <rex/graphics/util/default_init_allocator.h>
 #include <rex/math.h>
 #include <rex/ui/gpu_breadcrumbs.h>
 #include <rex/ui/vulkan/api.h>
@@ -27,6 +29,9 @@ class VulkanCommandProcessor;
 
 class DeferredCommandBuffer {
  public:
+  // Not zeroed as it grows: every Cmd* writes what replay reads.
+  using CommandStream = std::vector<uintmax_t, DefaultInitAllocator<uintmax_t>>;
+
   DeferredCommandBuffer(const VulkanCommandProcessor& command_processor,
                         size_t initial_size_bytes = 1024 * 1024);
   // For a user other than VulkanCommandProcessor (the native renderer): the
@@ -60,8 +65,8 @@ class DeferredCommandBuffer {
   // The recorded commands, taken out for another thread to execute (threaded
   // submission).
   struct Streams {
-    std::vector<uintmax_t> main;
-    std::vector<uintmax_t> hoisted;
+    CommandStream main;
+    CommandStream hoisted;
   };
   // Swaps the recorded commands with `streams` (normally empty ones, whose
   // allocations are reused) and starts recording anew.
@@ -1016,9 +1021,9 @@ class DeferredCommandBuffer {
   const ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
 
   // uintmax_t to ensure uint64_t and pointer alignment of all structures.
-  std::vector<uintmax_t> command_stream_;
-  std::vector<uintmax_t> hoisted_stream_;
-  std::vector<uintmax_t>* write_stream_ = &command_stream_;
+  CommandStream command_stream_;
+  CommandStream hoisted_stream_;
+  CommandStream* write_stream_ = &command_stream_;
   bool count_breadcrumb_work_ = false;
   ui::GpuBreadcrumbWork breadcrumb_work_;
   void CountBreadcrumbWork(Command command);

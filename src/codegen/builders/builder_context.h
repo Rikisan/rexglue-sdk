@@ -104,6 +104,12 @@ struct BuilderContext {
   /// The function's lock-free reservation sections (reservation_sections.h), or nullptr
   const ReservationSections* reservations = nullptr;
 
+  /// FPRs (bit n: fn) known to hold a value a single-precision instruction
+  /// doesn't treat as outside the single range: inside it, zero, infinite or
+  /// NaN (rex::ppc::fp_single_out_of_range_operand). Kept by the emission loop
+  /// with NextFprSingleRange, from nothing at every label.
+  uint32_t fprSingleRange = 0;
+
   /// Get the recompiler configuration
   const RecompilerConfig& config() const;
 

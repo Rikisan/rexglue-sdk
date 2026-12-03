@@ -126,11 +126,13 @@ struct RecompilerConfig {
   /// instruction and FPCC by compares, as on Xenon (mffs reads them). Costs
   /// two host status register accesses and a classification per instruction.
   bool fpscrResultBits = false;
-  /// Xenon's single-precision arithmetic with a denormal double operand
-  /// (fadds, fsubs, fmuls and the single multiply-adds answer with the
-  /// default QNaN; fdivs and fsqrts keep the double result): checked on every
-  /// such instruction (rex::ppc::fp_single_denormal_operand). false drops the
-  /// check: the instruction rounds as any other. About 7.5 % fewer
+  /// Xenon's single-precision arithmetic with a double operand outside the
+  /// single range, below 2^-149 (denormals included) or from 2^128 up (fadds,
+  /// fsubs, fmuls and the single multiply-adds answer with the default QNaN;
+  /// fdivs and fsqrts keep the double result): checked on every such
+  /// instruction (rex::ppc::fp_single_out_of_range_operand). false drops the
+  /// check: the instruction rounds as any other. The name is kept for the
+  /// TOML key single_denormal_operand_quirk. About 7.5 % fewer
   /// instructions in FP-heavy code (docs/codegen-performance.md).
   bool singleDenormalOperandQuirk = true;
   bool generateExceptionHandlers = false;  ///< Generate SEH exception handler wrappers

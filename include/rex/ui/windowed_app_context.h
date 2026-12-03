@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -146,6 +147,16 @@ class WindowedAppContext {
   // mutually exclusive with PlatformQuitFromUIThread - if this matters, the
   // platform implementation itself should be resolving this case).
   virtual void PlatformQuitFromUIThread() = 0;
+
+  // For the platform loop's wakeup: runs the pending functions queued before
+  // the call, at most kMaxPendingFunctionsPerDispatch of them, so the loop
+  // gets back to the OS's messages between batches. A function queued while
+  // they run (one requeueing itself included) waits for its own wakeup; when
+  // the cap leaves earlier ones, another wakeup is requested. Explicit
+  // ExecutePendingFunctionsFromUIThread calls keep the full drain (teardown,
+  // nested synchronous work).
+  void DispatchPendingFunctionsFromUIThread();
+  static constexpr size_t kMaxPendingFunctionsPerDispatch = 64;
 
   std::thread::id ui_thread_id_;
 

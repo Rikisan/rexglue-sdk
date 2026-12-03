@@ -199,7 +199,11 @@ class NativeCommandProcessor : public NullCommandProcessor {
   // Requests the vertex fetch constants' ranges the shader reads; false when
   // one is not a vertex fetch constant (the draw is skipped).
   // Also adds the ranges to draw_read_ranges_.
-  bool RequestVertexBuffers(const Shader& shader);
+  // For the vertex shader, host_vertex_shader_type narrows each buffer to the
+  // elements the draw's indices can fetch (draw_util::GetVertexFetchReadRange);
+  // nullptr for the pixel shader (its r0 is not the vertex index).
+  bool RequestVertexBuffers(const Shader& shader,
+                            const Shader::HostVertexShaderType* host_vertex_shader_type);
   // readback_resolve after a resolve that wrote the guest's bytes to
   // [written_start, + written_length) of the shared memory: copied into guest
   // memory now, the GPU waited for, if the SDK says so.

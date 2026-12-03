@@ -31,11 +31,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
   union Modification {
     // If anything in this is structure is changed in a way not compatible with
     // the previous layout, invalidate the pipeline storages by increasing this
-    // version number (0xYYYYMMDD)!
-    // TODO(Triang3l): Change to 0xYYYYMMDD once it's out of the rapid
-    // prototyping stage (easier to do small granular updates with an
-    // incremental counter).
-    static constexpr uint32_t kVersion = 17;
+    // version number (0xYYYYMMDD)! The pipeline storage version is the
+    // maximum of this and the pipeline description's kVersion (a date), so this
+    // must be a date too: a small counter never raised it.
+    static constexpr uint32_t kVersion = 0x20261202;
 
     enum class DepthStencilMode : uint32_t {
       kNoModifiers,
@@ -716,6 +715,16 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // a control flow instruction needs to do some code which needs to respect the
   // current exec conditional, but can't itself be predicated.
   void CloseInstructionPredication();
+  // Whether every jump of the current shader goes forward, with labels and no
+  // loops, calls or returns: its control flow can then run in one pass, in
+  // address order (spirv_forward_control_flow).
+  bool IsForwardOnlyControlFlow() const;
+  // Forward-only control flow: a region (from the shader start, a label, or
+  // after a jump or exece) runs while xe_var_cf_pc <= its start address. A
+  // jump stores its target, exece the largest int, so the regions they skip
+  // don't run.
+  void OpenForwardControlFlowRegion(uint32_t start);
+  void CloseForwardControlFlowRegion();
   // Closes conditionals opened by exec and instructions within them (but not by
   // labels) and updates the state accordingly.
   void CloseExecConditionals();
@@ -1305,6 +1314,12 @@ class SpirvShaderTranslator : public ShaderTranslator {
   std::unique_ptr<spv::Instruction> main_switch_op_;
   spv::Block* main_switch_merge_;
   std::vector<spv::Id> main_switch_next_pc_phi_operands_;
+  // Forward-only control flow (no main loop and switch): the guest program
+  // counter jumps and exece write, and the region open now.
+  bool forward_cf_ = false;
+  spv::Id var_main_cf_pc_ = spv::NoResult;
+  uint32_t forward_cf_region_start_ = 0;
+  std::unique_ptr<SpirvBuilder::IfBuilder> forward_cf_region_if_;
 
   // If the exec bool constant / predicate conditional is open, block after it
   // (not added to the function yet).

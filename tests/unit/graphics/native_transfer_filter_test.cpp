@@ -51,7 +51,7 @@ TEST_CASE("native_drop_transfers: kinds, formats and sample counts", "[graphics]
   CHECK_FALSE(two->Drops(true, 0, 4, true, 0, 1));
   CHECK_FALSE(two->Drops(true, 1, 1, true, 1, 4));
 
-  // k_16_16 colour (6) into depth, and anything into colour.
+  // k_16_16_FLOAT colour (6) into depth, and anything into colour.
   const auto mixed = ParseTransferFilter("C6>D *>c");
   REQUIRE(mixed);
   CHECK(mixed->Drops(false, 6, 1, true, 0, 1));
@@ -59,4 +59,21 @@ TEST_CASE("native_drop_transfers: kinds, formats and sample counts", "[graphics]
   CHECK(mixed->Drops(true, 0, 1, false, 0, 1));
   CHECK(mixed->Drops(false, 6, 4, false, 2, 1));
   CHECK_FALSE(mixed->Drops(true, 0, 1, true, 0, 1));
+}
+
+// gears-of-war-2 sdk 0095 (doc 21, NV15 lesson): Unreal Engine 3 reads depth
+// through a k_16_16 (4) colour view for motion blur; rules that can leave
+// those transfers out are reported.
+TEST_CASE("native_drop_transfers: rules leaving out depth to k_16_16 colour",
+          "[graphics][native][edram]") {
+  for (const char* text : {"D>C4", "D>C", "*>C4", "D1@2>*", "*>*", "D>D, D0>C4@4"}) {
+    const auto filter = ParseTransferFilter(text);
+    REQUIRE(filter);
+    CHECK(filter->CanDropDepthToColor16_16());
+  }
+  for (const char* text : {"", "D>D@4", "C4>D", "D>C6", "D0@1>D0@4, D1@2>D1@4", "C>C"}) {
+    const auto filter = ParseTransferFilter(text);
+    REQUIRE(filter);
+    CHECK_FALSE(filter->CanDropDepthToColor16_16());
+  }
 }

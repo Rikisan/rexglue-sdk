@@ -30,6 +30,21 @@ class ShaderInterpreter {
   // We still don't know the exact precision or rounding.
   static float ReduceFloatPrecision(float value, uint32_t mantissa_bits);
 
+  // The reference semantics the translators implement (edge cc7d8c583,
+  // 8adec000a, from xenios-jp's results):
+  // max4 of the four lanes of its (swizzled) operand: W, then Z, Y and X in
+  // turn replacing it when greater than or equal. A NaN in W is the result,
+  // NaNs in the other lanes are skipped, the lowest of equal lanes (-0 and
+  // +0) wins.
+  static float Max4(const float lanes[4]);
+  // Whether muls_prev2 multiplies (otherwise its result is -FLT_MAX):
+  // ps > -FLT_MAX and src0.b > 0, so a NaN or -Inf ps or a NaN src0.b fails
+  // and a +Inf one passes.
+  static bool MulsPrev2Multiplies(float previous_scalar, float src0_b);
+  // cube's 2 * major axis, doubled as mul does: a zero gives +0, an overflow
+  // the largest finite value of its sign, a NaN keeps its bits.
+  static float CubeMajorAxisTimes2(float major_axis);
+
   ShaderInterpreter(const RegisterFile& register_file, const memory::Memory& memory)
       : register_file_(register_file), memory_(memory) {}
 

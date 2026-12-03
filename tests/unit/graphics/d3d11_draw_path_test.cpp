@@ -13,6 +13,7 @@
 
 #ifdef _WIN32
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -22,9 +23,12 @@
 
 #include <rex/graphics/d3d11/render_target_shaders.h>
 #include <rex/graphics/d3d11/shader_bytecode.h>
+#include <rex/graphics/format/ucode.h>
+#include <rex/graphics/pipeline/shader/dxbc.h>
 #include <rex/graphics/pipeline/shader/dxbc_translator.h>
 #include <rex/graphics/xenos.h>
 #include <rex/graphics/xenos_zpd_report.h>
+#include <rex/string/buffer.h>
 
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -557,3 +561,144 @@ TEST_CASE("A color render target dumps to the EDRAM buffer (WARP)", "[graphics][
 }
 
 #endif  // _WIN32
+
+namespace {
+
+// Translates guest microcode as the Direct3D 11 backend does (bindful, host
+// render targets), converts it to Shader Model 5.0 with the pipeline cache's
+// options and creates it on WARP, which validates the bytecode. As the
+// pipeline cache, a pipeline that writes shared memory (memory export) keeps
+// its shared memory UAV; the others read it through the SRV.
+bool GuestShaderCreatesOnWarp(ID3D11Device* device, rex::graphics::xenos::ShaderType type,
+                              std::span<const uint32_t> ucode, uint32_t resolution_scale,
+                              std::string& error, bool shared_memory_is_uav = false) {
+  using rex::graphics::DxbcShader;
+  using rex::graphics::DxbcShaderTranslator;
+  using rex::graphics::Shader;
+  DxbcShader shader(type, 0, ucode.data(), ucode.size(), std::endian::native);
+  rex::string::StringBuffer ucode_disasm_buffer;
+  shader.AnalyzeUcode(ucode_disasm_buffer);
+  DxbcShaderTranslator translator(rex::ui::GraphicsProvider::GpuVendorID::kNvidia, false, false,
+                                  false, true, resolution_scale, resolution_scale);
+  uint32_t register_count = shader.GetDynamicAddressableRegisterCount(0);
+  Shader::Translation* translation = shader.GetOrCreateTranslation(
+      type == rex::graphics::xenos::ShaderType::kPixel
+          ? translator.GetDefaultPixelShaderModification(register_count)
+          : translator.GetDefaultVertexShaderModification(register_count));
+  if (!translator.TranslateAnalyzedShader(*translation) || !translation->is_valid()) {
+    error = "translation failed";
+    return false;
+  }
+  rex::graphics::d3d11::ShaderBytecode output;
+  if (!rex::graphics::d3d11::ConvertShaderBytecode(
+          translation->translated_binary(),
+          rex::graphics::d3d11::GetBackendShaderBytecodeOptions(0, 8, !shared_memory_is_uav),
+          output, error)) {
+    return false;
+  }
+  HRESULT result;
+  if (type == rex::graphics::xenos::ShaderType::kPixel) {
+    ComPtr<ID3D11PixelShader> pixel_shader;
+    result =
+        device->CreatePixelShader(output.data.data(), output.data.size(), nullptr, &pixel_shader);
+  } else {
+    ComPtr<ID3D11VertexShader> vertex_shader;
+    result =
+        device->CreateVertexShader(output.data.data(), output.data.size(), nullptr, &vertex_shader);
+  }
+  if (FAILED(result)) {
+    error = "Create*Shader failed";
+    return false;
+  }
+  return true;
+}
+
+// One control flow pair (exece of one instruction at slot 1, sequence: fetch
+// or ALU) and the instruction.
+std::vector<uint32_t> OneInstructionProgram(bool fetch, uint32_t dword_0, uint32_t dword_1,
+                                            uint32_t dword_2) {
+  using rex::graphics::ucode::ControlFlowOpcode;
+  return {1u | (1u << 12) | (uint32_t(fetch) << 16),
+          uint32_t(ControlFlowOpcode::kExecEnd) << 12,
+          0u,
+          dword_0,
+          dword_1,
+          dword_2};
+}
+
+}  // namespace
+
+// The DXBC changed by the alpha to mask dither (offset index, 4x thresholds,
+// per guest pixel at a resolution scale) and by max4, cube, muls_prev2 and a
+// vertex shader's computed-LOD fetch (edge a48c9f87b, c34878339, cc7d8c583,
+// 8adec000a, 10e2b9646) must be valid Direct3D bytecode.
+TEST_CASE("Translated alpha to mask, max4, cube and LOD shaders create on WARP",
+          "[graphics][d3d11]") {
+  using rex::graphics::ucode::AluScalarOpcode;
+  using rex::graphics::ucode::AluVectorOpcode;
+  using rex::graphics::ucode::FetchOpcode;
+  ComPtr<ID3D11DeviceContext> context;
+  ComPtr<ID3D11Device> device = CreateWarpDevice(context);
+  if (!device) {
+    SKIP("WARP is not available");
+  }
+  std::string error;
+  for (uint32_t scale : {1u, 2u, 3u}) {
+    INFO("resolution scale " << scale);
+    // max oC0, r0, r0: alpha to coverage of color 0.
+    std::vector<uint32_t> export_color =
+        OneInstructionProgram(false, (1u << 15) | (0b1111u << 16), 0u,
+                              (uint32_t(AluVectorOpcode::kMax) << 24) | (0b111u << 29));
+    error.clear();
+    bool created = GuestShaderCreatesOnWarp(device.Get(), rex::graphics::xenos::ShaderType::kPixel,
+                                            export_color, scale, error);
+    INFO(error);
+    CHECK(created);
+  }
+  for (AluVectorOpcode vector_opcode : {AluVectorOpcode::kMax4, AluVectorOpcode::kCube}) {
+    // The vector operation writes r1.xyzw, muls_prev2 r2.x, from r0.
+    std::vector<uint32_t> alu =
+        OneInstructionProgram(false,
+                              1u | (2u << 8) | (0b1111u << 16) | (0b0001u << 20) |
+                                  (uint32_t(AluScalarOpcode::kMulsPrev2) << 26),
+                              0u, (uint32_t(vector_opcode) << 24) | (0b111u << 29));
+    error.clear();
+    bool created = GuestShaderCreatesOnWarp(device.Get(), rex::graphics::xenos::ShaderType::kPixel,
+                                            alu, 1, error);
+    INFO(error);
+    CHECK(created);
+  }
+  // tfetch2D r1, r0.xy, tf0 with computed and register LOD in a vertex shader.
+  constexpr uint32_t kFetchConst = uint32_t(rex::graphics::xenos::TextureFilter::kUseFetchConst);
+  std::vector<uint32_t> fetch = OneInstructionProgram(
+      true, uint32_t(FetchOpcode::kTextureFetch) | (1u << 12) | (0b0100u << 26),
+      (0 | (1 << 3) | (2 << 6) | (3 << 9)) | (kFetchConst << 12) | (kFetchConst << 14) |
+          (kFetchConst << 16) | (1u << 28) | (1u << 29),
+      uint32_t(rex::graphics::xenos::FetchOpDimension::k2D) << 14);
+  error.clear();
+  bool created = GuestShaderCreatesOnWarp(device.Get(), rex::graphics::xenos::ShaderType::kVertex,
+                                          fetch, 1, error);
+  INFO(error);
+  CHECK(created);
+}
+
+// edge 16d0a9e10, d8faca568, 6ce8a679e: the memory export conversions use
+// ishr and per-component shifts; the translated pixel shader must be valid
+// Direct3D bytecode.
+TEST_CASE("A translated memory export pixel shader creates on WARP", "[graphics][d3d11]") {
+  using rex::graphics::ucode::AluVectorOpcode;
+  ComPtr<ID3D11DeviceContext> context;
+  ComPtr<ID3D11Device> device = CreateWarpDevice(context);
+  if (!device) {
+    SKIP("WARP is not available");
+  }
+  // max eM0, r0, r0 (export 33, all components).
+  std::vector<uint32_t> memexport =
+      OneInstructionProgram(false, 33u | (1u << 15) | (0b1111u << 16), 0u,
+                            (uint32_t(AluVectorOpcode::kMax) << 24) | (0b111u << 29));
+  std::string error;
+  bool created = GuestShaderCreatesOnWarp(device.Get(), rex::graphics::xenos::ShaderType::kPixel,
+                                          memexport, 1, error, true);
+  INFO(error);
+  CHECK(created);
+}

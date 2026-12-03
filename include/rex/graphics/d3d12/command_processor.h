@@ -554,6 +554,8 @@ class D3D12CommandProcessor : public CommandProcessor {
   ID3D12GraphicsCommandList* command_list_ = nullptr;
   ID3D12GraphicsCommandList1* command_list_1_ = nullptr;
   ID3D12GraphicsCommandList2* command_list_2_ = nullptr;
+  // Only on a device with independent front and back stencil references.
+  ID3D12GraphicsCommandList8* command_list_8_ = nullptr;
   DeferredCommandList deferred_command_list_;
 
   bool debug_markers_enabled_ = false;
@@ -831,6 +833,7 @@ class D3D12CommandProcessor : public CommandProcessor {
   D3D12_RECT ff_scissor_;
   float ff_blend_factor_[4];
   uint32_t ff_stencil_ref_;
+  uint32_t ff_stencil_ref_back_ = 0;
   bool ff_viewport_update_needed_;
   bool ff_scissor_update_needed_;
   bool ff_blend_factor_update_needed_;

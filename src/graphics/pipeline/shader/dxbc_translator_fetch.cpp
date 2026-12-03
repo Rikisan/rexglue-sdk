@@ -1045,6 +1045,35 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
     // Bindless sampler index will be loaded to W after loading the coordinates
     // (so W can be used as a temporary for coordinate loading).
     uint32_t coord_and_sampler_temp = PushSystemTemp();
+    // Clamps a stacked texture's denormalized layer coordinate (Z of
+    // coord_and_sampler_temp) to the layer centers, which also keeps an Inf or
+    // NaN coordinate from selecting an undefined layer. With clamp_z
+    // ClampToBorder or MirrorClampToBorder, a layer outside the stack returns
+    // the border color (applied after sampling), so the coordinate is only
+    // clamped to [-1, layers + 1] then: still finite, and still outside the
+    // stack for both layers of a linear filter.
+    auto clamp_stacked_layer = [&]() {
+      uint32_t layer_clamp_temp = PushSystemTemp();
+      // X - whether clamp_z (bits 16:18 of word 0) is 6 or 7, a border mode.
+      a_.OpUBFE(dxbc::Dest::R(layer_clamp_temp, 0b0001), dxbc::Src::LU(2), dxbc::Src::LU(17),
+                RequestTextureFetchConstantWord(tfetch_index, 0));
+      a_.OpIEq(dxbc::Dest::R(layer_clamp_temp, 0b0001),
+               dxbc::Src::R(layer_clamp_temp, dxbc::Src::kXXXX), dxbc::Src::LU(3));
+      // Y - the lower bound, Z - the upper bound relative to the layer count.
+      a_.OpMovC(dxbc::Dest::R(layer_clamp_temp, 0b0110),
+                dxbc::Src::R(layer_clamp_temp, dxbc::Src::kXXXX),
+                dxbc::Src::LF(0.0f, -1.0f, 1.0f, 0.0f), dxbc::Src::LF(0.0f, 0.5f, -0.5f, 0.0f));
+      a_.OpMax(dxbc::Dest::R(coord_and_sampler_temp, 0b0100),
+               dxbc::Src::R(coord_and_sampler_temp, dxbc::Src::kZZZZ),
+               dxbc::Src::R(layer_clamp_temp, dxbc::Src::kYYYY));
+      a_.OpAdd(dxbc::Dest::R(layer_clamp_temp, 0b0100),
+               dxbc::Src::R(size_and_is_3d_temp, dxbc::Src::kZZZZ),
+               dxbc::Src::R(layer_clamp_temp, dxbc::Src::kZZZZ));
+      a_.OpMin(dxbc::Dest::R(coord_and_sampler_temp, 0b0100),
+               dxbc::Src::R(coord_and_sampler_temp, dxbc::Src::kZZZZ),
+               dxbc::Src::R(layer_clamp_temp, dxbc::Src::kZZZZ));
+      PopSystemTemp();
+    };
 
     // Need normalized coordinates (except for Z - keep it as is, will be
     // converted later according to whether the texture is 3D). For cube maps,
@@ -1124,17 +1153,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
                    dxbc::Src::R(coord_and_sampler_temp, dxbc::Src::kZZZZ),
                    dxbc::Src::R(size_and_is_3d_temp, dxbc::Src::kZZZZ));
           a_.OpElse();
-          {
-            uint32_t layer_clamp_temp = PushSystemTemp();
-            a_.OpMax(dxbc::Dest::R(coord_and_sampler_temp, 0b0100),
-                     dxbc::Src::R(coord_and_sampler_temp, dxbc::Src::kZZZZ), dxbc::Src::LF(0.5f));
-            a_.OpAdd(dxbc::Dest::R(layer_clamp_temp, 0b0001),
-                     dxbc::Src::R(size_and_is_3d_temp, dxbc::Src::kZZZZ), dxbc::Src::LF(-0.5f));
-            a_.OpMin(dxbc::Dest::R(coord_and_sampler_temp, 0b0100),
-                     dxbc::Src::R(coord_and_sampler_temp, dxbc::Src::kZZZZ),
-                     dxbc::Src::R(layer_clamp_temp, dxbc::Src::kXXXX));
-            PopSystemTemp();
-          }
+          clamp_stacked_layer();
           a_.OpEndIf();
         }
       } else {
@@ -1146,17 +1165,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
           a_.OpIf(false, dxbc::Src::R(size_and_is_3d_temp, dxbc::Src::kWWWW));
           a_.OpMov(dxbc::Dest::R(coord_and_sampler_temp, 0b0100),
                    coord_operand.SelectFromSwizzled(2));
-          {
-            uint32_t layer_clamp_temp = PushSystemTemp();
-            a_.OpMax(dxbc::Dest::R(coord_and_sampler_temp, 0b0100),
-                     dxbc::Src::R(coord_and_sampler_temp, dxbc::Src::kZZZZ), dxbc::Src::LF(0.5f));
-            a_.OpAdd(dxbc::Dest::R(layer_clamp_temp, 0b0001),
-                     dxbc::Src::R(size_and_is_3d_temp, dxbc::Src::kZZZZ), dxbc::Src::LF(-0.5f));
-            a_.OpMin(dxbc::Dest::R(coord_and_sampler_temp, 0b0100),
-                     dxbc::Src::R(coord_and_sampler_temp, dxbc::Src::kZZZZ),
-                     dxbc::Src::R(layer_clamp_temp, dxbc::Src::kXXXX));
-            PopSystemTemp();
-          }
+          clamp_stacked_layer();
           a_.OpEndIf();
         }
       }
@@ -1209,17 +1218,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
           a_.OpMAd(dxbc::Dest::R(coord_and_sampler_temp, 0b0100),
                    coord_operand.SelectFromSwizzled(2),
                    dxbc::Src::R(size_and_is_3d_temp, dxbc::Src::kZZZZ), dxbc::Src::LF(offsets[2]));
-          {
-            uint32_t layer_clamp_temp = PushSystemTemp();
-            a_.OpMax(dxbc::Dest::R(coord_and_sampler_temp, 0b0100),
-                     dxbc::Src::R(coord_and_sampler_temp, dxbc::Src::kZZZZ), dxbc::Src::LF(0.5f));
-            a_.OpAdd(dxbc::Dest::R(layer_clamp_temp, 0b0001),
-                     dxbc::Src::R(size_and_is_3d_temp, dxbc::Src::kZZZZ), dxbc::Src::LF(-0.5f));
-            a_.OpMin(dxbc::Dest::R(coord_and_sampler_temp, 0b0100),
-                     dxbc::Src::R(coord_and_sampler_temp, dxbc::Src::kZZZZ),
-                     dxbc::Src::R(layer_clamp_temp, dxbc::Src::kXXXX));
-            PopSystemTemp();
-          }
+          clamp_stacked_layer();
           a_.OpEndIf();
         } else {
           // Denormalize Z if stacked, and revert to normalized if 3D.
@@ -1230,17 +1229,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
           a_.OpMov(dxbc::Dest::R(coord_and_sampler_temp, 0b0100),
                    coord_operand.SelectFromSwizzled(2));
           a_.OpElse();
-          {
-            uint32_t layer_clamp_temp = PushSystemTemp();
-            a_.OpMax(dxbc::Dest::R(coord_and_sampler_temp, 0b0100),
-                     dxbc::Src::R(coord_and_sampler_temp, dxbc::Src::kZZZZ), dxbc::Src::LF(0.5f));
-            a_.OpAdd(dxbc::Dest::R(layer_clamp_temp, 0b0001),
-                     dxbc::Src::R(size_and_is_3d_temp, dxbc::Src::kZZZZ), dxbc::Src::LF(-0.5f));
-            a_.OpMin(dxbc::Dest::R(coord_and_sampler_temp, 0b0100),
-                     dxbc::Src::R(coord_and_sampler_temp, dxbc::Src::kZZZZ),
-                     dxbc::Src::R(layer_clamp_temp, dxbc::Src::kXXXX));
-            PopSystemTemp();
-          }
+          clamp_stacked_layer();
           a_.OpEndIf();
         }
       }
@@ -1596,7 +1585,11 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
         a_.OpIBFE(lod_dest, dxbc::Src::LU(10), dxbc::Src::LU(12),
                   RequestTextureFetchConstantWord(tfetch_index, 4));
         a_.OpIToF(lod_dest, lod_src);
-        if (instr.attributes.use_register_lod) {
+        // A vertex shader's computed LOD without register gradients is that of
+        // zero gradients, which the register LOD doesn't bias (edge
+        // 10e2b9646).
+        if (instr.attributes.use_register_lod &&
+            !(instr.attributes.use_computed_lod && !use_computed_lod)) {
           // Divide the fetch constant LOD bias by 32, and add the register LOD
           // and the instruction LOD bias.
           a_.OpMAd(lod_dest, lod_src, dxbc::Src::LF(1.0f / 32.0f),
@@ -2020,6 +2013,37 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
               texture_binding_signed.bindful_srv_index,
               uint32_t(SRVMainRegister::kBindfulTexturesStart) + texture_binding_index_signed);
         }
+        // A stacked texture with a clamp_z border mode returns the border
+        // color for a layer outside the stack (each layer of a linear filter
+        // on its own). X of layer_border_flags_temp - whether clamp_z is
+        // ClampToBorder or MirrorClampToBorder, layer_border_temp - the border
+        // color.
+        uint32_t layer_border_temp = UINT32_MAX;
+        uint32_t layer_border_flags_temp = UINT32_MAX;
+        if (is_stacked) {
+          layer_border_temp = PushSystemTemp();
+          layer_border_flags_temp = PushSystemTemp();
+          a_.OpUBFE(dxbc::Dest::R(layer_border_flags_temp, 0b0001), dxbc::Src::LU(2),
+                    dxbc::Src::LU(17), RequestTextureFetchConstantWord(tfetch_index, 0));
+          a_.OpIEq(dxbc::Dest::R(layer_border_flags_temp, 0b0001),
+                   dxbc::Src::R(layer_border_flags_temp, dxbc::Src::kXXXX), dxbc::Src::LU(3));
+          a_.OpUBFE(dxbc::Dest::R(layer_border_temp, 0b0001), dxbc::Src::LU(2), dxbc::Src::LU(0),
+                    RequestTextureFetchConstantWord(tfetch_index, 5));
+          a_.OpSwitch(dxbc::Src::R(layer_border_temp, dxbc::Src::kXXXX));
+          a_.OpCase(dxbc::Src::LU(uint32_t(xenos::BorderColor::k_ABGR_White)));
+          a_.OpMov(dxbc::Dest::R(layer_border_temp), dxbc::Src::LF(1.0f));
+          a_.OpBreak();
+          a_.OpCase(dxbc::Src::LU(uint32_t(xenos::BorderColor::k_ACBYCR_Black)));
+          a_.OpMov(dxbc::Dest::R(layer_border_temp), dxbc::Src::LF(0.5f, 0.0f, 0.5f, 0.0f));
+          a_.OpBreak();
+          a_.OpCase(dxbc::Src::LU(uint32_t(xenos::BorderColor::k_ACBCRY_Black)));
+          a_.OpMov(dxbc::Dest::R(layer_border_temp), dxbc::Src::LF(0.0f, 0.5f, 0.5f, 0.0f));
+          a_.OpBreak();
+          a_.OpDefault();
+          a_.OpMov(dxbc::Dest::R(layer_border_temp), dxbc::Src::LF(0.0f));
+          a_.OpBreak();
+          a_.OpEndSwitch();
+        }
         for (uint32_t layer = 0; layer < (layer_lerp_needed ? 2u : 1u); ++layer) {
           uint32_t layer_value_temp = system_temp_result_;
           if (layer) {
@@ -2099,6 +2123,23 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
             PopSystemTemp();
           }
           a_.OpEndIf();
+          if (is_stacked) {
+            // The border color if this layer is outside the stack.
+            a_.OpLT(dxbc::Dest::R(layer_border_flags_temp, 0b0010),
+                    dxbc::Src::R(coord_and_sampler_temp, dxbc::Src::kZZZZ), dxbc::Src::LF(0.0f));
+            a_.OpGE(dxbc::Dest::R(layer_border_flags_temp, 0b0100),
+                    dxbc::Src::R(coord_and_sampler_temp, dxbc::Src::kZZZZ),
+                    dxbc::Src::R(size_and_is_3d_temp, dxbc::Src::kZZZZ));
+            a_.OpOr(dxbc::Dest::R(layer_border_flags_temp, 0b0010),
+                    dxbc::Src::R(layer_border_flags_temp, dxbc::Src::kYYYY),
+                    dxbc::Src::R(layer_border_flags_temp, dxbc::Src::kZZZZ));
+            a_.OpAnd(dxbc::Dest::R(layer_border_flags_temp, 0b0010),
+                     dxbc::Src::R(layer_border_flags_temp, dxbc::Src::kYYYY),
+                     dxbc::Src::R(layer_border_flags_temp, dxbc::Src::kXXXX));
+            a_.OpMovC(dxbc::Dest::R(layer_value_temp, used_result_nonzero_components),
+                      dxbc::Src::R(layer_border_flags_temp, dxbc::Src::kYYYY),
+                      dxbc::Src::R(layer_border_temp), dxbc::Src::R(layer_value_temp));
+          }
           if (layer) {
             assert_true(layer_value_temp != system_temp_result_);
             // Interpolate between the two layers.
@@ -2112,6 +2153,10 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
             // Release the allocated layer_value_temp.
             PopSystemTemp();
           }
+        }
+        if (is_stacked) {
+          // Release layer_border_flags_temp and layer_border_temp.
+          PopSystemTemp(2);
         }
       }
       if (instr.dimension == xenos::FetchOpDimension::k3DOrStacked) {

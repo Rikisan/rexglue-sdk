@@ -91,19 +91,126 @@ void DxbcShaderTranslator::ExportToMemory(uint8_t export_eM) {
     dxbc::Src num_format_signed(dxbc::Src::R(temp, dxbc::Src::kYYYY));
     dxbc::Src num_format_integer(dxbc::Src::R(temp, dxbc::Src::kZZZZ));
 
-    auto flush_nan = [this, export_eM](uint32_t components) {
+    // A NaN converts like an infinity of its sign (edge d8faca568), which the
+    // clamps of every integer and normalized conversion then saturate.
+    auto saturate_nan = [this, export_eM](uint32_t components) {
       uint8_t eM_remaining = export_eM;
       uint32_t eM_index;
       uint32_t is_nan_temp = PushSystemTemp();
+      uint32_t infinity_temp = PushSystemTemp();
       while (rex::bit_scan_forward(eM_remaining, &eM_index)) {
         eM_remaining &= ~(uint8_t(1) << eM_index);
         uint32_t eM = system_temps_memexport_data_[eM_index];
         a_.OpNE(dxbc::Dest::R(is_nan_temp, components), dxbc::Src::R(eM), dxbc::Src::R(eM));
-        a_.OpMovC(dxbc::Dest::R(eM, components), dxbc::Src::R(is_nan_temp), dxbc::Src::LF(0.0f),
-                  dxbc::Src::R(eM));
+        a_.OpAnd(dxbc::Dest::R(infinity_temp, components), dxbc::Src::R(eM),
+                 dxbc::Src::LU(0x80000000u));
+        a_.OpOr(dxbc::Dest::R(infinity_temp, components), dxbc::Src::R(infinity_temp),
+                dxbc::Src::LU(0x7F800000u));
+        a_.OpMovC(dxbc::Dest::R(eM, components), dxbc::Src::R(is_nan_temp),
+                  dxbc::Src::R(infinity_temp), dxbc::Src::R(eM));
       }
-      // Release is_nan_temp.
-      PopSystemTemp();
+      // Release is_nan_temp and infinity_temp.
+      PopSystemTemp(2);
+    };
+
+    // An integer channel (already clamped to its range) rounds half up from
+    // its exact fraction (edge d8faca568): the integral part, plus one step
+    // when the fraction reaches 0.5 - away from zero for a negative value only
+    // from 0.5 + 2^(n-24) for an n-bit channel. Separating the integral part
+    // also keeps a value just below 0.5 from rounding to 1 when 0.5 is added
+    // in float32. The result stays a float.
+    auto round_integer = [this, export_eM](uint32_t components,
+                                           const std::array<uint32_t, 4>& widths,
+                                           bool is_signed) {
+      float negative_threshold[4];
+      for (uint32_t i = 0; i < 4; ++i) {
+        negative_threshold[i] = 0.5f + float(uint32_t(1) << widths[i]) * 0x1p-24f;
+      }
+      uint8_t eM_remaining = export_eM;
+      uint32_t eM_index;
+      uint32_t integral_temp = PushSystemTemp();
+      uint32_t step_temp = PushSystemTemp();
+      uint32_t negative_temp = is_signed ? PushSystemTemp() : UINT32_MAX;
+      while (rex::bit_scan_forward(eM_remaining, &eM_index)) {
+        eM_remaining &= ~(uint8_t(1) << eM_index);
+        uint32_t eM = system_temps_memexport_data_[eM_index];
+        dxbc::Dest eM_dest(dxbc::Dest::R(eM, components));
+        a_.OpRoundZ(dxbc::Dest::R(integral_temp, components), dxbc::Src::R(eM));
+        a_.OpAdd(dxbc::Dest::R(step_temp, components), dxbc::Src::R(eM),
+                 -dxbc::Src::R(integral_temp));
+        if (is_signed) {
+          a_.OpLT(dxbc::Dest::R(negative_temp, components), dxbc::Src::R(eM),
+                  dxbc::Src::LF(0.0f));
+          // eM = the threshold of the value's sign.
+          a_.OpMovC(eM_dest, dxbc::Src::R(negative_temp), dxbc::Src::LP(negative_threshold),
+                    dxbc::Src::LF(0.5f));
+          a_.OpGE(dxbc::Dest::R(step_temp, components), dxbc::Src::R(step_temp).Abs(),
+                  dxbc::Src::R(eM));
+          // eM = the direction of the step.
+          a_.OpMovC(eM_dest, dxbc::Src::R(negative_temp), dxbc::Src::LF(-1.0f),
+                    dxbc::Src::LF(1.0f));
+          a_.OpAnd(dxbc::Dest::R(step_temp, components), dxbc::Src::R(step_temp),
+                   dxbc::Src::R(eM));
+        } else {
+          a_.OpGE(dxbc::Dest::R(step_temp, components), dxbc::Src::R(step_temp),
+                  dxbc::Src::LF(0.5f));
+          a_.OpAnd(dxbc::Dest::R(step_temp, components), dxbc::Src::R(step_temp),
+                   dxbc::Src::LF(1.0f));
+        }
+        a_.OpAdd(eM_dest, dxbc::Src::R(integral_temp), dxbc::Src::R(step_temp));
+      }
+      // Release integral_temp, step_temp and negative_temp.
+      PopSystemTemp(is_signed ? 3 : 2);
+    };
+
+    // A normalized channel truncates to 23 fractional bits, then rounds the
+    // exact scaled fixed-point value with ties toward positive infinity (edge
+    // 6ce8a679e): q = trunc(clamp(value) * 2^23), and q * (2^m - 1) / 2^23
+    // (m: the magnitude bits) as the quotient q >> (23 - m) plus the rounded
+    // correction ((remainder << m) - q + 2^22) >> 23, all in 32 bits. The
+    // result is the integer, not a float.
+    auto normalize_fixed = [this, export_eM](uint32_t components,
+                                             const std::array<uint32_t, 4>& widths,
+                                             bool is_signed) {
+      uint32_t magnitude_bits[4] = {}, quotient_shift[4] = {}, remainder_mask[4] = {};
+      for (uint32_t i = 0; i < 4; ++i) {
+        if (!widths[i]) {
+          continue;
+        }
+        magnitude_bits[i] = widths[i] - uint32_t(is_signed);
+        quotient_shift[i] = 23 - magnitude_bits[i];
+        remainder_mask[i] = (uint32_t(1) << quotient_shift[i]) - 1;
+      }
+      uint8_t eM_remaining = export_eM;
+      uint32_t eM_index;
+      uint32_t quotient_temp = PushSystemTemp();
+      uint32_t correction_temp = PushSystemTemp();
+      while (rex::bit_scan_forward(eM_remaining, &eM_index)) {
+        eM_remaining &= ~(uint8_t(1) << eM_index);
+        uint32_t eM = system_temps_memexport_data_[eM_index];
+        dxbc::Dest eM_dest(dxbc::Dest::R(eM, components));
+        dxbc::Dest correction_dest(dxbc::Dest::R(correction_temp, components));
+        dxbc::Src correction_src(dxbc::Src::R(correction_temp));
+        if (is_signed) {
+          a_.OpMax(eM_dest, dxbc::Src::LF(-1.0f), dxbc::Src::R(eM));
+          a_.OpMin(eM_dest, dxbc::Src::LF(1.0f), dxbc::Src::R(eM));
+        } else {
+          // Saturate.
+          a_.OpMov(eM_dest, dxbc::Src::R(eM), true);
+        }
+        a_.OpMul(eM_dest, dxbc::Src::R(eM), dxbc::Src::LF(0x1p23f));
+        a_.OpFToI(eM_dest, dxbc::Src::R(eM));
+        a_.OpIShR(dxbc::Dest::R(quotient_temp, components), dxbc::Src::R(eM),
+                  dxbc::Src::LP(quotient_shift));
+        a_.OpAnd(correction_dest, dxbc::Src::R(eM), dxbc::Src::LP(remainder_mask));
+        a_.OpIShL(correction_dest, correction_src, dxbc::Src::LP(magnitude_bits));
+        a_.OpIAdd(correction_dest, correction_src, -dxbc::Src::R(eM));
+        a_.OpIAdd(correction_dest, correction_src, dxbc::Src::LU(uint32_t(1) << 22));
+        a_.OpIShR(correction_dest, correction_src, dxbc::Src::LU(23));
+        a_.OpIAdd(eM_dest, dxbc::Src::R(quotient_temp), correction_src);
+      }
+      // Release quotient_temp and correction_temp.
+      PopSystemTemp(2);
     };
 
     // The result will be in eM#.x. The widths must be without holes (R, RG,
@@ -130,14 +237,14 @@ void DxbcShaderTranslator::ExportToMemory(uint8_t export_eM) {
       // will already be there after the conversion.
       assert_not_zero(components & 0b1);
 
-      flush_nan(components);
+      saturate_nan(components);
 
       a_.OpIf(true, num_format_signed);
       {
         // Signed.
         a_.OpIf(true, num_format_integer);
         {
-          // Signed integer.
+          // Signed integer: saturated to the channel's range, rounded half up.
           float min_value[4] = {}, max_value[4] = {};
           for (uint32_t i = 0; i < 4; ++i) {
             if (widths[i]) {
@@ -154,53 +261,28 @@ void DxbcShaderTranslator::ExportToMemory(uint8_t export_eM) {
             a_.OpMax(dxbc::Dest::R(eM, components), min_value_src, dxbc::Src::R(eM));
             a_.OpMin(dxbc::Dest::R(eM, components), max_value_src, dxbc::Src::R(eM));
           }
-        }
-        a_.OpElse();
-        {
-          // Signed normalized.
-          uint32_t scale_components = 0;
-          float scale[4] = {};
-          for (uint32_t i = 0; i < 4; ++i) {
-            if (widths[i] > 2) {
-              scale_components |= uint32_t(1) << i;
-              scale[i] = float((uint32_t(1) << (widths[i] - 1)) - 1);
-            }
-          }
-          dxbc::Src scale_src(dxbc::Src::LP(scale));
+          round_integer(components, widths, true);
           eM_remaining = export_eM;
           while (rex::bit_scan_forward(eM_remaining, &eM_index)) {
             eM_remaining &= ~(uint8_t(1) << eM_index);
             uint32_t eM = system_temps_memexport_data_[eM_index];
-            a_.OpMax(dxbc::Dest::R(eM, components), dxbc::Src::LF(-1.0f), dxbc::Src::R(eM));
-            a_.OpMin(dxbc::Dest::R(eM, components), dxbc::Src::LF(1.0f), dxbc::Src::R(eM));
-            if (scale_components) {
-              a_.OpMul(dxbc::Dest::R(eM, scale_components), dxbc::Src::R(eM), scale_src);
-            }
+            a_.OpFToI(dxbc::Dest::R(eM, components), dxbc::Src::R(eM));
           }
         }
-        a_.OpEndIf();
-
-        // Add plus/minus 0.5 before truncating according to the Direct3D format
-        // conversion rules, and convert to signed integers.
-        uint32_t round_bias_temp = PushSystemTemp();
-        eM_remaining = export_eM;
-        while (rex::bit_scan_forward(eM_remaining, &eM_index)) {
-          eM_remaining &= ~(uint8_t(1) << eM_index);
-          uint32_t eM = system_temps_memexport_data_[eM_index];
-          a_.OpBFI(dxbc::Dest::R(round_bias_temp, components), dxbc::Src::LU(31), dxbc::Src::LU(0),
-                   dxbc::Src::LF(0.5f), dxbc::Src::R(eM));
-          a_.OpAdd(dxbc::Dest::R(eM, components), dxbc::Src::R(eM), dxbc::Src::R(round_bias_temp));
-          a_.OpFToI(dxbc::Dest::R(eM, components), dxbc::Src::R(eM));
+        a_.OpElse();
+        {
+          // Signed normalized, converted in fixed point.
+          normalize_fixed(components, widths, true);
         }
-        // Release round_bias_temp.
-        PopSystemTemp();
+        a_.OpEndIf();
       }
       a_.OpElse();
       {
         // Unsigned.
         a_.OpIf(true, num_format_integer);
         {
-          // Unsigned integer.
+          // Unsigned integer: saturated to the channel's range, rounded half
+          // up.
           float max_value[4];
           for (uint32_t i = 0; i < 4; ++i) {
             max_value[i] = float((uint32_t(1) << widths[i]) - 1);
@@ -213,41 +295,20 @@ void DxbcShaderTranslator::ExportToMemory(uint8_t export_eM) {
             a_.OpMax(dxbc::Dest::R(eM, components), dxbc::Src::LF(0.0f), dxbc::Src::R(eM));
             a_.OpMin(dxbc::Dest::R(eM, components), max_value_src, dxbc::Src::R(eM));
           }
-        }
-        a_.OpElse();
-        {
-          // Unsigned normalized.
-          uint32_t scale_components = 0;
-          float scale[4] = {};
-          for (uint32_t i = 0; i < 4; ++i) {
-            if (widths[i] > 1) {
-              scale_components |= uint32_t(1) << i;
-              scale[i] = float((uint32_t(1) << widths[i]) - 1);
-            }
-          }
-          dxbc::Src scale_src(dxbc::Src::LP(scale));
+          round_integer(components, widths, false);
           eM_remaining = export_eM;
           while (rex::bit_scan_forward(eM_remaining, &eM_index)) {
             eM_remaining &= ~(uint8_t(1) << eM_index);
             uint32_t eM = system_temps_memexport_data_[eM_index];
-            // Saturate.
-            a_.OpMov(dxbc::Dest::R(eM, components), dxbc::Src::R(eM), true);
-            if (scale_components) {
-              a_.OpMul(dxbc::Dest::R(eM, scale_components), dxbc::Src::R(eM), scale_src);
-            }
+            a_.OpFToU(dxbc::Dest::R(eM, components), dxbc::Src::R(eM));
           }
         }
-        a_.OpEndIf();
-
-        // Add 0.5 before truncating according to the Direct3D format conversion
-        // rules, and convert to unsigned integers.
-        eM_remaining = export_eM;
-        while (rex::bit_scan_forward(eM_remaining, &eM_index)) {
-          eM_remaining &= ~(uint8_t(1) << eM_index);
-          uint32_t eM = system_temps_memexport_data_[eM_index];
-          a_.OpAdd(dxbc::Dest::R(eM, components), dxbc::Src::R(eM), dxbc::Src::LF(0.5f));
-          a_.OpFToU(dxbc::Dest::R(eM, components), dxbc::Src::R(eM));
+        a_.OpElse();
+        {
+          // Unsigned normalized, converted in fixed point.
+          normalize_fixed(components, widths, false);
         }
+        a_.OpEndIf();
       }
       a_.OpEndIf();
 
@@ -361,14 +422,15 @@ void DxbcShaderTranslator::ExportToMemory(uint8_t export_eM) {
 
     a_.OpCase(dxbc::Src::LU(uint32_t(xenos::ColorFormat::k_16_16_16_16)));
     {
-      flush_nan(0b1111);
+      saturate_nan(0b1111);
+      const std::array<uint32_t, 4> fixed16_widths = {16, 16, 16, 16};
 
       a_.OpIf(true, num_format_signed);
       {
         // Signed.
         a_.OpIf(true, num_format_integer);
         {
-          // Signed integer.
+          // Signed integer: saturated, rounded half up.
           eM_remaining = export_eM;
           while (rex::bit_scan_forward(eM_remaining, &eM_index)) {
             eM_remaining &= ~(uint8_t(1) << eM_index);
@@ -376,42 +438,27 @@ void DxbcShaderTranslator::ExportToMemory(uint8_t export_eM) {
             a_.OpMax(dxbc::Dest::R(eM), dxbc::Src::LF(float(INT16_MIN)), dxbc::Src::R(eM));
             a_.OpMin(dxbc::Dest::R(eM), dxbc::Src::LF(float(INT16_MAX)), dxbc::Src::R(eM));
           }
-        }
-        a_.OpElse();
-        {
-          // Signed normalized.
+          round_integer(0b1111, fixed16_widths, true);
           eM_remaining = export_eM;
           while (rex::bit_scan_forward(eM_remaining, &eM_index)) {
             eM_remaining &= ~(uint8_t(1) << eM_index);
             uint32_t eM = system_temps_memexport_data_[eM_index];
-            a_.OpMax(dxbc::Dest::R(eM), dxbc::Src::LF(-1.0f), dxbc::Src::R(eM));
-            a_.OpMin(dxbc::Dest::R(eM), dxbc::Src::LF(1.0f), dxbc::Src::R(eM));
-            a_.OpMul(dxbc::Dest::R(eM), dxbc::Src::R(eM), dxbc::Src::LF(float(INT16_MAX)));
+            a_.OpFToI(dxbc::Dest::R(eM), dxbc::Src::R(eM));
           }
         }
-        a_.OpEndIf();
-
-        // Add plus/minus 0.5 before truncating according to the Direct3D format
-        // conversion rules, and convert to signed integers.
-        uint32_t round_bias_temp = PushSystemTemp();
-        eM_remaining = export_eM;
-        while (rex::bit_scan_forward(eM_remaining, &eM_index)) {
-          eM_remaining &= ~(uint8_t(1) << eM_index);
-          uint32_t eM = system_temps_memexport_data_[eM_index];
-          a_.OpBFI(dxbc::Dest::R(round_bias_temp), dxbc::Src::LU(31), dxbc::Src::LU(0),
-                   dxbc::Src::LF(0.5f), dxbc::Src::R(eM));
-          a_.OpAdd(dxbc::Dest::R(eM), dxbc::Src::R(eM), dxbc::Src::R(round_bias_temp));
-          a_.OpFToI(dxbc::Dest::R(eM), dxbc::Src::R(eM));
+        a_.OpElse();
+        {
+          // Signed normalized, converted in fixed point.
+          normalize_fixed(0b1111, fixed16_widths, true);
         }
-        // Release round_bias_temp.
-        PopSystemTemp();
+        a_.OpEndIf();
       }
       a_.OpElse();
       {
         // Unsigned.
         a_.OpIf(true, num_format_integer);
         {
-          // Unsigned integer.
+          // Unsigned integer: saturated, rounded half up.
           eM_remaining = export_eM;
           while (rex::bit_scan_forward(eM_remaining, &eM_index)) {
             eM_remaining &= ~(uint8_t(1) << eM_index);
@@ -419,30 +466,20 @@ void DxbcShaderTranslator::ExportToMemory(uint8_t export_eM) {
             a_.OpMax(dxbc::Dest::R(eM), dxbc::Src::LF(0.0f), dxbc::Src::R(eM));
             a_.OpMin(dxbc::Dest::R(eM), dxbc::Src::LF(float(UINT16_MAX)), dxbc::Src::R(eM));
           }
-        }
-        a_.OpElse();
-        {
-          // Unsigned normalized.
+          round_integer(0b1111, fixed16_widths, false);
           eM_remaining = export_eM;
           while (rex::bit_scan_forward(eM_remaining, &eM_index)) {
             eM_remaining &= ~(uint8_t(1) << eM_index);
             uint32_t eM = system_temps_memexport_data_[eM_index];
-            // Saturate.
-            a_.OpMov(dxbc::Dest::R(eM), dxbc::Src::R(eM), true);
-            a_.OpMul(dxbc::Dest::R(eM), dxbc::Src::R(eM), dxbc::Src::LF(float(UINT16_MAX)));
+            a_.OpFToU(dxbc::Dest::R(eM), dxbc::Src::R(eM));
           }
         }
-        a_.OpEndIf();
-
-        // Add 0.5 before truncating according to the Direct3D format conversion
-        // rules, and convert to unsigned integers.
-        eM_remaining = export_eM;
-        while (rex::bit_scan_forward(eM_remaining, &eM_index)) {
-          eM_remaining &= ~(uint8_t(1) << eM_index);
-          uint32_t eM = system_temps_memexport_data_[eM_index];
-          a_.OpAdd(dxbc::Dest::R(eM), dxbc::Src::R(eM), dxbc::Src::LF(0.5f));
-          a_.OpFToU(dxbc::Dest::R(eM), dxbc::Src::R(eM));
+        a_.OpElse();
+        {
+          // Unsigned normalized, converted in fixed point.
+          normalize_fixed(0b1111, fixed16_widths, false);
         }
+        a_.OpEndIf();
       }
       a_.OpEndIf();
 
@@ -505,16 +542,39 @@ void DxbcShaderTranslator::ExportToMemory(uint8_t export_eM) {
     }
     a_.OpBreak();
 
+    // With swap_rb (format info bit 19), single- and two-channel float exports
+    // don't take the red / blue permutation done above: 32_FLOAT exports alpha
+    // and 32_32_FLOAT red and alpha (edge 16d0a9e10). After the swap, red is
+    // in eM#.z and alpha in eM#.w.
+    auto float_swap_rb_to_alpha = [&](bool two_channels) {
+      a_.OpAnd(dxbc::Dest::R(temp, 0b1000),
+               dxbc::Src::R(system_temp_memexport_address_, dxbc::Src::kZZZZ),
+               dxbc::Src::LU(uint32_t(1) << 19));
+      a_.OpIf(true, dxbc::Src::R(temp, dxbc::Src::kWWWW));
+      uint8_t eM_remaining_swap = export_eM;
+      uint32_t eM_index_swap;
+      while (rex::bit_scan_forward(eM_remaining_swap, &eM_index_swap)) {
+        eM_remaining_swap &= ~(uint8_t(1) << eM_index_swap);
+        uint32_t eM = system_temps_memexport_data_[eM_index_swap];
+        if (two_channels) {
+          a_.OpMov(dxbc::Dest::R(eM, 0b0011), dxbc::Src::R(eM, 0b1110));
+        } else {
+          a_.OpMov(dxbc::Dest::R(eM, 0b0001), dxbc::Src::R(eM, dxbc::Src::kWWWW));
+        }
+      }
+      a_.OpEndIf();
+    };
+
     a_.OpCase(dxbc::Src::LU(uint32_t(xenos::ColorFormat::k_32_FLOAT)));
     {
-      // Already in eM#.
+      float_swap_rb_to_alpha(false);
       a_.OpMov(element_size_dest, dxbc::Src::LU(2));
     }
     a_.OpBreak();
 
     a_.OpCase(dxbc::Src::LU(uint32_t(xenos::ColorFormat::k_32_32_FLOAT)));
     {
-      // Already in eM#.
+      float_swap_rb_to_alpha(true);
       a_.OpMov(element_size_dest, dxbc::Src::LU(3));
     }
     a_.OpBreak();

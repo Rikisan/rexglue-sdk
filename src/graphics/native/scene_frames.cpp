@@ -112,7 +112,7 @@ layout(push_constant) uniform Constants {
   mat4 current_to_previous; // (uv, host depth, 1) -> (previous uv, expected depth, 1) * w
   vec4 jitter;  // current uv xy, previous uv xy
   vec4 depth;   // previous min, max; camera-locked threshold; far
-  vec4 options; // reactive scale, cutoff, flags (1 opaque, 2 history, 4 object motion), debug view
+  vec4 options; // reactive scale, cutoff, flags (1 opaque, 2 history, 4 object motion, 8 locked own motion), debug view
   vec4 ndc_depth; // host depth -> guest clip z/w (provider depth); zw the view's size
 } c;
 bool IsFar(float d) { return abs(d-c.depth.w)<=1e-6*max(1.0,abs(c.depth.w)); }
@@ -126,7 +126,8 @@ void main() {
   vec3 color=texelFetch(current_color,source,0).rgb;
   float depth=texelFetch(current_depth,source,0).r;
   bool has_opaque=mod(c.options.z,2.0)>=1.0, history=mod(floor(c.options.z*0.5),2.0)>=1.0;
-  bool objects=c.options.z>=4.0, object_used=false;
+  bool objects=mod(floor(c.options.z*0.25),2.0)>=1.0, object_used=false;
+  bool locked_own_motion=c.options.z>=8.0;
   bool sky=IsFar(depth);
   bool locked=!sky && (depth-c.depth.z)*(c.depth.z-c.depth.w)>0.0;
   // Title boxes that move with the camera (a followed third-person character).
@@ -141,20 +142,24 @@ void main() {
   }
   vec2 motion=vec2(0.0); float expected=0.0, coverage=0.0;
   vec3 previous=color*0.25+vec3(0.25,0.0,0.0);
-  if (history && locked) {
-    // Camera-locked (first-person weapon): it stays on screen.
+  // The surface's own motion where its object was drawn again (moving,
+  // animated).
+  vec4 object=objects ? texelFetch(object_motion,source,0) : vec4(0.0);
+  bool own=!sky && object.w>0.5;
+  if (history && locked && !(own && locked_own_motion)) {
+    // Camera-locked (first-person weapon) without motion of its own: it stays
+    // on screen. With it (native_scene_object_motion_depth_band) the weapon's
+    // sway and bob, more so with its own field of view, take the branch below.
     coverage=1.0; previous=textureLod(previous_color,(uv-c.jitter.xy+c.jitter.zw)*l.count.yz,0.0).rgb;
   } else if (history) {
-    // The surface's own motion where its object was drawn again (moving,
-    // animated), else the camera's.
-    vec4 object=objects ? texelFetch(object_motion,source,0) : vec4(0.0);
+    // Its own motion, else the camera's.
     // The far plane (no geometry wrote depth there) may be infinitely far (w 0):
     // a point just before it, so its motion is the camera's rotation.
     float motion_depth=sky ? c.depth.w+(c.depth.w<0.5 ? 1e-5 : -1e-5) : depth;
     vec4 p=c.current_to_previous*vec4(uv,motion_depth,1.0);
     bool have=p.w>0.0 && !any(isnan(p)) && !any(isinf(p));
     vec2 previous_uv=have ? p.xy/p.w : vec2(-1.0); if (have) expected=p.z/p.w;
-    if (!sky && object.w>0.5) { previous_uv=object.xy; expected=object.z; have=true; object_used=true; }
+    if (own) { previous_uv=object.xy; expected=object.z; have=true; object_used=true; }
     if (have) {
       // Also off the previous frame (a fast camera move): the upscalers and frame
       // generation take the real vector there; only the history is uncovered.
@@ -621,7 +626,8 @@ bool SceneFrames::Dispatch(Slot& current, Slot* previous, bool history, bool obj
   const int32_t debug_view = REXCVAR_GET(native_scene_debug);
   constants.ndc_depth[2] = float(current.view.width); constants.ndc_depth[3] = float(current.view.height);
   constants.options = {kReactiveScale, kReactiveCutoff,
-                       float((opaque ? 1 : 0) | (history ? 2 : 0) | (objects ? 4 : 0)),
+                       float((opaque ? 1 : 0) | (history ? 2 : 0) | (objects ? 4 : 0) |
+                             (objects && object_motion_->depth_band() ? 8 : 0)),
                        float(debug_view >= 3 ? debug_view : 2)};
   auto* commands = submitter_->OpenOutsideRenderPass(); if (!commands) return false;
   current.retire = std::max(current.retire, submitter_->current());

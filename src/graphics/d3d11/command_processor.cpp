@@ -1008,8 +1008,14 @@ bool D3D11CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
             return false;
         }
         // Mask to physical like the shader - the guest may use a mirror window.
-        vfetch_addresses[vfetch_current_queued] = xenos::CpuToGpu(vfetch_constant.address << 2) >> 2;
-        vfetch_sizes[vfetch_current_queued++] = vfetch_constant.size;
+        // Only the elements the draw's indices can fetch.
+        uint32_t vfetch_start = xenos::CpuToGpu(vfetch_constant.address << 2);
+        uint32_t vfetch_length = vfetch_constant.size << 2;
+        draw_util::GetVertexFetchReadRange(regs, *vertex_shader,
+                                           primitive_processing_result.host_vertex_shader_type,
+                                           vfetch_index, vfetch_start, vfetch_length);
+        vfetch_addresses[vfetch_current_queued] = vfetch_start >> 2;
+        vfetch_sizes[vfetch_current_queued++] = vfetch_length >> 2;
       }
     }
     if (vfetch_current_queued) {

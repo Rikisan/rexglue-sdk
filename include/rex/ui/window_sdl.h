@@ -65,6 +65,9 @@ class WindowSDL final : public Window {
   void RequestPaintImpl() override;
 
  private:
+  // Reads sdl_window_ (physical_keyboard.h).
+  friend bool QueryFocusedPhysicalKeyboard(const Window& window, bool (&keys)[256]);
+
   SDLWindowedAppContext& sdl_app_context() const {
     return static_cast<SDLWindowedAppContext&>(app_context());
   }
@@ -91,6 +94,8 @@ class WindowSDL final : public Window {
   std::atomic<bool> paint_pending_{false};
   // Auto-hide cursor bookkeeping (CursorVisibility::kAutoHidden).
   SDL_TimerID cursor_hide_timer_ = 0;
+  // SDL_GetTicksNS of the last focus loss, 0 while focused (for the log).
+  uint64_t focus_lost_ns_ = 0;
 };
 
 }  // namespace rex::ui

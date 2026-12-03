@@ -729,9 +729,11 @@ void D3D12CommandProcessor::SetScissorRect(const D3D12_RECT& scissor_rect) {
 }
 
 void D3D12CommandProcessor::SetStencilReference(uint32_t stencil_ref) {
-  ff_stencil_ref_update_needed_ |= ff_stencil_ref_ != stencil_ref;
+  ff_stencil_ref_update_needed_ |=
+      ff_stencil_ref_ != stencil_ref || ff_stencil_ref_back_ != stencil_ref;
   if (ff_stencil_ref_update_needed_) {
     ff_stencil_ref_ = stencil_ref;
+    ff_stencil_ref_back_ = stencil_ref;
     deferred_command_list_.D3DOMSetStencilRef(stencil_ref);
     ff_stencil_ref_update_needed_ = false;
   }
@@ -817,6 +819,11 @@ bool D3D12CommandProcessor::SetupContext() {
   // Optional - added in Creators Update (SDK 10.0.15063.0).
   command_list_->QueryInterface(IID_PPV_ARGS(&command_list_1_));
   command_list_->QueryInterface(IID_PPV_ARGS(&command_list_2_));
+  // Per-face stencil references (D3D12_OPTIONS14), RB_STENCILREFMASK_BF for
+  // back faces as in the Vulkan backend.
+  if (provider.IsIndependentFrontAndBackStencilRefMaskSupported()) {
+    command_list_->QueryInterface(IID_PPV_ARGS(&command_list_8_));
+  }
 
   bindless_resources_used_ = REXCVAR_GET(d3d12_bindless) &&
                              provider.GetResourceBindingTier() >= D3D12_RESOURCE_BINDING_TIER_2;
@@ -1714,6 +1721,7 @@ void D3D12CommandProcessor::ShutdownContext() {
   deferred_command_list_.Reset();
   ui::d3d12::util::ReleaseAndNull(command_list_1_);
   ui::d3d12::util::ReleaseAndNull(command_list_2_);
+  ui::d3d12::util::ReleaseAndNull(command_list_8_);
   ui::d3d12::util::ReleaseAndNull(command_list_);
   ClearCommandAllocatorCache();
 
@@ -2883,8 +2891,14 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
             return false;
         }
         // Mask to physical like the shader - the guest may use a mirror window.
-        vfetch_addresses[vfetch_current_queued] = xenos::CpuToGpu(vfetch_constant.address << 2) >> 2;
-        vfetch_sizes[vfetch_current_queued++] = vfetch_constant.size;
+        // Only the elements the draw's indices can fetch.
+        uint32_t vfetch_start = xenos::CpuToGpu(vfetch_constant.address << 2);
+        uint32_t vfetch_length = vfetch_constant.size << 2;
+        draw_util::GetVertexFetchReadRange(regs, *vertex_shader,
+                                           primitive_processing_result.host_vertex_shader_type,
+                                           vfetch_index, vfetch_start, vfetch_length);
+        vfetch_addresses[vfetch_current_queued] = vfetch_start >> 2;
+        vfetch_sizes[vfetch_current_queued++] = vfetch_length >> 2;
       }
     }
 
@@ -4035,7 +4049,8 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
         command_allocator_writable_first_->command_allocator;
     command_allocator->Reset();
     command_list_->Reset(command_allocator, nullptr);
-    deferred_command_list_.Execute(command_list_, command_list_1_, command_list_2_);
+    deferred_command_list_.Execute(command_list_, command_list_1_, command_list_2_,
+                                   command_list_8_);
     command_list_->Close();
     ID3D12CommandList* execute_command_lists[] = {command_list_};
     direct_queue->ExecuteCommandLists(1, execute_command_lists);
@@ -4423,21 +4438,35 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
       ff_blend_factor_update_needed_ = false;
     }
 
-    // Stencil reference value. Per-face reference not supported by Direct3D 12,
-    // choose the back face one only if drawing only back faces.
-    Register stencil_ref_mask_reg;
-    auto pa_su_sc_mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
-    if (primitive_polygonal && normalized_depth_control.backface_enable &&
-        pa_su_sc_mode_cntl.cull_front && !pa_su_sc_mode_cntl.cull_back) {
-      stencil_ref_mask_reg = XE_GPU_REG_RB_STENCILREFMASK_BF;
-    } else {
-      stencil_ref_mask_reg = XE_GPU_REG_RB_STENCILREFMASK;
+    // Stencil reference value. Xenos has one for each face. Where the device
+    // has them too (D3D12_OPTIONS14), back faces get RB_STENCILREFMASK_BF's,
+    // as in the Vulkan backend; otherwise one reference for both faces, the
+    // back one only if drawing only back faces.
+    uint32_t stencil_ref =
+        regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK).stencilref;
+    uint32_t stencil_ref_back = stencil_ref;
+    if (primitive_polygonal && normalized_depth_control.backface_enable) {
+      stencil_ref_back =
+          regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF).stencilref;
     }
-    uint32_t stencil_ref = regs.Get<reg::RB_STENCILREFMASK>(stencil_ref_mask_reg).stencilref;
-    ff_stencil_ref_update_needed_ |= ff_stencil_ref_ != stencil_ref;
+    if (!command_list_8_) {
+      auto pa_su_sc_mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+      if (pa_su_sc_mode_cntl.cull_front && !pa_su_sc_mode_cntl.cull_back) {
+        stencil_ref = stencil_ref_back;
+      }
+      stencil_ref_back = stencil_ref;
+    }
+    ff_stencil_ref_update_needed_ |=
+        ff_stencil_ref_ != stencil_ref || ff_stencil_ref_back_ != stencil_ref_back;
     if (ff_stencil_ref_update_needed_) {
       ff_stencil_ref_ = stencil_ref;
-      deferred_command_list_.D3DOMSetStencilRef(ff_stencil_ref_);
+      ff_stencil_ref_back_ = stencil_ref_back;
+      if (stencil_ref == stencil_ref_back) {
+        deferred_command_list_.D3DOMSetStencilRef(ff_stencil_ref_);
+      } else {
+        deferred_command_list_.D3DOMSetFrontAndBackStencilRef(ff_stencil_ref_,
+                                                              ff_stencil_ref_back_);
+      }
       ff_stencil_ref_update_needed_ = false;
     }
   }

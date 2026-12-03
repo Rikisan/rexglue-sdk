@@ -664,6 +664,29 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
 
     uint32_t fetch_constant_index = instr.operands[1].storage_index;
     uint32_t fetch_constant_word_0_index = 6 * fetch_constant_index;
+    // Loads a word of the fetch constant (uses id_vector_temp_).
+    auto load_fetch_constant_word = [&](uint32_t word) -> spv::Id {
+      id_vector_temp_.clear();
+      id_vector_temp_.push_back(const_int_0_);
+      id_vector_temp_.push_back(
+          builder_->makeIntConstant(int((fetch_constant_word_0_index + word) >> 2)));
+      id_vector_temp_.push_back(
+          builder_->makeIntConstant(int((fetch_constant_word_0_index + word) & 3)));
+      return builder_->createLoad(builder_->createAccessChain(spv::StorageClassUniform,
+                                                              uniform_fetch_constants_,
+                                                              id_vector_temp_),
+                                  spv::NoPrecision);
+    };
+    // Whether a stacked texture's clamp_z (bits 16:18 of word 0) is
+    // ClampToBorder or MirrorClampToBorder: a layer outside the stack is then
+    // the border color.
+    auto load_stacked_layer_uses_border = [&]() -> spv::Id {
+      return builder_->createBinOp(
+          spv::OpIEqual, type_bool_,
+          builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_, load_fetch_constant_word(0),
+                                builder_->makeUintConstant(17), builder_->makeUintConstant(2)),
+          builder_->makeUintConstant(3));
+    };
     xenos::FetchOpDimension coordinate_dimension =
         instr.dimension == xenos::FetchOpDimension::k1D && instr.operands[0].component_count > 1
             ? xenos::FetchOpDimension::k2D
@@ -1457,9 +1480,20 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
           z_wrapped = builder_->createTriBuiltinCall(type_float_, ext_inst_glsl_std_450_,
                                                      GLSLstd450NClamp, z_wrapped, const_float_0_,
                                                      z_size);
+          // With a border clamp mode, only to [-1, layers + 1]: still finite
+          // (NaN gives -1), and a layer outside the stack stays outside for
+          // both layers of a linear filter, to be replaced by the border
+          // color after sampling.
+          spv::Id z_border = builder_->createTriBuiltinCall(
+              type_float_, ext_inst_glsl_std_450_, GLSLstd450NClamp, z_stacked,
+              builder_->makeFloatConstant(-1.0f),
+              builder_->createNoContractionBinOp(spv::OpFAdd, type_float_, z_size,
+                                                 const_float_1_));
           z_stacked = builder_->createTriOp(spv::OpSelect, type_float_,
                                             LoadStackedLayerWrap(fetch_constant_index), z_wrapped,
                                             z_clamped);
+          z_stacked = builder_->createTriOp(spv::OpSelect, type_float_,
+                                            load_stacked_layer_uses_border(), z_border, z_stacked);
           builder_->createBranch(&block_dimension_merge);
           // Select one of the two.
           builder_->setBuildPoint(&block_dimension_merge);
@@ -1761,8 +1795,11 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                                       fetch_constant_word_4_signed, builder_->makeUintConstant(12),
                                       builder_->makeUintConstant(10))),
             builder_->makeFloatConstant(1.0f / 32.0f));
-        // Register LOD.
-        if (instr.attributes.use_register_lod) {
+        // Register LOD. A vertex shader's computed LOD without register
+        // gradients is that of zero gradients, which the register LOD doesn't
+        // bias (edge 10e2b9646).
+        if (instr.attributes.use_register_lod &&
+            !(instr.attributes.use_computed_lod && !use_computed_lod)) {
           lod = builder_->createNoContractionBinOp(
               spv::OpFAdd, type_float_,
               builder_->createLoad(var_main_tfetch_lod_, spv::NoPrecision), lod);
@@ -2156,6 +2193,72 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
             // previously).
             spv::Id layer_0_coordinate = builder_->createUnaryBuiltinCall(
                 type_float_, ext_inst_glsl_std_450_, GLSLstd450Floor, layer_coordinate);
+            // With a clamp_z border mode, a layer outside the stack is the
+            // border color (each layer of a linear filter on its own).
+            spv::Id layer_uses_border = load_stacked_layer_uses_border();
+            spv::Id layer_count = builder_->createUnaryOp(
+                spv::OpConvertUToF, type_float_,
+                builder_->createBinOp(
+                    spv::OpIAdd, type_uint_,
+                    builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_,
+                                          load_fetch_constant_word(2),
+                                          builder_->makeUintConstant(26),
+                                          builder_->makeUintConstant(6)),
+                    builder_->makeUintConstant(1)));
+            spv::Id layer_border_color;
+            {
+              spv::Id border_color_index = builder_->createTriOp(
+                  spv::OpBitFieldUExtract, type_uint_, load_fetch_constant_word(5), const_uint_0_,
+                  builder_->makeUintConstant(2));
+              spv::Id is_white =
+                  builder_->createBinOp(spv::OpIEqual, type_bool_, border_color_index,
+                                        builder_->makeUintConstant(
+                                            uint32_t(xenos::BorderColor::k_ABGR_White)));
+              spv::Id is_acbycr =
+                  builder_->createBinOp(spv::OpIEqual, type_bool_, border_color_index,
+                                        builder_->makeUintConstant(
+                                            uint32_t(xenos::BorderColor::k_ACBYCR_Black)));
+              spv::Id is_acbcry =
+                  builder_->createBinOp(spv::OpIEqual, type_bool_, border_color_index,
+                                        builder_->makeUintConstant(
+                                            uint32_t(xenos::BorderColor::k_ACBCRY_Black)));
+              spv::Id const_float_half = builder_->makeFloatConstant(0.5f);
+              // Black (0, 0, 0, 0), white (1, 1, 1, 1), ACBYCR black
+              // (0.5, 0, 0.5, 0), ACBCRY black (0, 0.5, 0.5, 0).
+              spv::Id half_x = builder_->createTriOp(spv::OpSelect, type_float_, is_acbycr,
+                                                     const_float_half, const_float_0_);
+              spv::Id half_y = builder_->createTriOp(spv::OpSelect, type_float_, is_acbcry,
+                                                     const_float_half, const_float_0_);
+              spv::Id half_z = builder_->createTriOp(
+                  spv::OpSelect, type_float_,
+                  builder_->createBinOp(spv::OpLogicalOr, type_bool_, is_acbycr, is_acbcry),
+                  const_float_half, const_float_0_);
+              id_vector_temp_.clear();
+              id_vector_temp_.push_back(builder_->createTriOp(spv::OpSelect, type_float_,
+                                                              is_white, const_float_1_, half_x));
+              id_vector_temp_.push_back(builder_->createTriOp(spv::OpSelect, type_float_,
+                                                              is_white, const_float_1_, half_y));
+              id_vector_temp_.push_back(builder_->createTriOp(spv::OpSelect, type_float_,
+                                                              is_white, const_float_1_, half_z));
+              id_vector_temp_.push_back(builder_->createTriOp(
+                  spv::OpSelect, type_float_, is_white, const_float_1_, const_float_0_));
+              layer_border_color = builder_->createCompositeConstruct(type_float4_, id_vector_temp_);
+            }
+            auto apply_layer_border = [&](spv::Id layer_index, spv::Id sample_result) {
+              spv::Id layer_is_outside = builder_->createBinOp(
+                  spv::OpLogicalOr, type_bool_,
+                  builder_->createBinOp(spv::OpFOrdLessThan, type_bool_, layer_index,
+                                        const_float_0_),
+                  builder_->createBinOp(spv::OpFOrdGreaterThanEqual, type_bool_, layer_index,
+                                        layer_count));
+              return builder_->createTriOp(
+                  spv::OpSelect, type_float4_,
+                  builder_->smearScalar(spv::NoPrecision,
+                                        builder_->createBinOp(spv::OpLogicalAnd, type_bool_,
+                                                              layer_uses_border, layer_is_outside),
+                                        type_bool4_),
+                  layer_border_color, sample_result);
+            };
             spv::Id layer_0_coordinate_sampled = layer_0_coordinate;
             if (layer_wrap != spv::NoResult) {
               layer_0_coordinate_sampled = builder_->createTriOp(
@@ -2178,6 +2281,10 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                           image_2d_array_or_cube_signed, sampler, sampler_signed, is_any_unsigned,
                           is_any_signed, sample_result_unsigned_stacked,
                           sample_result_signed_stacked);
+            sample_result_unsigned_stacked =
+                apply_layer_border(layer_0_coordinate, sample_result_unsigned_stacked);
+            sample_result_signed_stacked =
+                apply_layer_border(layer_0_coordinate, sample_result_signed_stacked);
             // Sample the second layer if linear filtering is potentially needed
             // (conditionally or unconditionally, depending on whether the
             // filter needs to be chosen at runtime), and filter.
@@ -2221,8 +2328,23 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                             image_2d_array_or_cube_unsigned, image_2d_array_or_cube_signed, sampler,
                             sampler_signed, is_any_unsigned, is_any_signed,
                             sample_result_unsigned_stacked_filtered,
-                            sample_result_signed_stacked_filtered, layer_lerp_factor,
-                            sample_result_unsigned_stacked, sample_result_signed_stacked);
+                            sample_result_signed_stacked_filtered);
+              // The second layer's border color, then the interpolation
+              // between the layers (as SampleTexture would do it).
+              for (uint32_t i = 0; i < 2; ++i) {
+                spv::Id& filtered_ref = i ? sample_result_signed_stacked_filtered
+                                          : sample_result_unsigned_stacked_filtered;
+                spv::Id first =
+                    i ? sample_result_signed_stacked : sample_result_unsigned_stacked;
+                spv::Id second = apply_layer_border(layer_1_coordinate, filtered_ref);
+                filtered_ref = builder_->createNoContractionBinOp(
+                    spv::OpFAdd, type_float4_, first,
+                    builder_->createNoContractionBinOp(
+                        spv::OpVectorTimesScalar, type_float4_,
+                        builder_->createNoContractionBinOp(spv::OpFSub, type_float4_, second,
+                                                           first),
+                        layer_lerp_factor));
+              }
               if (vol_filter_is_linear != spv::NoResult) {
                 // Get the actual build point after the SampleTexture call for
                 // phi.

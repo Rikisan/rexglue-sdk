@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <rex/assert.h>
+#include <rex/graphics/util/default_init_allocator.h>
 #include <rex/literals.h>
 #include <rex/math.h>
 #include <rex/ui/d3d12/d3d12_api.h>
@@ -33,8 +34,11 @@ class DeferredCommandList {
                       size_t initial_size_bytes = 1_MiB);
 
   void Reset();
+  // command_list_8 may be null: then a per-face stencil reference sets the
+  // front one for both faces.
   void Execute(ID3D12GraphicsCommandList* command_list, ID3D12GraphicsCommandList1* command_list_1,
-               ID3D12GraphicsCommandList2* command_list_2);
+               ID3D12GraphicsCommandList2* command_list_2,
+               ID3D12GraphicsCommandList8* command_list_8);
 
   D3D12_RECT* ClearDepthStencilViewAllocatedRects(D3D12_CPU_DESCRIPTOR_HANDLE depth_stencil_view,
                                                   D3D12_CLEAR_FLAGS clear_flags, FLOAT depth,
@@ -278,6 +282,15 @@ class DeferredCommandList {
     arg = stencil_ref;
   }
 
+  // A stencil reference for each face (ID3D12GraphicsCommandList8, on a device
+  // with D3D12_OPTIONS14 IndependentFrontAndBackStencilRefMaskSupported).
+  void D3DOMSetFrontAndBackStencilRef(UINT front_stencil_ref, UINT back_stencil_ref) {
+    auto args = reinterpret_cast<UINT*>(
+        WriteCommand(Command::kD3DOMSetFrontAndBackStencilRef, sizeof(UINT) * 2));
+    args[0] = front_stencil_ref;
+    args[1] = back_stencil_ref;
+  }
+
   void D3DResolveSubresourceRegion(ID3D12Resource* dst_resource, UINT dst_subresource, UINT dst_x,
                                    UINT dst_y, ID3D12Resource* src_resource, UINT src_subresource,
                                    const D3D12_RECT* src_rect, DXGI_FORMAT format,
@@ -508,6 +521,7 @@ class DeferredCommandList {
     kD3DOMSetBlendFactor,
     kD3DOMSetRenderTargets,
     kD3DOMSetStencilRef,
+    kD3DOMSetFrontAndBackStencilRef,
     kD3DResolveSubresourceRegion,
     kD3DResourceBarrier,
     kRSSetScissorRect,
@@ -704,8 +718,11 @@ class DeferredCommandList {
 
   const D3D12CommandProcessor& command_processor_;
 
-  // uintmax_t to ensure uint64_t and pointer alignment of all structures.
-  std::vector<uintmax_t> command_stream_;
+  // uintmax_t to ensure uint64_t and pointer alignment of all structures. Not
+  // zeroed as it grows: every writer above fills what Execute reads (rectangles,
+  // a source box or rectangle, the depth stencil view and sample positions only
+  // where their count or flag says they are there).
+  std::vector<uintmax_t, DefaultInitAllocator<uintmax_t>> command_stream_;
 };
 
 }  // namespace rex::graphics::d3d12

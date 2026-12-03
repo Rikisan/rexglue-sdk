@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>
 #include <utility>
 
 #include <rex/assert.h>
@@ -133,6 +134,37 @@ void WindowedAppContext::QuitFromUIThread() {
   // more references to the context in other threads that would allow queueing
   // new functions with calling NotifyUILoopOfPendingFunctions.
   PlatformQuitFromUIThread();
+}
+
+void WindowedAppContext::DispatchPendingFunctionsFromUIThread() {
+  assert_true(IsInUIThread());
+  bool earlier_left = false;
+  {
+    std::unique_lock<std::mutex> pending_functions_lock(pending_functions_mutex_);
+    // A producer posting as fast as the functions run, or a function queueing
+    // itself again, kept the full drain (and the UI loop with it) here: the
+    // OS's messages went unanswered and the window was shown as hung.
+    const size_t queued = pending_functions_.size();
+    size_t remaining = std::min(queued, kMaxPendingFunctionsPerDispatch);
+    earlier_left = queued > remaining;
+    while (remaining && !pending_functions_.empty()) {
+      --remaining;
+      // Removed before the call, with the lock released, as in
+      // ExecutePendingFunctionsFromUIThread.
+      std::function<void()> function = std::move(pending_functions_.front());
+      pending_functions_.pop_front();
+      pending_functions_lock.unlock();
+      function();
+      pending_functions_lock.lock();
+    }
+    earlier_left = earlier_left && !pending_functions_.empty() && pending_functions_accepted_;
+  }
+  // Their own wakeups normally follow; this one covers a wakeup the platform
+  // dropped (a full event queue). Only for functions queued before this call,
+  // so a function requeueing itself doesn't multiply the wakeups.
+  if (earlier_left && !is_in_destructor_) {
+    NotifyUILoopOfPendingFunctions();
+  }
 }
 
 void WindowedAppContext::ExecutePendingFunctionsFromUIThread(bool is_final) {

@@ -631,6 +631,24 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
                 builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
                                             id_vector_temp_),
                 spv::NoPrecision));
+        // The offset of the guest pixel: every host pixel of a guest pixel
+        // takes that pixel's, at any draw resolution scale (edge c34878339),
+        // floor(host * 4 / scale4) also for the native renderer's fractional
+        // scales.
+        auto alpha_to_coverage_guest_pixel = [&](spv::Id host_pixel, uint32_t scale4) {
+          if (scale4 == 4) {
+            return host_pixel;
+          }
+          return builder_->createBinOp(
+              spv::OpUDiv, type_uint_,
+              builder_->createBinOp(spv::OpShiftLeftLogical, type_uint_, host_pixel,
+                                    const_uint_2),
+              builder_->makeUintConstant(scale4));
+        };
+        alpha_to_coverage_position_x = alpha_to_coverage_guest_pixel(
+            alpha_to_coverage_position_x, GetCurrentDrawResolutionScale4X());
+        alpha_to_coverage_position_y = alpha_to_coverage_guest_pixel(
+            alpha_to_coverage_position_y, GetCurrentDrawResolutionScale4Y());
         spv::Id alpha_to_coverage_offset = builder_->createTriOp(
             spv::OpBitFieldUExtract, type_uint_, alpha_to_mask,
             builder_->createBinOp(
@@ -726,13 +744,15 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
         // 4x.
         builder_->setBuildPoint(&block_alpha_to_coverage_msaa_4x);
         // The guest 4x sample numbering (bit 0 horizontal, bit 1 vertical) is
-        // the Vulkan one, so the host sample is the guest sample.
+        // the Vulkan one, so the host sample is the guest sample. The
+        // thresholds are 0.25, 0.5, 0.75 and 1.0 in sample order (edge
+        // a48c9f87b; were 0.75, 0.25, 0.5, 1.0).
         spv::Id alpha_to_coverage_mask_4x =
-            alpha_to_coverage_apply_sample(alpha_to_coverage_mask, 0, 0, 0.75f, 1.0f / 16.0f);
+            alpha_to_coverage_apply_sample(alpha_to_coverage_mask, 0, 0, 0.25f, 1.0f / 16.0f);
         alpha_to_coverage_mask_4x =
-            alpha_to_coverage_apply_sample(alpha_to_coverage_mask_4x, 1, 1, 0.25f, 1.0f / 16.0f);
+            alpha_to_coverage_apply_sample(alpha_to_coverage_mask_4x, 1, 1, 0.5f, 1.0f / 16.0f);
         alpha_to_coverage_mask_4x =
-            alpha_to_coverage_apply_sample(alpha_to_coverage_mask_4x, 2, 2, 0.5f, 1.0f / 16.0f);
+            alpha_to_coverage_apply_sample(alpha_to_coverage_mask_4x, 2, 2, 0.75f, 1.0f / 16.0f);
         alpha_to_coverage_mask_4x =
             alpha_to_coverage_apply_sample(alpha_to_coverage_mask_4x, 3, 3, 1.0f, 1.0f / 16.0f);
         builder_->createBranch(&block_alpha_to_coverage_msaa_merge);

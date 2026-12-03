@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <rex/system/mutant_ownership.h>
 #include <rex/system/xobject.h>
 #include <rex/system/xtypes.h>
 #include <rex/thread.h>
@@ -28,7 +29,10 @@ class XMutant : public XObject {
   void Initialize(bool initial_owner);
   void InitializeNative(void* native_ptr, X_DISPATCH_HEADER* header);
 
-  X_STATUS ReleaseMutant(uint32_t priority_increment, bool abandon, bool wait);
+  // previous_count (if not null) receives the signal state before a release
+  // that succeeds: 0 held once, -1 held twice, and so on.
+  X_STATUS ReleaseMutant(uint32_t priority_increment, bool abandon, bool wait,
+                         int32_t* previous_count = nullptr);
 
   bool Save(stream::ByteStream* stream) override;
   static object_ref<XMutant> Restore(KernelState* kernel_state, stream::ByteStream* stream);
@@ -41,7 +45,8 @@ class XMutant : public XObject {
   XMutant();
 
   std::unique_ptr<rex::thread::Mutant> mutant_;
-  XThread* owning_thread_ = nullptr;
+  // The owning XThread and how many times it holds the mutant.
+  MutantOwnership ownership_;
 };
 
 }  // namespace rex::system

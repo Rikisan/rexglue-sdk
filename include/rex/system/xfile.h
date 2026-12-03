@@ -114,6 +114,11 @@ class XFile : public XObject {
   static constexpr uint64_t kEndOfFile = uint64_t(1) << 63;
   X_STATUS Write(uint32_t buffer_guess_address, uint32_t buffer_length, uint64_t byte_offset,
                  uint32_t* out_bytes_written, uint32_t apc_context, bool* out_pending = nullptr);
+  // NtWriteFileGather: Write of `length` bytes from the page segments the
+  // guest array of segment pointers names (rex/system/file_segments.h), at
+  // the same offsets Write takes. Completes synchronously, as ReadScatter.
+  X_STATUS WriteGather(uint32_t segments_guest_address, uint32_t length, uint64_t byte_offset,
+                       uint32_t* out_bytes_written, uint32_t apc_context);
 
   X_STATUS SetLength(size_t length);
   X_STATUS Flush();

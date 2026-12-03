@@ -12,6 +12,12 @@
 #include "builder_context.h"
 #include "helpers.h"
 
+#include <initializer_list>
+#include <string>
+#include <vector>
+
+#include <fmt/ranges.h>
+
 namespace rex::codegen {
 
 //=============================================================================
@@ -124,27 +130,130 @@ bool build_fadd(BuilderContext& ctx) {
   return true;
 }
 
-// The single-precision arithmetic of fadds, fsubs and fmuls: a denormal
-// operand answers with the default QNaN (rex::ppc::fp_single_denormal_operand)
-// and raises nothing, so the arithmetic of the other path is kept behind the
-// branch (rex::ppc::fp_opaque). The NaN result is worked out before rounding:
-// a NaN operand loses the low bits of its fraction, as on the hardware.
+//=============================================================================
+// FPRs known to be inside the single range
+//=============================================================================
+
+uint32_t NextFprSingleRange(uint32_t word, uint32_t known) {
+  const uint32_t op = word >> 26;
+  const uint32_t t = (word >> 21) & 31, a = (word >> 16) & 31, b = (word >> 11) & 31;
+  const auto has = [known](uint32_t r) { return (known >> r) & 1; };
+  const auto with = [known, t](bool in) { return (known & ~(1u << t)) | (uint32_t(in) << t); };
+  switch (op) {
+    case 16:                          // bc
+    case 18:                          // b
+      return (word & 1) ? 0 : known;  // A call: the callee may set any FPR.
+    case 17:                          // sc
+      return 0;
+    case 19: {
+      const uint32_t xo = (word >> 1) & 0x3FF;
+      return ((xo == 16 || xo == 528) && (word & 1)) ? 0 : known;  // bclrl, bcctrl
+    }
+    case 48:  // lfs
+    case 49:  // lfsu
+      return with(true);
+    case 50:  // lfd
+    case 51:  // lfdu
+      return with(false);
+    case 31: {
+      const uint32_t xo = (word >> 1) & 0x3FF;
+      if (xo == 535 || xo == 567)  // lfsx, lfsux
+        return with(true);
+      if (xo == 599 || xo == 631)  // lfdx, lfdux
+        return with(false);
+      return known;  // No other primary 31 instruction writes an FPR.
+    }
+    case 59:
+      // A result rounded to single or a NaN, except where fdivs and fsqrts
+      // keep the double result: for an operand outside the single range.
+      switch ((word >> 1) & 31) {
+        case 20:  // fsubs
+        case 21:  // fadds
+        case 25:  // fmuls
+        case 28:  // fmsubs
+        case 29:  // fmadds
+        case 30:  // fnmsubs
+        case 31:  // fnmadds
+          return with(true);
+        case 18:  // fdivs
+          return with(has(a) && has(b));
+        case 22:  // fsqrts
+          return with(has(b));
+        default:  // fres and anything else
+          return with(false);
+      }
+    case 63: {
+      if ((word >> 1) & 16) {  // A-form (fdiv ... fnmadd, fsel, frsqrte): double
+        return with(false);
+      }
+      switch ((word >> 1) & 0x3FF) {
+        case 12:  // frsp
+          return with(true);
+        case 40:   // fneg
+        case 72:   // fmr
+        case 136:  // fnabs
+        case 264:  // fabs
+          return with(has(b));
+        case 0:    // fcmpu
+        case 32:   // fcmpo
+        case 38:   // mtfsb1
+        case 64:   // mcrfs
+        case 70:   // mtfsb0
+        case 134:  // mtfsfi
+        case 711:  // mtfsf
+          return known;
+        default:  // mffs, fctiw, fctid, fcfid, ...
+          return with(false);
+      }
+    }
+    default:
+      return known;  // Integer and VMX instructions write no FPR.
+  }
+}
+
+// The test of a single-precision instruction's operands (FPR numbers) for one
+// outside the single range (rex::ppc::fp_single_out_of_range_operand), those
+// not known to be inside it (BuilderContext::fprSingleRange) first. Empty
+// without single_denormal_operand_quirk or when every operand is known.
+static std::string single_range_test(BuilderContext& ctx,
+                                     std::initializer_list<uint32_t> registers) {
+  if (!ctx.config().singleDenormalOperandQuirk) {
+    return {};
+  }
+  std::vector<std::string> unknown, known;
+  for (uint32_t r : registers) {
+    ((ctx.fprSingleRange >> r) & 1 ? known : unknown).push_back(ctx.f(r) + ".f64");
+  }
+  if (unknown.empty()) {
+    return {};
+  }
+  std::string test = "rex::ppc::fp_single_out_of_range_operand";
+  if (!known.empty()) {
+    test += fmt::format("<{}>", unknown.size());
+  }
+  unknown.insert(unknown.end(), known.begin(), known.end());
+  return fmt::format("{}({})", test, fmt::join(unknown, ", "));
+}
+
+// The single-precision arithmetic of fadds, fsubs and fmuls: an operand
+// outside the single range answers with the default QNaN and raises nothing,
+// so the arithmetic of the other path is kept behind the branch
+// (rex::ppc::fp_opaque). A NaN result keeps its whole double payload
+// (rex::ppc::fp_single_result).
 static void emit_fp_single_arithmetic(BuilderContext& ctx, char op) {
   ctx.emit_set_flush_mode(false);
   const auto a = ctx.f(ctx.insn.operands[1]);
   const auto b = ctx.f(ctx.insn.operands[2]);
-  if (!ctx.config().singleDenormalOperandQuirk) {
-    ctx.println(
-        "\t{0}.f64 = double(float(rex::ppc::fp_nan_result({1}.f64 {3} {2}.f64, {1}.f64, "
-        "{2}.f64)));",
-        ctx.f(ctx.insn.operands[0]), a, b, op);
+  const std::string test = single_range_test(ctx, {ctx.insn.operands[1], ctx.insn.operands[2]});
+  if (test.empty()) {
+    ctx.println("\t{0}.f64 = rex::ppc::fp_single_result({1}.f64 {3} {2}.f64, {1}.f64, {2}.f64);",
+                ctx.f(ctx.insn.operands[0]), a, b, op);
     return;
   }
   ctx.println(
-      "\t{0}.f64 = rex::ppc::fp_single_denormal_operand({1}.f64, {2}.f64) ? "
-      "rex::ppc::kFpDefaultQNaN : double(float(rex::ppc::fp_nan_result("
-      "rex::ppc::fp_opaque({1}.f64) {3} {2}.f64, {1}.f64, {2}.f64)));",
-      ctx.f(ctx.insn.operands[0]), a, b, op);
+      "\t{0}.f64 = {4} ? rex::ppc::kFpDefaultQNaN : rex::ppc::fp_single_result("
+      "rex::ppc::fp_opaque({1}.f64) {3} {2}.f64, {1}.f64, {2}.f64);",
+      ctx.f(ctx.insn.operands[0]), a, b, op, test);
 }
 
 bool build_fadds(BuilderContext& ctx) {
@@ -190,21 +299,21 @@ bool build_fdiv(BuilderContext& ctx) {
 }
 
 bool build_fdivs(BuilderContext& ctx) {
-  // A denormal operand keeps the double quotient, not rounded to single.
+  // An operand outside the single range keeps the double quotient, not
+  // rounded to single.
   ctx.emit_set_flush_mode(false);
   const auto a = ctx.f(ctx.insn.operands[1]);
   const auto b = ctx.f(ctx.insn.operands[2]);
-  if (!ctx.config().singleDenormalOperandQuirk) {
-    ctx.println(
-        "\t{0}.f64 = double(float(rex::ppc::fp_nan_result({1}.f64 / {2}.f64, {1}.f64, {2}.f64)));",
-        ctx.f(ctx.insn.operands[0]), a, b);
+  const std::string test = single_range_test(ctx, {ctx.insn.operands[1], ctx.insn.operands[2]});
+  if (test.empty()) {
+    ctx.println("\t{0}.f64 = rex::ppc::fp_single_result({1}.f64 / {2}.f64, {1}.f64, {2}.f64);",
+                ctx.f(ctx.insn.operands[0]), a, b);
     return true;
   }
   ctx.println(
-      "\t{0}.f64 = rex::ppc::fp_single_denormal_operand({1}.f64, {2}.f64) ? {1}.f64 / {2}.f64 "
-      ": double(float(rex::ppc::fp_nan_result(rex::ppc::fp_opaque({1}.f64) / {2}.f64, {1}.f64, "
-      "{2}.f64)));",
-      ctx.f(ctx.insn.operands[0]), a, b);
+      "\t{0}.f64 = {3} ? {1}.f64 / {2}.f64 : rex::ppc::fp_single_result("
+      "rex::ppc::fp_opaque({1}.f64) / {2}.f64, {1}.f64, {2}.f64);",
+      ctx.f(ctx.insn.operands[0]), a, b, test);
   return true;
 }
 
@@ -221,22 +330,23 @@ static void emit_fp_madd(BuilderContext& ctx, bool subtract, bool negate, bool s
   const auto a = ctx.f(ctx.insn.operands[1]);
   const auto c = ctx.f(ctx.insn.operands[2]);
   const auto b = ctx.f(ctx.insn.operands[3]);
-  // The single forms keep the multiply-add behind the branch of the denormal
-  // operand (see emit_fp_single_arithmetic).
-  const bool quirk = single && ctx.config().singleDenormalOperandQuirk;
+  // The single forms keep the multiply-add behind the branch of the operand
+  // outside the single range (see emit_fp_single_arithmetic), and a NaN result
+  // keeps its whole double payload (rex::ppc::fp_single_madd_result).
+  const std::string test =
+      single ? single_range_test(ctx,
+                                 {ctx.insn.operands[1], ctx.insn.operands[2], ctx.insn.operands[3]})
+             : std::string();
+  const bool quirk = !test.empty();
   const auto result = fmt::format(
-      "rex::ppc::fp_madd_result(rex::ppc::fp_fma({5}, {1}.f64, {2}{3}.f64), {0}.f64, "
+      "rex::ppc::{6}(rex::ppc::fp_fma({5}, {1}.f64, {2}{3}.f64), {0}.f64, "
       "{3}.f64, {1}.f64, {4})",
       a, c, subtract ? "-" : "", b, negate ? "true" : "false",
-      quirk ? fmt::format("rex::ppc::fp_opaque({}.f64)", a) : fmt::format("{}.f64", a));
-  if (single && !quirk) {
-    ctx.println("\t{}.f64 = double(float({}));", d, result);
-  } else if (single) {
-    // A denormal operand answers with the default QNaN.
-    ctx.println(
-        "\t{}.f64 = rex::ppc::fp_single_denormal_operand({}.f64, {}.f64, {}.f64) ? "
-        "rex::ppc::kFpDefaultQNaN : double(float({}));",
-        d, a, c, b, result);
+      quirk ? fmt::format("rex::ppc::fp_opaque({}.f64)", a) : fmt::format("{}.f64", a),
+      single ? "fp_single_madd_result" : "fp_madd_result");
+  if (quirk) {
+    // An operand outside the single range answers with the default QNaN.
+    ctx.println("\t{}.f64 = {} ? rex::ppc::kFpDefaultQNaN : {};", d, test, result);
   } else {
     ctx.println("\t{}.f64 = {};", d, result);
   }
@@ -311,20 +421,20 @@ bool build_fsqrt(BuilderContext& ctx) {
 }
 
 bool build_fsqrts(BuilderContext& ctx) {
-  // A denormal operand keeps the double root, not rounded to single.
+  // An operand outside the single range keeps the double root, not rounded
+  // to single (a negative one: the default QNaN, not the host's).
   ctx.emit_set_flush_mode(false);
   const auto b = ctx.f(ctx.insn.operands[1]);
-  if (!ctx.config().singleDenormalOperandQuirk) {
-    ctx.println(
-        "\t{0}.f64 = double(float(rex::ppc::fp_nan_result(rex::ppc::fp_sqrt({1}.f64), {1}.f64)));",
-        ctx.f(ctx.insn.operands[0]), b);
+  const std::string test = single_range_test(ctx, {ctx.insn.operands[1]});
+  if (test.empty()) {
+    ctx.println("\t{0}.f64 = rex::ppc::fp_single_result(rex::ppc::fp_sqrt({1}.f64), {1}.f64);",
+                ctx.f(ctx.insn.operands[0]), b);
     return true;
   }
   ctx.println(
-      "\t{0}.f64 = rex::ppc::fp_single_denormal_operand({1}.f64) ? rex::ppc::fp_sqrt({1}.f64) : "
-      "double(float(rex::ppc::fp_nan_result(rex::ppc::fp_sqrt(rex::ppc::fp_opaque({1}.f64)), "
-      "{1}.f64)));",
-      ctx.f(ctx.insn.operands[0]), b);
+      "\t{0}.f64 = {2} ? rex::ppc::fp_nan_result(rex::ppc::fp_sqrt({1}.f64), {1}.f64) : "
+      "rex::ppc::fp_single_result(rex::ppc::fp_sqrt(rex::ppc::fp_opaque({1}.f64)), {1}.f64);",
+      ctx.f(ctx.insn.operands[0]), b, test);
   return true;
 }
 

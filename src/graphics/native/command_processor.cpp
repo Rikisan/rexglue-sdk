@@ -1551,7 +1551,8 @@ void NativeCommandProcessor::ReadBackResolvesNow(const ResolveFetch* fetches, si
   readback_.ReadNow(readback_ranges_.data(), count, data_out);
 }
 
-bool NativeCommandProcessor::RequestVertexBuffers(const Shader& shader) {
+bool NativeCommandProcessor::RequestVertexBuffers(
+    const Shader& shader, const Shader::HostVertexShaderType* host_vertex_shader_type) {
   const RegisterFile& regs = *register_file_;
   const Shader::ConstantRegisterMap& constant_map = shader.constant_register_map();
   for (uint32_t i = 0; i < uint32_t(rex::countof(constant_map.vertex_fetch_bitmap)); ++i) {
@@ -1568,15 +1569,20 @@ bool NativeCommandProcessor::RequestVertexBuffers(const Shader& shader) {
         return false;
       }
       // Physical, as the shader masks it: the guest may use a mirror window.
-      if (!shared_memory_->RequestRange(xenos::CpuToGpu(vfetch_constant.address << 2),
-                                        vfetch_constant.size << 2,
+      // For the vertex shader, only the elements the draw's indices can fetch.
+      uint32_t vfetch_start = xenos::CpuToGpu(vfetch_constant.address << 2);
+      uint32_t vfetch_length = vfetch_constant.size << 2;
+      if (host_vertex_shader_type) {
+        draw_util::GetVertexFetchReadRange(regs, shader, *host_vertex_shader_type, vfetch_index,
+                                           vfetch_start, vfetch_length);
+      }
+      if (!shared_memory_->RequestRange(vfetch_start, vfetch_length,
                                         SharedMemory::RequestKind::kVertex)) {
         REXGPU_ERROR("Native renderer: failed to request vertex data at {:08X} ({} bytes)",
-                     vfetch_constant.address << 2, vfetch_constant.size << 2);
+                     vfetch_start, vfetch_length);
         return false;
       }
-      draw_read_ranges_.emplace_back(xenos::CpuToGpu(vfetch_constant.address << 2),
-                                     vfetch_constant.size << 2);
+      draw_read_ranges_.emplace_back(vfetch_start, vfetch_length);
     }
   }
   return true;
@@ -1939,8 +1945,8 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // Vertex data the shaders fetch.
   phase_timer.Next(DrawPhase::kVertexData);
   draw_read_ranges_.clear();
-  if (!RequestVertexBuffers(*vertex_shader) ||
-      (pixel_shader && !RequestVertexBuffers(*pixel_shader))) {
+  if (!RequestVertexBuffers(*vertex_shader, &primitive_processing_result.host_vertex_shader_type) ||
+      (pixel_shader && !RequestVertexBuffers(*pixel_shader, nullptr))) {
     return true;
   }
   // The memory the shaders export to, up to date in the shared memory (the
@@ -2662,10 +2668,15 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   }
   // Object motion: the scene draws writing the scene depth (opaque geometry,
   // depth prepasses) keep their vertex positions; drawn again at kSceneEnd
-  // with the same draw's of the previous frame.
+  // with the same draw's of the previous frame. A draw in a depth band (a
+  // first-person view model, object_motion_policy.h) also with shader depth.
+  const bool motion_depth_band =
+      object_motion_ && object_motion_->depth_band() &&
+      IsObjectMotionDepthBand(dynamic_state.viewport.minDepth, dynamic_state.viewport.maxDepth);
+  const bool pixel_shader_writes_depth = pixel_shader && pixel_shader->writes_depth();
   if (object_motion_ && depth_target && normalized_depth_control.z_enable &&
       normalized_depth_control.z_write_enable && rasterization_done && primitive_polygonal &&
-      !memexport_used && !(pixel_shader && pixel_shader->writes_depth()) &&
+      !memexport_used && IsObjectMotionCapturable(motion_depth_band, pixel_shader_writes_depth) &&
       primitive_processing_result.host_vertex_shader_type == Shader::HostVertexShaderType::kVertex &&
       object_motion_->IsSceneDraw(depth_target->id, dynamic_state.viewport)) {
     ObjectMotion::Draw motion_draw;
@@ -2723,20 +2734,25 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                               2.f * scene_jitter_.pixels[1] / float(scene_jitter_.height)};
       }
       motion_draw.depth_range = {dynamic_state.viewport.minDepth, dynamic_state.viewport.maxDepth};
+      motion_draw.match = GetObjectMotionMatch(motion_depth_band, pixel_shader_writes_depth);
       // The draw's identity across frames: its shaders, indices and vertex
-      // buffers (positions and bones may change, the draw is the same).
-      std::array<uint64_t, 10> key{vertex_shader->ucode_data_hash(),
-                                  pixel_shader ? pixel_shader->ucode_data_hash() : 0,
-                                  primitive_processing_result.guest_index_base,
-                                  uint64_t(primitive_processing_result.index_buffer_type),
-                                  primitive_processing_result.host_draw_vertex_count,
-                                  uint64_t(primitive_processing_result.host_primitive_type),
-                                  uint64_t(primitive_processing_result.host_index_format),
-                                  regs[XE_GPU_REG_VGT_INDX_OFFSET], 0, 0};
+      // buffers (positions and bones may change, the draw is the same); a
+      // depth band draw without the buffers' addresses.
+      ObjectMotionDrawIdentity identity;
+      identity.vertex_shader_hash = vertex_shader->ucode_data_hash();
+      identity.pixel_shader_hash = pixel_shader ? pixel_shader->ucode_data_hash() : 0;
+      identity.guest_index_base = primitive_processing_result.guest_index_base;
+      identity.index_buffer_type = uint64_t(primitive_processing_result.index_buffer_type);
+      identity.vertex_count = primitive_processing_result.host_draw_vertex_count;
+      identity.primitive_type = uint64_t(primitive_processing_result.host_primitive_type);
+      identity.index_format = uint64_t(primitive_processing_result.host_index_format);
+      identity.index_offset = regs[XE_GPU_REG_VGT_INDX_OFFSET];
       const auto& vertex_bindings = vertex_shader->vertex_bindings();
       for (size_t i = 0; i < vertex_bindings.size() && i < 2; ++i) {
-        key[8 + i] = regs.GetVertexFetch(vertex_bindings[i].fetch_constant).address;
+        identity.vertex_fetch_addresses[i] =
+            regs.GetVertexFetch(vertex_bindings[i].fetch_constant).address;
       }
+      const std::array<uint64_t, 10> key = ObjectMotionKeyWords(identity, motion_depth_band);
       motion_draw.key = XXH3_64bits(key.data(), sizeof(key));
       // Ties (the same mesh drawn several times): by the title's identity
       // registers when the shader reads them all, else the first float constants.

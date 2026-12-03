@@ -443,6 +443,20 @@ inline void WriteBackChangedBytes(uint8_t* guest, const uint8_t* before, const u
 
 // Gathers memory ranges involved in memexports in the shader with the float
 // constants from the registers, adding them to ranges_out.
+// Narrows the buffer of a vertex fetch constant (start and length in bytes) to
+// the part the vertex shader can fetch when every fetch from it is indexed by
+// the vertex index the shader starts with, which is ((index + VGT_INDX_OFFSET)
+// & 0xFFFFFF) clamped to VGT_MIN_VTX_INDX and VGT_MAX_VTX_INDX: for an indexed
+// draw that clamp range, for an auto-indexed one the first and last generated
+// index. Leaves the range unchanged otherwise (another host vertex shader
+// type, a fetch with another index, minimum above maximum, register bits past
+// the 24-bit fields). A title filling a buffer draw by draw then no longer
+// makes each draw upload and watch the pages only later draws read
+// (xenia-edge 0f0f6c3a4).
+void GetVertexFetchReadRange(const RegisterFile& regs, const Shader& vertex_shader,
+                             Shader::HostVertexShaderType host_vertex_shader_type,
+                             uint32_t fetch_constant_index, uint32_t& start, uint32_t& length);
+
 void AddMemExportRanges(const RegisterFile& regs, const Shader& shader,
                         std::vector<MemExportRange>& ranges_out);
 

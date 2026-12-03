@@ -584,6 +584,8 @@ std::string FunctionNode::emitCpp(const EmitContext& ctx) const {
   const JumpTable* activeJt = nullptr;
   bool allRecompiled = true;
   CSRState csrState = CSRState::Unknown;
+  // FPRs known to be inside the single range (BuilderContext::fprSingleRange).
+  uint32_t fprSingleRange = 0;
   RecompilerLocalVariables localVariables;
 
   // vmx_leaf_as_local: no call or branch out (ctx would have to be in sync),
@@ -674,9 +676,14 @@ std::string FunctionNode::emitCpp(const EmitContext& ctx) const {
   ppc_insn insn;
   std::unordered_set<size_t> emittedLabels;
 
+  uint32_t previousBlockEnd = 0;
   for (const auto& block : blocks()) {
     auto blockBase = block.base;
     auto blockEnd = block.end();
+    if (blockBase != previousBlockEnd) {
+      fprSingleRange = 0;  // Not reached by falling through the code before.
+    }
+    previousBlockEnd = blockEnd;
     auto* data = reinterpret_cast<const uint32_t*>(ctx.binary.translate(block.base));
     if (!data) {
       REXCODEGEN_WARN("Block 0x{:08X} in function 0x{:08X} has no mapped data - skipping",
@@ -689,6 +696,7 @@ std::string FunctionNode::emitCpp(const EmitContext& ctx) const {
       if (labels.find(blockBase) != labels.end() && emittedLabels.insert(blockBase).second) {
         emit_println(body, "loc_{:X}:", blockBase);
         csrState = CSRState::Unknown;
+        fprSingleRange = 0;
       }
 
       // Look up switch table for this address
@@ -734,8 +742,12 @@ std::string FunctionNode::emitCpp(const EmitContext& ctx) const {
 
         // Dispatch instruction to builder
         int id = insn.opcode->id;
-        BuilderContext builderCtx{body,           ctx,      *this,    insn,         blockBase, data,
-                                  localVariables, csrState, activeJt, &reservations};
+        if (hasHookBefore) {
+          fprSingleRange = 0;  // The hook may set any FPR.
+        }
+        BuilderContext builderCtx{body,      ctx,           *this,          insn,
+                                  blockBase, data,          localVariables, csrState,
+                                  activeJt,  &reservations, fprSingleRange};
 
         if (hasHookBefore) {
           builderCtx.emit_mid_asm_hook();
@@ -746,9 +758,12 @@ std::string FunctionNode::emitCpp(const EmitContext& ctx) const {
           allRecompiled = false;
         }
 
+        fprSingleRange = NextFprSingleRange(load_and_swap<uint32_t>(data), fprSingleRange);
+
         // Check for mid-asm hook AFTER instruction
         if (hookIt != ctx.config.midAsmHooks.end() && hookIt->second.afterInstruction) {
           builderCtx.emit_mid_asm_hook();
+          fprSingleRange = 0;
         }
       }
 

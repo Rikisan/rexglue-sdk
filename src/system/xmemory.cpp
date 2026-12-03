@@ -690,9 +690,9 @@ runtime::MMIORange* Memory::LookupVirtualMappedRange(uint32_t virtual_address) {
 }
 
 // Whether the host page now allows the access that faulted: another thread changed its
-// protection after the fault (cleared a write watch, committed or unprotected the page). The MMIO
-// handler on Linux calls the access violation callback before it looks at the host protection,
-// so the callback checks this itself before it reports a fault.
+// protection after the fault (cleared a write watch, committed or unprotected the page). For a
+// write the MMIO handler calls the access violation callback before it looks at the host
+// protection, so the callback checks this itself before it reports a fault.
 static bool HostPageAllows(void* host_address, bool is_write) {
   size_t length = rex::memory::page_size();
   rex::memory::PageAccess access = rex::memory::PageAccess::kNoAccess;

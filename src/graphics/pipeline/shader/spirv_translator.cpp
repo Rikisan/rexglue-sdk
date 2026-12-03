@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -35,6 +36,13 @@ REXCVAR_DEFINE_BOOL(
     spirv_disable_rounding_mode_rte, false, "GPU/Vulkan",
     "Disable RoundingModeRTE capability in SPIR-V shaders. Enable this to allow shader "
     "debugging in RenderDoc, which doesn't support this capability.")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_BOOL(
+    spirv_forward_control_flow, true, "GPU/Vulkan",
+    "Translate shaders whose jumps all go forward (no loops or calls) as their blocks in order, "
+    "without the loop and program counter switch the others use, so the driver can optimize them "
+    "as straight code. false: the loop and switch for these too (for A/B)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_STRING(shader_bisect_ps_hash, "", "GPU/Debug",
@@ -219,6 +227,10 @@ void SpirvShaderTranslator::Reset() {
   main_switch_op_.reset();
   main_switch_next_pc_phi_operands_.clear();
   main_loop_exit_ = nullptr;
+  forward_cf_ = false;
+  var_main_cf_pc_ = spv::NoResult;
+  forward_cf_region_start_ = 0;
+  forward_cf_region_if_.reset();
 
   cf_exec_conditional_merge_ = nullptr;
   cf_instruction_predicate_merge_ = nullptr;
@@ -756,6 +768,18 @@ void SpirvShaderTranslator::StartTranslation() {
     return;
   }
 
+  // Only forward jumps: the regions run in address order, without the loop
+  // (ReGPU 40c0f90: the loop kept the compiler from optimizing such programs
+  // as straight code). The first region runs unconditionally.
+  forward_cf_ = REXCVAR_GET(spirv_forward_control_flow) &&
+                !IsSpirvRectangleListVertexLoopEnabled() && IsForwardOnlyControlFlow();
+  if (forward_cf_) {
+    var_main_cf_pc_ = builder_->createVariable(spv::NoPrecision, spv::StorageClassFunction,
+                                               type_int_, "xe_var_cf_pc", const_int_0_);
+    forward_cf_region_start_ = 0;
+    return;
+  }
+
   // Open the main loop.
   spv::Block& main_loop_pre_header = *builder_->getBuildPoint();
   main_loop_header_ = &builder_->makeNewBlock();
@@ -826,7 +850,11 @@ void SpirvShaderTranslator::StartTranslation() {
 std::vector<uint8_t> SpirvShaderTranslator::CompleteTranslation() {
   bool rectangle_vertex_loop = IsSpirvRectangleListVertexLoopEnabled();
   spv::Instruction* rectangle_next_pc_phi = nullptr;
-  if (!is_depth_only_fragment_shader_) {
+  if (!is_depth_only_fragment_shader_ && forward_cf_) {
+    // Close the last region: there is no loop or switch.
+    CloseExecConditionals();
+    CloseForwardControlFlowRegion();
+  } else if (!is_depth_only_fragment_shader_) {
     // Close flow control within the last switch case.
     CloseExecConditionals();
     bool has_main_switch = !current_shader().label_addresses().empty();
@@ -854,6 +882,30 @@ std::vector<uint8_t> SpirvShaderTranslator::CompleteTranslation() {
     function_main_->addBlock(main_loop_continue_);
     builder_->setBuildPoint(main_loop_continue_);
     if (has_main_switch) {
+      // Drop the jumps from blocks control flow never reaches, such as guest
+      // code after an exece. The builder leaves those blocks out of the module
+      // (and rewrites dead merge blocks to OpUnreachable), but not the OpPhi
+      // parents naming them, which made the module invalid (edge 97f2e93ae).
+      {
+        std::unordered_set<spv::Id> reachable_blocks;
+        spv::inReadableOrder(function_main_->getEntryBlock(),
+                             [&reachable_blocks](spv::Block* block, spv::ReachReason reason,
+                                                 spv::Block*) {
+                               if (reason == spv::ReachViaControlFlow) {
+                                 reachable_blocks.insert(block->getId());
+                               }
+                             });
+        size_t reachable_operand_count = 0;
+        for (size_t i = 0; i + 1 < main_switch_next_pc_phi_operands_.size(); i += 2) {
+          if (reachable_blocks.count(main_switch_next_pc_phi_operands_[i + 1])) {
+            main_switch_next_pc_phi_operands_[reachable_operand_count++] =
+                main_switch_next_pc_phi_operands_[i];
+            main_switch_next_pc_phi_operands_[reachable_operand_count++] =
+                main_switch_next_pc_phi_operands_[i + 1];
+          }
+        }
+        main_switch_next_pc_phi_operands_.resize(reachable_operand_count);
+      }
       // OpPhi, if added, must be the first in the block.
       // If labels were added, but not jumps (for example, due to the call
       // instruction not being implemented as of October 18, 2020), send an
@@ -1490,6 +1542,13 @@ void SpirvShaderTranslator::ProcessLabel(uint32_t cf_index) {
 
   assert_false(current_shader().label_addresses().empty());
 
+  if (forward_cf_) {
+    CloseExecConditionals();
+    CloseForwardControlFlowRegion();
+    OpenForwardControlFlowRegion(cf_index);
+    return;
+  }
+
   // Close flow control within the previous switch case.
   CloseExecConditionals();
 
@@ -1515,6 +1574,57 @@ void SpirvShaderTranslator::ProcessLabel(uint32_t cf_index) {
   builder_->setBuildPoint(new_case);
 }
 
+bool SpirvShaderTranslator::IsForwardOnlyControlFlow() const {
+  const Shader& shader = current_shader();
+  if (shader.label_addresses().empty()) {
+    // No jumps: the loop without a switch already.
+    return false;
+  }
+  const std::vector<uint32_t>& ucode = shader.ucode_data();
+  uint32_t cf_pair_index_bound =
+      std::min(shader.cf_pair_index_bound(), uint32_t(ucode.size() / 3));
+  for (uint32_t i = 0; i < cf_pair_index_bound; ++i) {
+    ucode::ControlFlowInstruction cf_ab[2];
+    ucode::UnpackControlFlowInstructions(ucode.data() + i * 3, cf_ab);
+    for (uint32_t j = 0; j < 2; ++j) {
+      uint32_t cf_index = i * 2 + j;
+      switch (cf_ab[j].opcode()) {
+        case ucode::ControlFlowOpcode::kLoopStart:
+        case ucode::ControlFlowOpcode::kLoopEnd:
+        case ucode::ControlFlowOpcode::kCondCall:
+        case ucode::ControlFlowOpcode::kReturn:
+          return false;
+        case ucode::ControlFlowOpcode::kCondJmp:
+          if (cf_ab[j].cond_jmp.address() <= cf_index) {
+            return false;
+          }
+          break;
+        default:
+          break;
+      }
+    }
+  }
+  return true;
+}
+
+void SpirvShaderTranslator::OpenForwardControlFlowRegion(uint32_t start) {
+  assert_true(forward_cf_);
+  assert_null(forward_cf_region_if_);
+  forward_cf_region_start_ = start;
+  spv::Id cf_pc = builder_->createLoad(var_main_cf_pc_, spv::NoPrecision);
+  forward_cf_region_if_ = std::make_unique<SpirvBuilder::IfBuilder>(
+      builder_->createBinOp(spv::OpSLessThanEqual, type_bool_, cf_pc,
+                            builder_->makeIntConstant(int(start))),
+      spv::SelectionControlMaskNone, *builder_);
+}
+
+void SpirvShaderTranslator::CloseForwardControlFlowRegion() {
+  if (forward_cf_region_if_) {
+    forward_cf_region_if_->makeEndIf();
+    forward_cf_region_if_.reset();
+  }
+}
+
 void SpirvShaderTranslator::ProcessExecInstructionBegin(const ParsedExecInstruction& instr) {
   UpdateExecConditionals(instr.type, instr.bool_constant_index, instr.condition);
 }
@@ -1523,7 +1633,15 @@ void SpirvShaderTranslator::ProcessExecInstructionEnd(const ParsedExecInstructio
   if (instr.is_end) {
     // Break out of the main switch (if exists) and the main loop.
     CloseInstructionPredication();
-    if (!builder_->getBuildPoint()->isTerminated()) {
+    if (forward_cf_) {
+      // No loop to leave: skip every region after this one.
+      if (!builder_->getBuildPoint()->isTerminated()) {
+        builder_->createStore(builder_->makeIntConstant(INT32_MAX), var_main_cf_pc_);
+      }
+      CloseExecConditionals();
+      CloseForwardControlFlowRegion();
+      OpenForwardControlFlowRegion(forward_cf_region_start_);
+    } else if (!builder_->getBuildPoint()->isTerminated()) {
       builder_->createBranch(current_shader().label_addresses().empty() ? main_loop_merge_
                                                                         : main_switch_merge_);
     }
@@ -1758,6 +1876,15 @@ void SpirvShaderTranslator::ProcessJumpInstruction(const ParsedJumpInstruction& 
 
   if (builder_->getBuildPoint()->isTerminated()) {
     // Unreachable for some reason.
+    return;
+  }
+  if (forward_cf_) {
+    // Skip the regions before the target, including the rest of this one (the
+    // target is a label, so it starts a region of its own).
+    builder_->createStore(builder_->makeIntConstant(int(instr.target_address)), var_main_cf_pc_);
+    CloseExecConditionals();
+    CloseForwardControlFlowRegion();
+    OpenForwardControlFlowRegion(forward_cf_region_start_);
     return;
   }
   main_switch_next_pc_phi_operands_.push_back(builder_->makeIntConstant(int(instr.target_address)));

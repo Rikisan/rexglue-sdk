@@ -14,6 +14,9 @@ add_executable(unit_tests
     graphics/gpu_breadcrumbs_test.cpp
     ui/present_rate_limiter_test.cpp
     ui/deferred_call_test.cpp
+    ui/window_dispatch_test.cpp
+    ui/dxgi_present_mode_test.cpp
+    ui/focus_log_test.cpp
     ui/sdl_fullscreen_mode_test.cpp
     core/async_sink_test.cpp
     core/guest_spinlock_test.cpp
@@ -29,6 +32,9 @@ add_executable(unit_tests
     kernel/xecrypt_md5_test.cpp
     kernel/ob_name_test.cpp
     kernel/xnet_startup_params_test.cpp
+    kernel/wsa_startup_test.cpp
+    kernel/mutant_and_wait_test.cpp
+    kernel/file_segments_test.cpp
     kernel/xnaddr_test.cpp
     kernel/socket_bind_port_test.cpp
     kernel/critical_section_test.cpp
@@ -91,6 +97,8 @@ add_executable(unit_tests
     audio/audio_output_fallback_test.cpp
     input/input_assignment_test.cpp
     input/mnk_stick_test.cpp
+    input/mnk_capture_test.cpp
+    input/mnk_focus_recovery_test.cpp
     input/split_screen_test.cpp
     input/deadzone_test.cpp
     codegen/analysis_test.cpp
@@ -108,6 +116,9 @@ add_executable(unit_tests
     graphics/register_reset_test.cpp
     graphics/async_pipeline_wait_test.cpp
     graphics/float_precision_test.cpp
+    graphics/alu_reference_test.cpp
+    graphics/memexport_conversion_test.cpp
+    graphics/resolve_unorm10_test.cpp
     graphics/scalar_estimate_test.cpp
     graphics/shader_replacements_test.cpp
     graphics/texture_fetch_constant_test.cpp
@@ -121,6 +132,8 @@ add_executable(unit_tests
     graphics/edram_tile_count_test.cpp
     graphics/gamma_midpoint_test.cpp
     graphics/zpd_report_test.cpp
+    graphics/vertex_fetch_range_test.cpp
+    graphics/tiled_draw_survey_test.cpp
     graphics/gpu_completion_timeline_test.cpp
     graphics/float_constant_runs_test.cpp
     graphics/register_writes_test.cpp
@@ -142,6 +155,7 @@ add_executable(unit_tests
     graphics/scene_contract_test.cpp
     graphics/upscaler_policy_test.cpp
     graphics/pm4_event_write_test.cpp
+    graphics/event_write_shd_test.cpp
     graphics/frame_stats_test.cpp
     graphics/storage_seed_test.cpp
     graphics/native_scale_test.cpp
@@ -150,6 +164,9 @@ add_executable(unit_tests
     graphics/native_transfer_filter_test.cpp
     graphics/native_resolve_rect_test.cpp
     graphics/native_resolve_placement_test.cpp
+    graphics/native_submission_jobs_test.cpp
+    graphics/draw_resolution_scale_request_test.cpp
+    graphics/object_motion_policy_test.cpp
     ui/presenter_paint_config_test.cpp
     ui/keybind_names_test.cpp
     ui/image_decode_test.cpp
@@ -200,7 +217,25 @@ if(REXGLUE_USE_VULKAN)
         graphics/fsr_spirv_test.cpp
         graphics/render_area_test.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/native/draw_state.cpp
+        # The SPIR-V translator (both Vulkan renderers), as shader_spirv_fuzzer
+        # builds it.
+        graphics/spirv_translator_test.cpp
+        # Hidden: the titles' stored shaders before / after a translator change
+        # (memory/tools/shader_regression.py).
+        graphics/shader_regression_test.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv_builder.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv_translator.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv_translator_alu.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv_translator_memexport.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv_translator_rb.cpp
     )
+    if(NOT WIN32)
+        # Plugin cvars the translator reads (on Windows already below).
+        target_sources(unit_tests PRIVATE graphics/d3d11_test_cvars.cpp)
+    endif()
+    target_link_libraries(unit_tests PRIVATE Vulkan::Headers glslang::SPIRV)
     target_include_directories(unit_tests SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/thirdparty/glslang)
 endif()
 
@@ -282,6 +317,12 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME unit.d3d11_copies_in_sync
         COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/d3d11/sync_copies.py" --check)
     set_tests_properties(unit.d3d11_copies_in_sync PROPERTIES LABELS unit)
+    # Every backend fills the components a texture format lacks with its own
+    # (RGRG, RGBR); the host format tables are private to the backends.
+    add_test(NAME unit.texture_swizzle_fill
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/graphics/check_texture_swizzle_fill.py"
+                "${PROJECT_SOURCE_DIR}")
+    set_tests_properties(unit.texture_swizzle_fill PROPERTIES LABELS unit)
 endif()
 
 catch_discover_tests(unit_tests

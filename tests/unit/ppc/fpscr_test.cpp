@@ -400,19 +400,58 @@ TEST_CASE("fpscr: fres and frsqrte estimates and flags", "[ppc][fpscr]") {
   CHECK(estimate_pow2(0x40000000u) == 0x40800000u);
 }
 
-TEST_CASE("fpscr: a single-precision operation sees a denormal operand", "[ppc][fpscr]") {
-  using rex::ppc::fp_single_denormal_operand;
+TEST_CASE("fpscr: a single-precision operation sees an operand outside the single range",
+          "[ppc][fpscr]") {
+  using rex::ppc::fp_single_out_of_range_operand;
   const double denormal = std::numeric_limits<double>::denorm_min() * 3;
   const double inf = std::numeric_limits<double>::infinity();
   const double nan = std::numeric_limits<double>::quiet_NaN();
-  CHECK(fp_single_denormal_operand(denormal));
-  CHECK(fp_single_denormal_operand(-denormal, 1.0));
-  CHECK(fp_single_denormal_operand(1.0, 2.0, denormal));
-  CHECK_FALSE(fp_single_denormal_operand(0.0, -0.0));
-  CHECK_FALSE(fp_single_denormal_operand(DBL_MIN, 1.0));
-  CHECK_FALSE(fp_single_denormal_operand(1.0, 2.0, 3.0));
+  CHECK(fp_single_out_of_range_operand(denormal));
+  CHECK(fp_single_out_of_range_operand(-denormal, 1.0));
+  CHECK(fp_single_out_of_range_operand(1.0, 2.0, denormal));
+  CHECK_FALSE(fp_single_out_of_range_operand(0.0, -0.0));
+  CHECK_FALSE(fp_single_out_of_range_operand(1.0, 2.0, 3.0));
+  // Normal doubles outside the single range (xenia-edge 84aa0ddb4):
+  // nonzero below 2^-149, or from 2^128 up.
+  CHECK(fp_single_out_of_range_operand(DBL_MIN, 1.0));
+  CHECK(fp_single_out_of_range_operand(std::ldexp(1.0, -150), 1.0));
+  CHECK(fp_single_out_of_range_operand(std::nextafter(std::ldexp(1.0, -149), 0.0)));
+  CHECK(fp_single_out_of_range_operand(-std::ldexp(1.0, 128)));
+  CHECK(fp_single_out_of_range_operand(DBL_MAX, 1.0));
+  // The edges of the range round as usual: single denormals, FLT_MAX, and
+  // anything below 2^128 that rounds up to it.
+  CHECK_FALSE(fp_single_out_of_range_operand(std::ldexp(1.0, -149)));
+  CHECK_FALSE(fp_single_out_of_range_operand(-std::ldexp(1.0, -149)));
+  CHECK_FALSE(fp_single_out_of_range_operand(double(FLT_MAX), std::ldexp(1.0, -126)));
+  CHECK_FALSE(fp_single_out_of_range_operand(std::nextafter(std::ldexp(1.0, 128), 0.0)));
   // A NaN or an infinity takes precedence.
-  CHECK_FALSE(fp_single_denormal_operand(denormal, inf));
-  CHECK_FALSE(fp_single_denormal_operand(nan, 1.0, denormal));
-  CHECK_FALSE(fp_single_denormal_operand(denormal, 1.0, -inf));
+  CHECK_FALSE(fp_single_out_of_range_operand(denormal, inf));
+  CHECK_FALSE(fp_single_out_of_range_operand(nan, 1.0, denormal));
+  CHECK_FALSE(fp_single_out_of_range_operand(denormal, 1.0, -inf));
+  CHECK_FALSE(fp_single_out_of_range_operand(std::ldexp(1.0, 200), nan));
+  CHECK_FALSE(fp_single_out_of_range_operand(inf));
+}
+
+// xenia-edge 3a77e3384 (its hardware tests instr_single_nan): a single-precision
+// arithmetic returns a NaN with its whole double payload; anything else rounds.
+TEST_CASE("fpscr: a single-precision NaN result keeps its whole payload", "[ppc][fpscr]") {
+  using rex::ppc::fp_single_madd_result;
+  using rex::ppc::fp_single_result;
+  const auto bits = [](double x) { return std::bit_cast<uint64_t>(x); };
+  const auto from = [](uint64_t x) { return std::bit_cast<double>(x); };
+  const double qnan_low = from(0x7FF8000000000001ull);
+  const double snan_low = from(0xFFF4000000000001ull);
+  CHECK(bits(fp_single_result(qnan_low + 1.0, qnan_low, 1.0)) == 0x7FF8000000000001ull);
+  CHECK(bits(fp_single_result(1.0 * snan_low, 1.0, snan_low)) == 0xFFFC000000000001ull);
+  CHECK(bits(fp_single_result(from(0x7FF8000020000001ull), from(0x7FF8000020000001ull))) ==
+        0x7FF8000020000001ull);
+  // An invalid operation with no NaN operand: the default QNaN.
+  const double inf = std::numeric_limits<double>::infinity();
+  CHECK(bits(fp_single_result(inf - inf, inf, inf)) == 0x7FF8000000000000ull);
+  // Anything else rounds to single, overflow included.
+  CHECK(fp_single_result(1.0 + std::ldexp(1.0, -24), 1.0, 1.0) == 1.0);
+  CHECK(fp_single_result(std::ldexp(1.0, 130), 1.0, 1.0) == inf);
+  // Multiply-adds: the first NaN in A, B, C order, never negated.
+  CHECK(bits(fp_single_madd_result(qnan_low, 2.0, qnan_low, 3.0, true)) == 0x7FF8000000000001ull);
+  CHECK(fp_single_madd_result(1.0 + std::ldexp(1.0, -24), 1.0, 1.0, 1.0, true) == -1.0);
 }

@@ -498,6 +498,57 @@ u32 NtWriteFile_entry(u32 file_handle, u32 event_handle, u32 apc_routine, mapped
   return pending ? X_STATUS_PENDING : result;
 }
 
+// NtWriteFile from page segments (as NtReadFileScatter reads into them):
+// completes synchronously, with the same offsets, status block, APC and event.
+u32 NtWriteFileGather_entry(u32 file_handle, u32 event_handle, u32 apc_routine,
+                            mapped_void apc_context, ppc_ptr_t<X_IO_STATUS_BLOCK> io_status_block,
+                            mapped_u32 segment_array, u32 length, mapped_u64 byte_offset_ptr) {
+  X_STATUS result = X_STATUS_SUCCESS;
+
+  auto ev = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(event_handle);
+  if (event_handle && !ev) {
+    result = X_STATUS_INVALID_HANDLE;
+  }
+
+  auto file = REX_KERNEL_OBJECTS()->LookupObject<XFile>(file_handle);
+  uint64_t file_offset = uint64_t(-1);
+  if (!file) {
+    result = X_STATUS_INVALID_HANDLE;
+  } else if (XSUCCEEDED(result)) {
+    result = ResolveByteOffset(file.get(), byte_offset_ptr, true, &file_offset);
+  }
+
+  bool apc_queued = false;
+  if (XSUCCEEDED(result)) {
+    uint32_t bytes_written = 0;
+    result = file->WriteGather(segment_array.guest_address(), length, file_offset, &bytes_written,
+                               apc_context.guest_address());
+    if (io_status_block) {
+      io_status_block->status = result;
+      io_status_block->information = XSUCCEEDED(result) ? bytes_written : 0;
+    }
+    // Delivered as an APC even though the write is done (low bit: not to the
+    // completion ports).
+    if ((apc_routine & ~1u) && apc_context) {
+      QueueIoApc(XThread::GetCurrentThread(), apc_routine, apc_context.guest_address(),
+                 io_status_block.guest_address());
+      apc_queued = true;
+    }
+    if (ev) {
+      ev->Set(0, false);
+    }
+  } else if (io_status_block) {
+    io_status_block->status = result;
+    io_status_block->information = 0;
+  }
+
+  if (apc_queued) {
+    DeliverIoKernelApcs();
+  }
+  REXKRNL_IMPORT_RESULT("NtWriteFileGather", "{:#x}", result);
+  return result;
+}
+
 u32 NtCreateIoCompletion_entry(mapped_u32 out_handle, u32 desired_access,
                                mapped_void object_attribs, u32 num_concurrent_threads) {
   auto completion = object_ref<XIOCompletion>(new XIOCompletion(REX_KERNEL_STATE()));
@@ -858,6 +909,7 @@ REX_EXPORT(__imp__NtOpenFile, rex::kernel::xboxkrnl::NtOpenFile_entry)
 REX_EXPORT(__imp__NtReadFile, rex::kernel::xboxkrnl::NtReadFile_entry)
 REX_EXPORT(__imp__NtReadFileScatter, rex::kernel::xboxkrnl::NtReadFileScatter_entry)
 REX_EXPORT(__imp__NtWriteFile, rex::kernel::xboxkrnl::NtWriteFile_entry)
+REX_EXPORT(__imp__NtWriteFileGather, rex::kernel::xboxkrnl::NtWriteFileGather_entry)
 REX_EXPORT(__imp__NtCreateIoCompletion, rex::kernel::xboxkrnl::NtCreateIoCompletion_entry)
 REX_EXPORT(__imp__NtSetIoCompletion, rex::kernel::xboxkrnl::NtSetIoCompletion_entry)
 REX_EXPORT(__imp__NtRemoveIoCompletion, rex::kernel::xboxkrnl::NtRemoveIoCompletion_entry)
@@ -903,7 +955,6 @@ REX_EXPORT_STUB(__imp__IoStartPacket);
 REX_EXPORT_STUB(__imp__IoSynchronousFsdRequest);
 REX_EXPORT_STUB(__imp__NtDeleteFile);
 REX_EXPORT_STUB(__imp__NtSetSystemTime);
-REX_EXPORT_STUB(__imp__NtWriteFileGather);
 REX_EXPORT_STUB(__imp__IoAcquireCancelSpinLock);
 REX_EXPORT_STUB(__imp__IoReleaseCancelSpinLock);
 REX_EXPORT_STUB(__imp__NtCancelIoFileEx);

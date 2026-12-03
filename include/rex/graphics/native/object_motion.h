@@ -5,7 +5,8 @@
 // the positions of the same draw in the last retained frame (matched by its
 // shaders, buffers and vertex count, ties by the closest float constants).
 // Per pixel the result is the previous uv and depth of the surface there,
-// moving objects and skinned meshes included.
+// moving objects and skinned meshes included. Draws in a narrow depth band (a
+// first-person view model) are kept and matched by object_motion_policy.h.
 #pragma once
 
 #include <algorithm>
@@ -17,11 +18,13 @@
 #include <vector>
 
 #include <rex/cvar.h>
+#include <rex/graphics/native/object_motion_policy.h>
 #include <rex/graphics/native/resolve.h>
 #include <rex/graphics/native/submission.h>
 
 REXCVAR_DECLARE(bool, native_scene_object_motion);
 REXCVAR_DECLARE(std::string, native_scene_object_motion_identity);
+REXCVAR_DECLARE(bool, native_scene_object_motion_depth_band);
 
 namespace rex::graphics::native {
 
@@ -54,6 +57,9 @@ class ObjectMotion {
   // viewport (host pixels) are the scene's.
   void Arm(uint64_t depth_id, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
   void Disarm() { armed_ = false; }
+  // native_scene_object_motion_depth_band as of Arm: depth band draws (a
+  // first-person view model) are kept and matched as such.
+  bool depth_band() const { return depth_band_; }
   bool IsSceneDraw(uint64_t depth_id, const VkViewport& viewport) const {
     return armed_ && depth_id == depth_id_ && viewport.x == float(x_) && viewport.y == float(y_) &&
            viewport.width == float(width_) && viewport.height == float(height_);
@@ -72,6 +78,7 @@ class ObjectMotion {
     bool primitive_restart = false;
     std::array<float, 2> jitter{};       // In host NDC.
     std::array<float, 2> depth_range{};  // Viewport minDepth, maxDepth.
+    ObjectMotionMatch match = ObjectMotionMatch::kExactDepth;
     uint32_t fingerprint_offset = 0, fingerprint_count = 0;
     int32_t previous = -1;  // In the previous frame's draws.
   };
@@ -114,6 +121,7 @@ class ObjectMotion {
   bool cleared_ = false;
 
   bool armed_ = false;
+  bool depth_band_ = true;
   uint64_t depth_id_ = 0;
   uint32_t x_ = 0, y_ = 0, width_ = 0, height_ = 0;
 

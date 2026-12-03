@@ -44,9 +44,9 @@ std::vector<uint8_t> BigEndian(const std::vector<uint32_t>& words) {
 
 class SingleFpModule : public rex::runtime::Module {
  public:
-  SingleFpModule() : Module(nullptr) {
-    text_ = BigEndian(kWords);
-    pdata_ = BigEndian({kText, (static_cast<uint32_t>(kWords.size()) << 8) | (1u << 30)});
+  explicit SingleFpModule(const std::vector<uint32_t>& words) : Module(nullptr) {
+    text_ = BigEndian(words);
+    pdata_ = BigEndian({kText, (static_cast<uint32_t>(words.size()) << 8) | (1u << 30)});
     binary_sections_ = {
         {".text", kText, static_cast<uint32_t>(text_.size()), text_.data(), true, false},
         {".pdata", kPdata, static_cast<uint32_t>(pdata_.size()), pdata_.data(), false, false},
@@ -67,10 +67,10 @@ class SingleFpModule : public rex::runtime::Module {
   std::vector<uint8_t> text_, pdata_;
 };
 
-std::string Emit(RecompilerConfig config) {
-  SingleFpModule module;
+std::string Emit(RecompilerConfig config, const std::vector<uint32_t>& words = kWords) {
+  SingleFpModule module(words);
   FunctionConfig fn;
-  fn.size = static_cast<uint32_t>(kWords.size() * 4);
+  fn.size = static_cast<uint32_t>(words.size() * 4);
   config.functions[kText] = fn;
   auto ctx = CodegenContext::Create(BinaryView::fromModule(module), std::move(config));
   REQUIRE(Analyze(ctx).has_value());
@@ -88,19 +88,41 @@ size_t Count(const std::string& text, const std::string& what) {
 
 }  // namespace
 
-TEST_CASE("single_denormal_operand_quirk decides the denormal operand checks",
+TEST_CASE("single_denormal_operand_quirk decides the single range operand checks",
           "[codegen][fp]") {
   RecompilerConfig quirk;
   const std::string checked = Emit(quirk);
   INFO(checked);
-  CHECK(Count(checked, "fp_single_denormal_operand(") == 5);
+  CHECK(Count(checked, "fp_single_out_of_range_operand(") == 5);
+  // Every result is rounded to single, a NaN kept whole, either way.
+  CHECK(Count(checked, "fp_single_result(") + Count(checked, "fp_single_madd_result(") == 5);
+  CHECK(Count(checked, "double(float(") == 0);
 
   RecompilerConfig plain;
   plain.singleDenormalOperandQuirk = false;
   const std::string unchecked = Emit(plain);
   INFO(unchecked);
-  CHECK(Count(unchecked, "fp_single_denormal_operand(") == 0);
+  CHECK(Count(unchecked, "fp_single_out_of_range_operand(") == 0);
   CHECK(Count(unchecked, "fp_opaque(") == 0);
-  // Every result is still rounded to single.
-  CHECK(Count(unchecked, "double(float(") == 5);
+  CHECK(Count(unchecked, "fp_single_result(") + Count(unchecked, "fp_single_madd_result(") == 5);
+  CHECK(Count(unchecked, "double(float(") == 0);
+}
+
+// lfs f2,0(r3); lfs f3,4(r3); fadds f1,f2,f3; fmuls f4,f1,f5; fmr f6,f4;
+// fsqrts f7,f6; lfd f2,8(r3); fadds f8,f2,f3; blr
+const std::vector<uint32_t> kKnownWords = {0xC0430000, 0xC0630004, 0xEC22182A,
+                                           0xEC810172, 0xFCC02090, 0xECE0302C,
+                                           0xC8430008, 0xED02182A, 0x4E800020};
+
+TEST_CASE("Operands known to be inside the single range are not tested", "[codegen][fp]") {
+  const std::string code = Emit(RecompilerConfig{}, kKnownWords);
+  INFO(code);
+  // fadds f1: both loaded with lfs; fsqrts f7: f6 copies fmuls's result.
+  CHECK(Count(code, "fp_single_out_of_range_operand(") == 0);
+  // fmuls f4: f5 unknown, f1 known; fadds f8: f2 reloaded with lfd, f3 known.
+  CHECK(Count(code, "fp_single_out_of_range_operand<1>(") == 2);
+  CHECK(Count(code, "fp_opaque(") == 2);
+  CHECK(Count(code, "fp_single_result(") == 4);
+  CHECK(Count(code, "<1>(ctx.f5.f64, ctx.f1.f64)") + Count(code, "<1>(f5.f64, f1.f64)") == 1);
+  CHECK(Count(code, "<1>(ctx.f2.f64, ctx.f3.f64)") + Count(code, "<1>(f2.f64, f3.f64)") == 1);
 }

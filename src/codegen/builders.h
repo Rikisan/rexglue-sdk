@@ -27,6 +27,11 @@ bool DispatchInstruction(int id, BuilderContext& ctx);
 /// True if the dispatch table has a builder for this PPC instruction ID.
 bool CanDispatchInstruction(int id);
 
+/// BuilderContext::fprSingleRange after the instruction `word` (host order),
+/// from `known` before it. A call forgets every FPR, as a mid-asm hook and a
+/// label do (the emission loop handles those two).
+uint32_t NextFprSingleRange(uint32_t word, uint32_t known);
+
 //=============================================================================
 // Comparison Builders (CMP*, CMPL*)
 //=============================================================================

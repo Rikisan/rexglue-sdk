@@ -1089,7 +1089,7 @@ void* DeferredCommandBuffer::WriteCommand(Command command, size_t arguments_size
   }
   size_t arguments_size_elements =
       (arguments_size_bytes + sizeof(uintmax_t) - 1) / sizeof(uintmax_t);
-  std::vector<uintmax_t>& stream = *write_stream_;
+  CommandStream& stream = *write_stream_;
   size_t offset = stream.size();
   stream.resize(offset + kCommandHeaderSizeElements + arguments_size_elements);
   CommandHeader& header = *reinterpret_cast<CommandHeader*>(stream.data() + offset);

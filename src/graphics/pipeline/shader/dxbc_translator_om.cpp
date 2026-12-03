@@ -2062,16 +2062,25 @@ void DxbcShaderTranslator::CompletePixelShader_AlphaToMask(uint32_t zpd_coverage
   dxbc::Dest temp_x_dest(dxbc::Dest::R(temp, 0b0001));
   dxbc::Src temp_x_src(dxbc::Src::R(temp, dxbc::Src::kXXXX));
 
-  // Get the dithering threshold offset index for the pixel, Y - low bit of
-  // offset index, X - high bit, and extract the offset and convert it to
-  // floating-point. With resolution scaling, still using host pixels, to
-  // preserve the idea of dithering.
+  // Get the dithering threshold offset index of the guest pixel, (x & 1) |
+  // ((y & 1) << 1), its index in RB_COLORCONTROL's 2x2 quad (X - low bit, Y -
+  // high bit; the Vulkan translator's order: edge a48c9f87b), and extract the
+  // offset and convert it to floating-point. With resolution scaling, every
+  // host pixel of a guest pixel takes that pixel's offset (edge c34878339).
   // temp.x = alpha to coverage offset as float 0.0...3.0.
   in_position_used_ |= 0b0011;
   a_.OpFToU(dxbc::Dest::R(temp, 0b0011), dxbc::Src::V1D(in_reg_ps_position_));
-  a_.OpAnd(dxbc::Dest::R(temp, 0b0010), dxbc::Src::R(temp, dxbc::Src::kYYYY), dxbc::Src::LU(1));
-  a_.OpBFI(temp_x_dest, dxbc::Src::LU(1), dxbc::Src::LU(1), temp_x_src,
-           dxbc::Src::R(temp, dxbc::Src::kYYYY));
+  {
+    uint32_t resolution_scale_x = GetCurrentDrawResolutionScaleX();
+    uint32_t resolution_scale_y = GetCurrentDrawResolutionScaleY();
+    if (resolution_scale_x > 1 || resolution_scale_y > 1) {
+      a_.OpUDiv(dxbc::Dest::R(temp, 0b0011), dxbc::Dest::Null(), dxbc::Src::R(temp),
+                dxbc::Src::LU(resolution_scale_x, resolution_scale_y, 1, 1));
+    }
+  }
+  a_.OpAnd(temp_x_dest, temp_x_src, dxbc::Src::LU(1));
+  a_.OpBFI(temp_x_dest, dxbc::Src::LU(1), dxbc::Src::LU(1), dxbc::Src::R(temp, dxbc::Src::kYYYY),
+           temp_x_src);
   a_.OpIShL(temp_x_dest, temp_x_src, dxbc::Src::LU(1));
   a_.OpUBFE(temp_x_dest, dxbc::Src::LU(2), temp_x_src, alpha_to_mask_constant_src);
   a_.OpUToF(temp_x_dest, temp_x_src);
@@ -2090,14 +2099,15 @@ void DxbcShaderTranslator::CompletePixelShader_AlphaToMask(uint32_t zpd_coverage
     a_.OpIf(true,
             LoadSystemConstant(SystemConstants::Index::kSampleCountLog2,
                                offsetof(SystemConstants, sample_count_log2), dxbc::Src::kXXXX));
-    // 4x MSAA.
+    // 4x MSAA: the thresholds are 0.25, 0.5, 0.75 and 1.0 in sample order
+    // (edge a48c9f87b; were 0.75, 0.25, 0.5, 1.0).
     // Sample 0 must be checked first - CompletePixelShader_AlphaToMaskSample
     // initializes the result for sample index 0.
-    CompletePixelShader_AlphaToMaskSample(true, 0, 0.75f, temp_x_src, 1.0f / 16.0f, coverage_temp,
+    CompletePixelShader_AlphaToMaskSample(true, 0, 0.25f, temp_x_src, 1.0f / 16.0f, coverage_temp,
                                           coverage_temp_component, temp, 1);
-    CompletePixelShader_AlphaToMaskSample(false, 1, 0.25f, temp_x_src, 1.0f / 16.0f, coverage_temp,
+    CompletePixelShader_AlphaToMaskSample(false, 1, 0.5f, temp_x_src, 1.0f / 16.0f, coverage_temp,
                                           coverage_temp_component, temp, 1);
-    CompletePixelShader_AlphaToMaskSample(false, 2, 0.5f, temp_x_src, 1.0f / 16.0f, coverage_temp,
+    CompletePixelShader_AlphaToMaskSample(false, 2, 0.75f, temp_x_src, 1.0f / 16.0f, coverage_temp,
                                           coverage_temp_component, temp, 1);
     CompletePixelShader_AlphaToMaskSample(false, 3, 1.0f, temp_x_src, 1.0f / 16.0f, coverage_temp,
                                           coverage_temp_component, temp, 1);

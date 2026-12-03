@@ -29,6 +29,10 @@ void XMutant::Initialize(bool initial_owner) {
 
   mutant_ = rex::thread::Mutant::Create(initial_owner);
   assert_not_null(mutant_);
+  if (initial_owner) {
+    // NtCreateMutant, on the creating guest thread.
+    ownership_.Acquire(XThread::GetCurrentThread());
+  }
 }
 
 void XMutant::InitializeNative(void* native_ptr, X_DISPATCH_HEADER* header) {
@@ -38,15 +42,19 @@ void XMutant::InitializeNative(void* native_ptr, X_DISPATCH_HEADER* header) {
   assert_always();
 }
 
-X_STATUS XMutant::ReleaseMutant(uint32_t priority_increment, bool abandon, bool wait) {
-  // Call should succeed if we own the mutant, so go ahead and do this.
-  if (owning_thread_ == XThread::GetCurrentThread()) {
-    owning_thread_ = nullptr;
-  }
+X_STATUS XMutant::ReleaseMutant(uint32_t priority_increment, bool abandon, bool wait,
+                                int32_t* previous_count) {
+  // Counted down before the host release, while the mutex still orders it
+  // against the next owner's acquire. A thread that doesn't own the mutant
+  // changes nothing (and the host refuses its release).
+  int32_t count = ownership_.Release(XThread::GetCurrentThread());
 
   // TODO(benvanik): abandoning.
   assert_false(abandon);
   if (mutant_->Release()) {
+    if (previous_count) {
+      *previous_count = count;
+    }
     return X_STATUS_SUCCESS;
   } else {
     return X_STATUS_MUTANT_NOT_OWNED;
@@ -58,7 +66,8 @@ bool XMutant::Save(stream::ByteStream* stream) {
     return false;
   }
 
-  uint32_t owning_thread_handle = owning_thread_ ? owning_thread_->handle() : 0;
+  auto owning_thread = static_cast<const XThread*>(ownership_.owner());
+  uint32_t owning_thread_handle = owning_thread ? owning_thread->handle() : 0;
   stream->Write<uint32_t>(owning_thread_handle);
   REXSYS_DEBUG("XMutant {:08X} (owner: {:08X})", handle(), owning_thread_handle);
 
@@ -78,16 +87,17 @@ object_ref<XMutant> XMutant::Restore(KernelState* kernel_state, stream::ByteStre
 
   auto owning_thread_handle = stream->Read<uint32_t>();
   if (owning_thread_handle) {
-    mutant->owning_thread_ =
+    XThread* owning_thread =
         kernel_state->object_table()->LookupObject<XThread>(owning_thread_handle).get();
-    mutant->owning_thread_->AcquireMutantOnStartup(retain_object(mutant));
+    mutant->ownership_.Acquire(owning_thread);
+    owning_thread->AcquireMutantOnStartup(retain_object(mutant));
   }
 
   return object_ref<XMutant>(mutant);
 }
 
 void XMutant::WaitCallback() {
-  owning_thread_ = XThread::GetCurrentThread();
+  ownership_.Acquire(XThread::GetCurrentThread());
 }
 
 }  // namespace rex::system

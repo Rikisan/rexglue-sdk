@@ -698,6 +698,13 @@ void RenderTargets::Claim(RenderTarget& target, const Rect& rect, uint32_t overw
       REXGPU_WARN("native_drop_transfers \"{}\" is malformed; nothing is left out", drop_text);
     } else if (!filter->empty()) {
       REXGPU_INFO("native_drop_transfers \"{}\": {} rules", drop_text, filter->rules.size());
+      if (filter->CanDropDepthToColor16_16()) {
+        REXGPU_WARN(
+            "native_drop_transfers \"{}\" can leave out depth to k_16_16 colour transfers: Unreal "
+            "Engine 3 titles read depth that way for motion blur, so moving objects may smear "
+            "(gears-of-war-2 #26)",
+            drop_text);
+      }
     }
     drop_transfers_ = filter ? std::move(*filter) : TransferFilter{};
   }

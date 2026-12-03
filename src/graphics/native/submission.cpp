@@ -9,6 +9,7 @@
  */
 
 #include <rex/graphics/native/submission.h>
+#include <rex/graphics/native/submission_jobs.h>
 
 #include <algorithm>
 #include <optional>
@@ -642,10 +643,7 @@ bool Submitter::Submit() {
     Job job;
     {
       std::lock_guard<std::mutex> lock(submission_mutex_);
-      if (!submission_free_jobs_.empty()) {
-        job = std::move(submission_free_jobs_.back());
-        submission_free_jobs_.pop_back();
-      }
+      job = TakeSubmissionJob(submission_free_jobs_);
     }
     job.submission = submission;
     job.command_buffer = buffer;
@@ -723,7 +721,9 @@ void Submitter::SubmissionThread() {
       {
         std::lock_guard<std::mutex> lock(submission_mutex_);
         callbacks_done_.fetch_add(1, std::memory_order_release);
-        submission_free_jobs_.push_back(std::move(job));
+        // Made fresh by QueueAfterSubmissions, without streams: dropped, not
+        // pooled (submission_jobs.h).
+        RecycleSubmissionJob(submission_free_jobs_, std::move(job));
       }
       submission_done_cond_.notify_all();
       continue;
@@ -762,7 +762,7 @@ void Submitter::SubmissionThread() {
     {
       std::lock_guard<std::mutex> lock(submission_mutex_);
       submission_submitted_.store(job.submission, std::memory_order_release);
-      submission_free_jobs_.push_back(std::move(job));
+      RecycleSubmissionJob(submission_free_jobs_, std::move(job));
     }
     submission_done_cond_.notify_all();
   }

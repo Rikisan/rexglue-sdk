@@ -269,12 +269,12 @@ const NativeTextureCache::HostFormatPair NativeTextureCache::kBestHostFormats[64
     // Red and blue swapped in the load shader for simplicity.
     {{kLoadShaderIndexR5G6B5ToB5G6R5, VK_FORMAT_R5G6B5_UNORM_PACK16},
      {kLoadShaderIndexUnknown},
-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR},
     // k_6_5_5
     // On the host, green bits in blue, blue bits in green.
     {{kLoadShaderIndexR5G5B6ToB5G6R5WithRBGASwizzle, VK_FORMAT_R5G6B5_UNORM_PACK16},
      {kLoadShaderIndexUnknown},
-     XE_GPU_MAKE_TEXTURE_SWIZZLE(R, B, G, G)},
+     XE_GPU_MAKE_TEXTURE_SWIZZLE(R, B, G, R)},
     // k_8_8_8_8
     {{kLoadShaderIndex32bpb, VK_FORMAT_R8G8B8A8_UNORM},
      {kLoadShaderIndex32bpb, VK_FORMAT_R8G8B8A8_SNORM},
@@ -298,7 +298,7 @@ const NativeTextureCache::HostFormatPair NativeTextureCache::kBestHostFormats[64
     // k_8_8
     {{kLoadShaderIndex16bpb, VK_FORMAT_R8G8_UNORM},
      {kLoadShaderIndex16bpb, VK_FORMAT_R8G8_SNORM},
-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
+     xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG,
      true},
     // k_Cr_Y1_Cb_Y0_REP
     // VK_FORMAT_G8B8G8R8_422_UNORM (added in
@@ -307,7 +307,7 @@ const NativeTextureCache::HostFormatPair NativeTextureCache::kBestHostFormats[64
     // Signed variant is unsupported on D3D12.
     {{kLoadShaderIndex32bpb, VK_FORMAT_G8B8G8R8_422_UNORM, true},
      {kLoadShaderIndexUnknown},
-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR},
     // k_Y1_Cr_Y0_Cb_REP
     // VK_FORMAT_B8G8R8G8_422_UNORM (added in
     // VK_KHR_sampler_ycbcr_conversion and promoted to Vulkan 1.1) is
@@ -315,7 +315,7 @@ const NativeTextureCache::HostFormatPair NativeTextureCache::kBestHostFormats[64
     // Signed variant is unsupported on D3D12.
     {{kLoadShaderIndex32bpb, VK_FORMAT_B8G8R8G8_422_UNORM, true},
      {kLoadShaderIndexUnknown},
-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR},
     // k_16_16_EDRAM
     // Not usable as a texture, also has -32...32 range.
     {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
@@ -334,13 +334,13 @@ const NativeTextureCache::HostFormatPair NativeTextureCache::kBestHostFormats[64
     // formats are not linearly filterable.
     {{kLoadShaderIndexR11G11B10ToRGBA16, VK_FORMAT_R16G16B16A16_UNORM},
      {kLoadShaderIndexR11G11B10ToRGBA16SNorm, VK_FORMAT_R16G16B16A16_SNORM},
-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR},
     // k_11_11_10
     // Runtime fallback to float16 may be enabled if normalized RGBA16 host
     // formats are not linearly filterable.
     {{kLoadShaderIndexR10G11B11ToRGBA16, VK_FORMAT_R16G16B16A16_UNORM},
      {kLoadShaderIndexR10G11B11ToRGBA16SNorm, VK_FORMAT_R16G16B16A16_SNORM},
-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR},
     // k_DXT1
     // VK_FORMAT_BC1_RGBA_UNORM_BLOCK is optional.
     {{kLoadShaderIndex64bpb, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, true},
@@ -383,7 +383,7 @@ const NativeTextureCache::HostFormatPair NativeTextureCache::kBestHostFormats[64
     // VK_FORMAT_R16G16_UNORM and VK_FORMAT_R16G16_SNORM are optional.
     {{kLoadShaderIndex32bpb, VK_FORMAT_R16G16_UNORM},
      {kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SNORM},
-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
+     xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG,
      true},
     // k_16_16_16_16
     // VK_FORMAT_R16G16B16A16_UNORM and VK_FORMAT_R16G16B16A16_SNORM are
@@ -400,7 +400,7 @@ const NativeTextureCache::HostFormatPair NativeTextureCache::kBestHostFormats[64
     // k_16_16_EXPAND
     {{kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SFLOAT},
      {kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SFLOAT},
-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
+     xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG,
      true},
     // k_16_16_16_16_EXPAND
     {{kLoadShaderIndex64bpb, VK_FORMAT_R16G16B16A16_SFLOAT},
@@ -415,7 +415,7 @@ const NativeTextureCache::HostFormatPair NativeTextureCache::kBestHostFormats[64
     // k_16_16_FLOAT
     {{kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SFLOAT},
      {kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SFLOAT},
-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
+     xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG,
      true},
     // k_16_16_16_16_FLOAT
     {{kLoadShaderIndex64bpb, VK_FORMAT_R16G16B16A16_SFLOAT},
@@ -425,7 +425,7 @@ const NativeTextureCache::HostFormatPair NativeTextureCache::kBestHostFormats[64
     // k_32
     {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
     // k_32_32
-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG},
     // k_32_32_32_32
     {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
     // k_32_FLOAT
@@ -436,7 +436,7 @@ const NativeTextureCache::HostFormatPair NativeTextureCache::kBestHostFormats[64
     // k_32_32_FLOAT
     {{kLoadShaderIndex64bpb, VK_FORMAT_R32G32_SFLOAT},
      {kLoadShaderIndex64bpb, VK_FORMAT_R32G32_SFLOAT},
-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
+     xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG,
      true},
     // k_32_32_32_32_FLOAT
     {{kLoadShaderIndex128bpb, VK_FORMAT_R32G32B32A32_SFLOAT},
@@ -446,28 +446,28 @@ const NativeTextureCache::HostFormatPair NativeTextureCache::kBestHostFormats[64
     // k_32_AS_8
     {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
     // k_32_AS_8_8
-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG},
     // k_16_MPEG
     {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
     // k_16_16_MPEG
-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG},
     // k_8_INTERLACED
     {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
     // k_32_AS_8_INTERLACED
     {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
     // k_32_AS_8_8_INTERLACED
-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG},
     // k_16_INTERLACED
     {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
     // k_16_MPEG_INTERLACED
     {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
     // k_16_16_MPEG_INTERLACED
-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG},
     // k_DXN
     // VK_FORMAT_BC5_UNORM_BLOCK is optional.
     {{kLoadShaderIndex128bpb, VK_FORMAT_BC5_UNORM_BLOCK, true},
      {kLoadShaderIndexUnknown},
-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+     xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG},
     // k_8_8_8_8_AS_16_16_16_16
     {{kLoadShaderIndex32bpb, VK_FORMAT_R8G8B8A8_UNORM},
      {kLoadShaderIndex32bpb, VK_FORMAT_R8G8B8A8_SNORM},
@@ -498,13 +498,13 @@ const NativeTextureCache::HostFormatPair NativeTextureCache::kBestHostFormats[64
     // formats are not linearly filterable.
     {{kLoadShaderIndexR11G11B10ToRGBA16, VK_FORMAT_R16G16B16A16_UNORM},
      {kLoadShaderIndexR11G11B10ToRGBA16SNorm, VK_FORMAT_R16G16B16A16_SNORM},
-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR},
     // k_11_11_10_AS_16_16_16_16
     // Runtime fallback to float16 may be enabled if normalized RGBA16 host
     // formats are not linearly filterable.
     {{kLoadShaderIndexR10G11B11ToRGBA16, VK_FORMAT_R16G16B16A16_UNORM},
      {kLoadShaderIndexR10G11B11ToRGBA16SNorm, VK_FORMAT_R16G16B16A16_SNORM},
-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR},
     // k_32_32_32_FLOAT
     {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
     // k_DXT3A
@@ -519,7 +519,7 @@ const NativeTextureCache::HostFormatPair NativeTextureCache::kBestHostFormats[64
     // k_CTX1
     {{kLoadShaderIndexCTX1, VK_FORMAT_R8G8_UNORM},
      {kLoadShaderIndexUnknown},
-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+     xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG},
     // k_DXT3A_AS_1_1_1_1
     {{kLoadShaderIndexDXT3AAs1111ToARGB4, VK_FORMAT_B4G4R4A4_UNORM_PACK16},
      {kLoadShaderIndexUnknown},
@@ -538,13 +538,13 @@ const NativeTextureCache::HostFormatPair NativeTextureCache::kBestHostFormats[64
 const NativeTextureCache::HostFormatPair NativeTextureCache::kHostFormatGBGRUnaligned = {
     {kLoadShaderIndexGBGR8ToRGB8, VK_FORMAT_R8G8B8A8_UNORM, false, true},
     {kLoadShaderIndexUnknown},
-    xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB,
+    xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR,
     false};
 
 const NativeTextureCache::HostFormatPair NativeTextureCache::kHostFormatBGRGUnaligned = {
     {kLoadShaderIndexBGRG8ToRGB8, VK_FORMAT_R8G8B8A8_UNORM, false, true},
     {kLoadShaderIndexUnknown},
-    xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB,
+    xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR,
     false};
 
 // Keep BC unaligned fallback mapping compatible with the D3D12 texture cache
@@ -570,7 +570,7 @@ const NativeTextureCache::HostFormatPair NativeTextureCache::kHostFormatDXT4_5Un
 const NativeTextureCache::HostFormatPair NativeTextureCache::kHostFormatDXNUnaligned = {
     {kLoadShaderIndexDXNToRG8, VK_FORMAT_R8G8_UNORM, false, true},
     {kLoadShaderIndexUnknown},
-    xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
+    xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG,
     false};
 
 const NativeTextureCache::HostFormatPair NativeTextureCache::kHostFormatDXT5AUnaligned = {

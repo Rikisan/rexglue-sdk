@@ -241,6 +241,32 @@ void DxbcShaderTranslator::ProcessVectorAluOperation(
       dxbc::Dest sc_dest(dxbc::Dest::R(system_temp_result_, 0b0010));
       dxbc::Dest ma_dest(dxbc::Dest::R(system_temp_result_, 0b0100));
       dxbc::Dest id_dest(dxbc::Dest::R(system_temp_result_, 0b1000));
+      // 2 * the major axis, doubled like mul: a zero gives +0, an overflow the
+      // largest finite value of its sign and a NaN keeps its bits (edge
+      // 8adec000a, as ShaderInterpreter::CubeMajorAxisTimes2). The comparisons
+      // flush denormals, as mul does.
+      auto major_axis_times_2 = [&](const dxbc::Src& axis) {
+        dxbc::Src ma_src(dxbc::Src::R(system_temp_result_, dxbc::Src::kZZZZ));
+        a_.OpMul(ma_dest, dxbc::Src::LF(2.0f), axis);
+        uint32_t ma_temp = PushSystemTemp();
+        dxbc::Dest clamped_dest(dxbc::Dest::R(ma_temp, 0b0001));
+        dxbc::Src clamped_src(dxbc::Src::R(ma_temp, dxbc::Src::kXXXX));
+        dxbc::Dest test_dest(dxbc::Dest::R(ma_temp, 0b0010));
+        dxbc::Src test_src(dxbc::Src::R(ma_temp, dxbc::Src::kYYYY));
+        // A finite axis: the product clamped to the finite range.
+        a_.OpMax(clamped_dest, ma_src, dxbc::Src::LF(-FLT_MAX));
+        a_.OpMin(clamped_dest, clamped_src, dxbc::Src::LF(FLT_MAX));
+        a_.OpLT(test_dest, axis.Abs(), dxbc::Src::LF(INFINITY));
+        a_.OpMovC(ma_dest, test_src, clamped_src, ma_src);
+        // A zero: +0.
+        a_.OpEq(test_dest, axis, dxbc::Src::LF(0.0f));
+        a_.OpMovC(ma_dest, test_src, dxbc::Src::LF(0.0f), ma_src);
+        // A NaN: the axis itself.
+        a_.OpNE(test_dest, axis, axis);
+        a_.OpMovC(ma_dest, test_src, axis, ma_src);
+        // Release ma_temp.
+        PopSystemTemp();
+      };
       a_.OpIf(true, dxbc::Src::R(system_temp_result_, dxbc::Src::kXXXX));
       {
         // Z is the major axis.
@@ -258,7 +284,7 @@ void DxbcShaderTranslator::ProcessVectorAluOperation(
                     -cube_x_src, cube_x_src);
         }
         if (used_result_components & 0b0100) {
-          a_.OpMul(ma_dest, dxbc::Src::LF(2.0f), cube_z_src);
+          major_axis_times_2(cube_z_src);
         }
         if (used_result_components & 0b1000) {
           a_.OpMovC(id_dest, dxbc::Src::R(system_temp_result_).Select(ma_neg_component),
@@ -286,7 +312,7 @@ void DxbcShaderTranslator::ProcessVectorAluOperation(
             a_.OpMov(sc_dest, cube_x_src);
           }
           if (used_result_components & 0b0100) {
-            a_.OpMul(ma_dest, dxbc::Src::LF(2.0f), cube_y_src);
+            major_axis_times_2(cube_y_src);
           }
           if (used_result_components & 0b1000) {
             a_.OpMovC(id_dest, dxbc::Src::R(system_temp_result_).Select(ma_neg_component),
@@ -310,7 +336,7 @@ void DxbcShaderTranslator::ProcessVectorAluOperation(
                       cube_z_src, -cube_z_src);
           }
           if (used_result_components & 0b0100) {
-            a_.OpMul(ma_dest, dxbc::Src::LF(2.0f), cube_x_src);
+            major_axis_times_2(cube_x_src);
           }
           if (used_result_components & 0b1000) {
             a_.OpAnd(id_dest, dxbc::Src::R(system_temp_result_).Select(ma_neg_component),
@@ -324,36 +350,24 @@ void DxbcShaderTranslator::ProcessVectorAluOperation(
 
     case AluVectorOpcode::kMax4: {
       result_swizzle = dxbc::Src::kXXXX;
-      // Find max of all different components of the first operand.
-      // FIXME(Triang3l): Not caring about NaN because no info about the
-      // correct order, just using SM4 max here, which replaces them with the
-      // non-NaN component (however, there's one nice thing about it is that it
-      // may be compiled into max3 + max on GCN).
-      uint32_t remaining_components = 0;
-      for (uint32_t i = 0; i < 4; ++i) {
-        remaining_components |= 1 << ((operands[0].swizzle_ >> (i * 2)) & 3);
+      // Starting from W, each of Z, Y and X in turn replaces the maximum if
+      // it's greater than or equal to it (ge is ordered: a NaN lane never
+      // does). A NaN in W is the result, NaNs in the other lanes are skipped
+      // and the lowest of equal lanes (such as -0 and +0) wins. Lanes
+      // repeating a component are still compared, since one may replace an
+      // equal value of another component between them (edge cc7d8c583, as
+      // ShaderInterpreter::Max4).
+      dxbc::Dest max_dest(dxbc::Dest::R(system_temp_result_, 0b0001));
+      dxbc::Src max_src(dxbc::Src::R(system_temp_result_, dxbc::Src::kXXXX));
+      uint32_t ge_temp = PushSystemTemp();
+      a_.OpMov(max_dest, operands[0].SelectFromSwizzled(3));
+      for (uint32_t i = 3; i-- > 0;) {
+        a_.OpGE(dxbc::Dest::R(ge_temp, 0b0001), operands[0].SelectFromSwizzled(i), max_src);
+        a_.OpMovC(max_dest, dxbc::Src::R(ge_temp, dxbc::Src::kXXXX),
+                  operands[0].SelectFromSwizzled(i), max_src);
       }
-      uint32_t unique_component_0;
-      rex::bit_scan_forward(remaining_components, &unique_component_0);
-      remaining_components &= ~uint32_t(1 << unique_component_0);
-      if (remaining_components) {
-        uint32_t unique_component_1;
-        rex::bit_scan_forward(remaining_components, &unique_component_1);
-        remaining_components &= ~uint32_t(1 << unique_component_1);
-        a_.OpMax(dxbc::Dest::R(system_temp_result_, 0b0001), operands[0].Select(unique_component_0),
-                 operands[0].Select(unique_component_1));
-        while (remaining_components) {
-          uint32_t unique_component;
-          rex::bit_scan_forward(remaining_components, &unique_component);
-          remaining_components &= ~uint32_t(1 << unique_component);
-          a_.OpMax(dxbc::Dest::R(system_temp_result_, 0b0001),
-                   dxbc::Src::R(system_temp_result_, dxbc::Src::kXXXX),
-                   operands[0].Select(unique_component));
-        }
-      } else {
-        a_.OpMov(dxbc::Dest::R(system_temp_result_, 0b0001),
-                 operands[0].Select(unique_component_0));
-      }
+      // Release ge_temp.
+      PopSystemTemp();
     } break;
 
     case AluVectorOpcode::kSetpEqPush:
@@ -686,21 +700,11 @@ void DxbcShaderTranslator::ProcessScalarAluOperation(
     case AluScalarOpcode::kMulsPrev2: {
       uint32_t test_temp = PushSystemTemp();
       if (instr.scalar_opcode == AluScalarOpcode::kMulsPrev2) {
-        // Check if need to select the src0.a * ps case.
-        // ps != -FLT_MAX.
-        a_.OpNE(dxbc::Dest::R(test_temp, 0b0001), ps_src, dxbc::Src::LF(-FLT_MAX));
-        // isfinite(ps), or |ps| <= FLT_MAX, or -|ps| >= -FLT_MAX, since
-        // -FLT_MAX is already loaded to an SGPR, this is also false if it's
-        // NaN.
-        a_.OpGE(dxbc::Dest::R(test_temp, 0b0010), -ps_src.Abs(), dxbc::Src::LF(-FLT_MAX));
-        a_.OpAnd(dxbc::Dest::R(test_temp, 0b0001), dxbc::Src::R(test_temp, dxbc::Src::kXXXX),
-                 dxbc::Src::R(test_temp, dxbc::Src::kYYYY));
-        // isfinite(src0.b).
-        a_.OpGE(dxbc::Dest::R(test_temp, 0b0010), -operand_0_b.Abs(), dxbc::Src::LF(-FLT_MAX));
-        a_.OpAnd(dxbc::Dest::R(test_temp, 0b0001), dxbc::Src::R(test_temp, dxbc::Src::kXXXX),
-                 dxbc::Src::R(test_temp, dxbc::Src::kYYYY));
-        // src0.b > 0 (need !(src0.b <= 0), but src0.b has already been checked
-        // for NaN).
+        // Check if need to select the src0.a * ps case: ps > -FLT_MAX and
+        // src0.b > 0 (edge 8adec000a). The compares are ordered: a NaN or -Inf
+        // ps or a NaN src0.b fails, and a +Inf one passes (before, any
+        // infinity failed).
+        a_.OpLT(dxbc::Dest::R(test_temp, 0b0001), dxbc::Src::LF(-FLT_MAX), ps_src);
         a_.OpLT(dxbc::Dest::R(test_temp, 0b0010), dxbc::Src::LF(0.0f), operand_0_b);
         a_.OpAnd(dxbc::Dest::R(test_temp, 0b0001), dxbc::Src::R(test_temp, dxbc::Src::kXXXX),
                  dxbc::Src::R(test_temp, dxbc::Src::kYYYY));

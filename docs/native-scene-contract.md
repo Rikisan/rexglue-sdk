@@ -25,7 +25,7 @@ Reference producer: PerfectDarkZeroRecomp `src/render/engine/scene_probe.cpp`.
 | `kSceneEnd` | scene color/depth final, before post | retain + compute; jitter stops |
 | `kPostEnd` | before the HUD; the bound target is the frame without the HUD | debug view output; frame generation's hudless snapshot |
 | `kFrameEnd` | before Swap | reports; arm next frame's jitter |
-| `kLockedVolume` (4) | after `kView`, before `kSceneEnd`; up to 4 | view-space box (`locked_box` min/max) moving with the camera: a third-person character the camera follows; its pixels get zero motion |
+| `kLockedVolume` (4) | after `kView`, before `kSceneEnd`; up to 4 | view-space box (`locked_box` min/max) moving with the camera: a third-person character the camera follows; its pixels get zero motion, or their object's own motion where it is known (`native_scene_object_motion_depth_band`) |
 
 A producer may annotate several draws of a frame (Fuse: the 1st, 8th and 32nd camera draw), so a draw the
 backend skipped (`view-last-draw`, e.g. its pipeline still building) costs no view. Without `camera_register`
@@ -113,7 +113,11 @@ else its first used ones, which may include camera-dependent matrices that swap 
 turns), drawn again
 from the stored positions with the previous ones (`ObjectMotion`), and where it is the visible surface (its depth at
 the retained depth's sample 0) gives the previous uv and depth; elsewhere camera motion. Camera-locked classes keep
-zero motion. Report: `frame-consumer.json` `object_motion` (`matched_draws`, `budget_skips`, `peak_vertices`).
+zero motion, unless their own object motion is known: with `native_scene_object_motion_depth_band` (default on) a
+draw squeezed into a narrow viewport depth band (range under 0.01: a first-person view model) is kept also with
+shader depth, matched without its index and vertex buffer addresses (rebuilt per frame), and, with shader depth,
+taken as the visible surface wherever the retained depth is inside its band; camera-locked pixels then take that
+motion (the weapon's sway) instead of zero (`object_motion_policy.h`). Report: `frame-consumer.json` `object_motion` (`matched_draws`, `budget_skips`, `peak_vertices`).
 An extent-only reset (letterbox bars moving) keeps camera/object motion and frame generation history
 (`extent_continues`); temporal upscalers still start anew. Scene images only grow (a smaller view uses their corner),
 so viewport steps cost no GPU wait; the scene pass fills them to the largest view so far (`extent_guest_*`, the view's
@@ -402,7 +406,7 @@ restart.
 
 ## Limits
 
-One main view (`view_id` 0). Object motion: depth-writing triangle draws only (no particles, translucency, memexport geometry); a draw drawn several times per frame is matched by its constants.
+One main view (`view_id` 0). Object motion: depth-writing triangle draws only (no particles, translucency, memexport geometry; shader depth only in a depth band); a draw drawn several times per frame is matched by its constants; overlapping depth band draws with shader depth keep the later one's motion.
 Scene scale 1x only (other ratios need scaled-texture sampling across scales). Surfaces aliased
 by the scene and other passes before `kSceneEnd` render at 1x. Frame generation: no UI resource
 (hudless only). DLSS: no Ray Reconstruction or multi-frame generation.

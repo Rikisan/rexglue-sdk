@@ -18,6 +18,7 @@
 #include <bit>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
@@ -1044,35 +1045,68 @@ inline double fp_madd_result(double r, double a, double b, double c, bool negate
 }
 
 //=============================================================================
-// Single-precision denormal operand quirk
+// Single-precision operands outside the single range, NaN results
 //=============================================================================
-// The Xenon FPU's single-precision arithmetic treats a denormalized double
-// operand specially (xenia-edge 28f38affe, 8b19ee756, from its tests made on
-// hardware): fadds, fsubs, fmuls and the single multiply-adds answer with the
-// default QNaN; fdivs and fsqrts keep the double result, not rounded to
-// single. A NaN or infinite operand takes precedence over the quirk.
+// The Xenon FPU's single-precision arithmetic treats a finite nonzero double
+// operand outside the single range (below 2^-149, every double denormal
+// included, or from 2^128 up) specially (xenia-edge 28f38affe, 8b19ee756,
+// 84aa0ddb4, from its tests made on hardware): fadds, fsubs, fmuls and the
+// single multiply-adds answer with the default QNaN and raise nothing; fdivs
+// and fsqrts keep the double result, not rounded to single. Operands from
+// 2^-149 to just under 2^128 round as usual, even when the result overflows.
+// A NaN or infinite operand takes precedence over the quirk.
 
-// Whether every operand is finite and at least one is denormal (a zero isn't:
-// subtracting one wraps its magnitude to the top).
-// One test of each operand on the way in (the compiler packs them into one
-// SSE compare), and the finiteness of all only when one is denormal: the hot
-// path of a two-operand check is 9 instructions instead of 14 (x86-64-v2).
-// Moving the slow half out of line costs more (spills around the call).
-template <typename... Operands>
-inline bool fp_single_denormal_operand(Operands... operands) {
+// Whether every operand is finite and at least one is nonzero and outside the
+// single range (a zero isn't: subtracting one wraps its magnitude to the top).
+// Only the first kChecked operands are tested for the range: the code
+// generator puts last the ones it knows are inside it, or zero, infinite or
+// NaN (loaded with lfs, rounded by frsp or a single-precision arithmetic;
+// xenia-edge bb8bd54d1), and leaves the call out when it knows them all.
+// Every operand is tested for the infinities and NaNs that take precedence.
+// Two tests of each checked operand on the way in (the compiler packs them
+// into SSE compares), and the finiteness of all only when one is outside:
+// infinities and NaNs pass the second test and are sorted out there. Moving
+// the slow half out of line costs more (spills around the call).
+template <size_t kChecked = SIZE_MAX, typename... Operands>
+inline bool fp_single_out_of_range_operand(Operands... operands) {
   constexpr uint64_t kMagnitude = 0x7FFFFFFFFFFFFFFFull;
-  bool any_denormal = false;
-  for (double x : {double(operands)...}) {
-    any_denormal |= (std::bit_cast<uint64_t>(x) & kMagnitude) - 1 < 0x000FFFFFFFFFFFFFull;
+  constexpr uint64_t kSingleSmallest = 0x36A0000000000000ull;  // 2^-149
+  constexpr uint64_t kSingleLimit = 0x47F0000000000000ull;     // 2^128
+  const double values[] = {double(operands)...};
+  constexpr size_t kCount = kChecked < sizeof...(Operands) ? kChecked : sizeof...(Operands);
+  bool any_outside = false;
+  for (size_t i = 0; i < kCount; ++i) {
+    const uint64_t magnitude = std::bit_cast<uint64_t>(values[i]) & kMagnitude;
+    any_outside |= (magnitude - 1 < kSingleSmallest - 1) | (magnitude >= kSingleLimit);
   }
-  if (!any_denormal) [[likely]] {
+  if (!any_outside) [[likely]] {
     return false;
   }
   bool all_finite = true;
-  for (double x : {double(operands)...}) {
+  for (double x : values) {
     all_finite &= (std::bit_cast<uint64_t>(x) & kMagnitude) < 0x7FF0000000000000ull;
   }
   return all_finite;
+}
+
+// The result `r` of a single-precision arithmetic on `operands`, in A, B
+// order: rounded to single, except a NaN, which keeps its whole double payload
+// (xenia-edge 3a77e3384, its tests made on hardware; only frsp rounds a NaN).
+// The NaN test of fp_nan_result is the only one.
+template <typename... Operands>
+inline double fp_single_result(double r, Operands... operands) {
+  if (!std::isnan(r)) [[likely]] {
+    return double(float(r));
+  }
+  return fp_nan_result(r, operands...);
+}
+
+// fp_madd_result of a single multiply-add, rounded like fp_single_result.
+inline double fp_single_madd_result(double r, double a, double b, double c, bool negate) {
+  if (!std::isnan(r)) [[likely]] {
+    return double(float(negate ? -r : r));
+  }
+  return fp_madd_result(r, a, b, c, negate);
 }
 
 //=============================================================================

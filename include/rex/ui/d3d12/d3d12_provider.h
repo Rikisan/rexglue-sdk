@@ -92,6 +92,10 @@ class D3D12Provider : public GraphicsProvider {
   bool IsPSSpecifiedStencilReferenceSupported() const {
     return ps_specified_stencil_reference_supported_;
   }
+  // D3D12_OPTIONS14: OMSetFrontAndBackStencilRef (ID3D12GraphicsCommandList8).
+  bool IsIndependentFrontAndBackStencilRefMaskSupported() const {
+    return independent_front_and_back_stencil_ref_mask_supported_;
+  }
   bool AreRasterizerOrderedViewsSupported() const { return rasterizer_ordered_views_supported_; }
   bool IsAlphaBlendFactorSupported() const { return alpha_blend_factor_supported_; }
   D3D12_RESOURCE_BINDING_TIER GetResourceBindingTier() const { return resource_binding_tier_; }
@@ -178,6 +182,7 @@ class D3D12Provider : public GraphicsProvider {
   bool ps_specified_stencil_reference_supported_;
   bool rasterizer_ordered_views_supported_;
   bool alpha_blend_factor_supported_;
+  bool independent_front_and_back_stencil_ref_mask_supported_ = false;
   bool unaligned_block_textures_supported_;
 };
 
