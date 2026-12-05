@@ -174,3 +174,18 @@ replay saves what reached the presenter.
 For this the renderer must implement `TracePlaybackWroteMemory` and present in `IssueSwap`.
 The EDRAM snapshot of a trace is restored only by renderers that override
 `RestoreEdramSnapshot`; frames that read render targets of an earlier frame need it.
+
+## Profiling the native renderer
+
+Where a frame's graphics card time goes, by kind of work and by the game's passes, and how to
+open the frame in RenderDoc or Nsight Graphics with the passes labelled:
+[Profiling the native renderer's GPU work](native-gpu-profiling.md). EDRAM transfers and
+resolves by source, destination and rectangle: [Native GPU operation diagnostics](native-gpu-operations.md).
+An experimental way to let the texture cache sample a resolve's own image instead of a second
+copy: [Native resolve image sharing](native-resolve-image-sharing.md).
+
+## Host draw producers
+
+A title that rebuilds its own Direct3D draw path on the host can hand the command processor
+ordered register writes and one draw as a single packet, validated before any of it is applied:
+[Ordered register/draw producer contract](register-draw.md).

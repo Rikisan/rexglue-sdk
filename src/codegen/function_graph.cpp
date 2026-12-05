@@ -530,6 +530,13 @@ std::string FunctionNode::emitCpp(const EmitContext& ctx) const {
   // Function signature with weak/alias pattern
   emit_println(out, "DEFINE_REX_FUNC({}) {{", name);
   emit_println(out, "\tREX_FUNC_PROLOGUE();");
+  // host_vector_math_functions: the runtime flag read once per call, passed to
+  // the vector float helpers (builders/vector.cpp).
+  if (ctx.config.hostVectorMathFunctions.contains(base())) {
+    emit_println(out,
+                 "\t[[maybe_unused]] const bool vhost = "
+                 "rex::ppc::vec_estimate_host.load(std::memory_order_relaxed);");
+  }
 
   // --- Lock-free reservation sections: found before emission, since a
   // section's closing mtmsrd must know how it was opened ---

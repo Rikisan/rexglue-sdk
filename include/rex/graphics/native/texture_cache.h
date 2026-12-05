@@ -18,8 +18,10 @@
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
+#include <vector>
 
 #include <rex/graphics/native/command_recorder.h>
+#include <rex/graphics/native/resolve_image_sharing.h>
 #include <rex/assert.h>
 #include <rex/graphics/pipeline/shader/spirv.h>
 #include <rex/graphics/pipeline/texture/cache.h>
@@ -31,6 +33,7 @@ namespace rex::graphics::native {
 
 class NativeSharedMemory;
 class Submitter;
+struct ResolvedTexture;
 
 // The Vulkan source of a component of a Xenos host swizzle (3 bits per
 // component); IDENTITY where it's the component itself, as the portability
@@ -112,6 +115,8 @@ class NativeTextureCache final : public TextureCache {
   // Loads the used textures and moves them to the sampled layout (outside the
   // render pass).
   void RequestTextures(uint32_t used_texture_mask) override;
+  // Advances the frame that retired views wait for (native_share_resolve_images).
+  void BeginFrame() override;
   void RequestTexturesWithDeferredLoads(uint32_t used_texture_mask, uint32_t deferred_load_mask);
   bool IsDeferredLoadCandidate(uint32_t fetch_constant_index) const;
   uint64_t DeferredLoadGuestBytes(uint32_t fetch_constant_index) const;
@@ -171,6 +176,7 @@ class NativeTextureCache final : public TextureCache {
   };
   enum class ResolveCopy : uint32_t {
     kCopied,
+    kShared,
     // No texture is made for the destination (usually not sampled yet).
     kNoTexture,
     // A replacement, with mips, or a format the load converts (not the
@@ -184,6 +190,15 @@ class NativeTextureCache final : public TextureCache {
     kCount,
   };
   bool HasResolveDestinationTexture(const ResolveDestination& destination);
+  bool resolve_image_sharing_enabled() const { return share_resolve_images_; }
+  bool ShareResolveImage(const ResolveDestination& destination,
+                         const std::shared_ptr<ResolvedTexture>& image);
+  struct ResolveSharingStats {
+    uint64_t candidates = 0, shared = 0, fallback = 0, detached = 0, replaced = 0, sampled = 0;
+    uint64_t live = 0;
+    uint64_t guards[uint32_t(ResolveSharingGuard::kCount)] = {};
+  };
+  ResolveSharingStats TakeResolveSharingStats();
   // The host format unsigned textures of `format` are kept in on this device
   // (after the fallbacks for formats it can't filter).
   VkFormat GetUnsignedHostFormat(xenos::TextureFormat format) const {
@@ -262,8 +277,14 @@ class NativeTextureCache final : public TextureCache {
     uint64_t resident_load_submission = UINT64_MAX;
     uint32_t resident_loaded_parts = 0;
     WatchStats resident_watch_snapshot;
-    VkImage image() const { return image_; }
-    Usage usage() const { return usage_; }
+    VkImage image() const { return resolve_image_ ? ResolveImageHandle() : image_; }
+    Usage usage() const { return resolve_image_ ? ResolveImageUsage() : usage_; }
+    bool has_resolve_image() const { return bool(resolve_image_); }
+    const std::shared_ptr<ResolvedTexture>& resolve_image() const { return resolve_image_; }
+    void DropResolveImage(bool rebind = true);
+    void SetResolveImage(const std::shared_ptr<ResolvedTexture>& image);
+    void InvalidateViews();
+    void CollectRetiredViews(bool all = false);
     void set_usage(Usage usage) { usage_ = usage; }
     // The image has red and blue the other way than the guest memory
     // (CopyResolveIntoTexture of a resolve that swaps them): its views swap
@@ -285,13 +306,31 @@ class NativeTextureCache final : public TextureCache {
 
    private:
     VkImageView GetViewUncached(bool is_signed, uint32_t host_swizzle, bool is_array);
+    VkImage ResolveImageHandle() const;
+    Usage ResolveImageUsage() const;
 
     VkImage image_;
+    std::shared_ptr<ResolvedTexture> resolve_image_;
     VmaAllocation allocation_;
     Usage usage_ = Usage::kUndefined;
     bool red_blue_swapped_ = false;
     // By 2D (not an array) << 13 | signed (separate view) << 12 | host swizzle.
     std::unordered_map<uint32_t, VkImageView> views_;
+    // Views replaced while sharing a resolve image. The draws' descriptor
+    // sets of a frame are found by view handle (Bindings::GetTextureSet), so
+    // a view is destroyed only after the frame it was retired in has ended
+    // (frame_ended, then the submission current at that point completed),
+    // never mid-frame, where a new view could get the same handle.
+    struct RetiredViews {
+      uint64_t submission = 0;
+      uint64_t frame = 0;
+      bool frame_ended = false;
+      std::unordered_map<uint32_t, VkImageView> views;
+      std::shared_ptr<ResolvedTexture> image;
+    };
+    std::vector<RetiredViews> retired_views_;
+    // In the cache's textures_with_retired_views_.
+    bool retired_listed_ = false;
     // The last GetView's arguments (signed << 13 | array << 12 | host swizzle)
     // and view: the draws ask for the same one again and again (a scaled render
     // texture lookup for each 2D binding).
@@ -338,6 +377,7 @@ class NativeTextureCache final : public TextureCache {
   // The texture made for a resolve's destination (HasResolveDestinationTexture),
   // or nullptr.
   Texture* FindResolveDestinationTexture(const ResolveDestination& destination);
+  static bool IsPlainResolveColor(const HostFormat& format);
   // The views of the bindings using the texture again (its red and blue order
   // changed).
   void RebindTexture(const Texture& texture);
@@ -429,6 +469,13 @@ class NativeTextureCache final : public TextureCache {
 
  private:
   bool profile_transfers_ = false;
+  bool share_resolve_images_ = false;
+  ResolveSharingStats resolve_sharing_stats_;
+  // Counted by BeginFrame, for RetiredViews::frame.
+  uint64_t view_frame_ = 0;
+  // Textures with retired views, collected each frame (their views and the
+  // image leases they hold are not kept until the texture's next change).
+  std::vector<NativeTexture*> textures_with_retired_views_;
   ResidentLoadStats resident_load_stats_;
   struct ResidentDetail {
     uint64_t recorded = 0, bytes = 0, repeat_parts = 0, new_parts_only = 0;

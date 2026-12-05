@@ -107,14 +107,25 @@ TEST_CASE("A vector with one special lane falls back per lane", "[ppc][estimate]
     CHECK(out[i] == estimate_reciprocal(in[i]));
 }
 
-TEST_CASE("vec_estimate_host computes the host's 1/x and 1/sqrt(x)", "[ppc][estimate]") {
-  vec_estimate_host.store(true);
+TEST_CASE("vec_estimate_or_host gives the host's 1/x and 1/sqrt(x) only with host",
+          "[ppc][estimate]") {
+  const uint32_t four = std::bit_cast<uint32_t>(4.0f);
   alignas(16) float out[4];
-  simde_mm_store_ps(out, vec_estimate<estimate_reciprocal_sqrt>(simde_mm_set1_ps(4.0f)));
+  simde_mm_store_ps(out,
+                    vec_estimate_or_host<estimate_reciprocal_sqrt>(simde_mm_set1_ps(4.0f), true));
   CHECK(out[0] == 0.5f);
-  simde_mm_store_ps(out, vec_estimate<estimate_reciprocal>(simde_mm_set1_ps(4.0f)));
+  simde_mm_store_ps(out, vec_estimate_or_host<estimate_reciprocal>(simde_mm_set1_ps(4.0f), true));
   CHECK(out[0] == 0.25f);
-  vec_estimate_host.store(false);
+  // Without host (the flag off): the console's estimates, whatever the flag says.
+  vec_estimate_host.store(true);
+  simde_mm_store_ps(out, vec_estimate_or_host<estimate_reciprocal>(simde_mm_set1_ps(4.0f), false));
+  CHECK(std::bit_cast<uint32_t>(out[0]) == estimate_reciprocal(four));
+  simde_mm_store_ps(out,
+                    vec_estimate_or_host<estimate_reciprocal_sqrt>(simde_mm_set1_ps(4.0f), false));
+  CHECK(std::bit_cast<uint32_t>(out[0]) == estimate_reciprocal_sqrt(four));
+  // The console's form (every function not listed) never reads the flag.
+  simde_mm_store_ps(out, vec_estimate<estimate_reciprocal_sqrt>(simde_mm_set1_ps(4.0f)));
+  CHECK(std::bit_cast<uint32_t>(out[0]) == estimate_reciprocal_sqrt(four));
   simde_mm_store_ps(out, vec_estimate<estimate_reciprocal>(simde_mm_set1_ps(4.0f)));
-  CHECK(std::bit_cast<uint32_t>(out[0]) == estimate_reciprocal(std::bit_cast<uint32_t>(4.0f)));
+  CHECK(std::bit_cast<uint32_t>(out[0]) == estimate_reciprocal(four));
 }

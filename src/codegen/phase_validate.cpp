@@ -53,6 +53,14 @@ const CallEdge* findCallEdgeAt(const FunctionNode* node, uint32_t site) {
 void validateConfigBoundaries(CodegenContext& ctx) {
   auto& graph = ctx.graph;
 
+  // Matched against the entry of the function being emitted: any other address
+  // would silently keep the console's math.
+  for (uint32_t addr : ctx.Config().hostVectorMathFunctions) {
+    if (!graph.getFunction(addr)) {
+      REXCODEGEN_WARN("host_vector_math_functions: 0x{:08X} is not a function entry point", addr);
+    }
+  }
+
   for (const auto& [addr, fc] : ctx.Config().functions) {
     if (fc.isChunk())
       continue;

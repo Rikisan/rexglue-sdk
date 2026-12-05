@@ -3,6 +3,7 @@
 add_executable(unit_tests
     test_memory.cpp
     memory/heap_allocation_test.cpp
+    memory/memory_watch_stats_test.cpp
     memory/unwatched_invalidation_test.cpp
     memory/read_watch_test.cpp
     memory/range_access_test.cpp
@@ -12,6 +13,7 @@ add_executable(unit_tests
     kernel/bug_check_test.cpp
     ppc/reservation_test.cpp
     graphics/gpu_breadcrumbs_test.cpp
+    graphics/register_draw_test.cpp
     ui/present_rate_limiter_test.cpp
     ui/deferred_call_test.cpp
     ui/window_dispatch_test.cpp
@@ -142,6 +144,7 @@ add_executable(unit_tests
     graphics/texture_replacement_test.cpp
     graphics/scaled_resolve_coverage_test.cpp
     graphics/half_pixel_offset_test.cpp
+    graphics/fixed16_remap_test.cpp
     graphics/texture_swizzle_swap_test.cpp
     graphics/pipeline_wait_test.cpp
     graphics/render_target_trim_test.cpp
@@ -165,6 +168,12 @@ add_executable(unit_tests
     graphics/native_resolve_rect_test.cpp
     graphics/native_resolve_placement_test.cpp
     graphics/native_submission_jobs_test.cpp
+    graphics/native_readback_completion_test.cpp
+    graphics/shared_memory_ranges_test.cpp
+    graphics/shared_memory_invalidation_test.cpp
+    graphics/native_gpu_passes_test.cpp
+    graphics/native_gpu_operations_test.cpp
+    graphics/native_resolve_sharing_test.cpp
     graphics/draw_resolution_scale_request_test.cpp
     graphics/object_motion_policy_test.cpp
     ui/presenter_paint_config_test.cpp
@@ -201,6 +210,8 @@ target_sources(unit_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/src/graphics/native/edram_tiles.cpp
     ${PROJECT_SOURCE_DIR}/src/graphics/native/resolve_rect.cpp
     ${PROJECT_SOURCE_DIR}/src/graphics/native/resolve_placement.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/native/gpu_passes.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/native/gpu_operations.cpp
     # FloatToD3D11Fixed16p8 for draw.cpp (rexui, which unit_tests doesn't link).
     ${PROJECT_SOURCE_DIR}/src/ui/graphics_util.cpp
     # PNG encoding and image comparison of GPU trace replay (rexui).

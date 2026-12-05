@@ -1703,10 +1703,15 @@ void DxbcShaderTranslator::CompletePixelShader_WriteToRTVs() {
     }
     uint32_t system_temp_color = system_temps_color_[i];
     // Apply the exponent bias after alpha to coverage because it needs the
-    // unbiased alpha from the shader.
-    a_.OpMul(dxbc::Dest::R(system_temp_color), dxbc::Src::R(system_temp_color),
+    // unbiased alpha from the shader. The alpha has its own scale.
+    a_.OpMul(dxbc::Dest::R(system_temp_color, 0b0111), dxbc::Src::R(system_temp_color),
              LoadSystemConstant(SystemConstants::Index::kColorExpBias,
                                 offsetof(SystemConstants, color_exp_bias) + sizeof(float) * i,
+                                dxbc::Src::kXXXX));
+    a_.OpMul(dxbc::Dest::R(system_temp_color, 0b1000), dxbc::Src::R(system_temp_color),
+             LoadSystemConstant(SystemConstants::Index::kColorAlphaExpBias,
+                                offsetof(SystemConstants, color_alpha_exp_bias) +
+                                    sizeof(float) * i,
                                 dxbc::Src::kXXXX));
     if (gamma_render_target_as_unorm8_) {
       // Convert to gamma space - this is incorrect, since it must be done after

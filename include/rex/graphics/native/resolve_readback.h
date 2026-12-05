@@ -54,7 +54,19 @@ class ResolveReadback {
   // and length) and gives its bytes, nullptr where there is none; valid until
   // the next RecordDeferred of that range.
   void CompleteDeferred(const std::pair<uint32_t, uint32_t>* ranges, size_t count,
-                        std::vector<const uint8_t*>& data_out);
+                        std::vector<const uint8_t*>& data_out, bool profile_wait = false);
+  struct Counters {
+    uint64_t copies = 0;
+    uint64_t early_submissions = 0;
+    uint64_t completion_requests = 0;
+    uint64_t waits = 0;
+    uint64_t wait_ticks = 0;
+    uint64_t invalidated_ranges = 0;
+    uint64_t cached_ranges = 0;
+    uint64_t allocations = 0;
+    uint64_t copy_bytes = 0;
+  };
+  Counters TakeCounters();
   // Frees the copies of destinations not resolved for a while.
   void EndFrame(uint64_t frame);
 
@@ -70,6 +82,8 @@ class ResolveReadback {
     // The submission holding the last copy into it.
     uint64_t submission = 0;
     uint64_t last_frame = 0;
+    // Reset by every recorded copy, including another in the same submission.
+    bool host_visible = false;
   };
   static uint64_t DeferredKey(uint32_t address, uint32_t length) {
     return (uint64_t(address & 0x1FFFFFFF) << 32) | length;
@@ -89,6 +103,11 @@ class ResolveReadback {
   std::vector<VkDeviceSize> offsets_;
   // RecordDeferred's copies by destination (DeferredKey).
   std::unordered_map<uint64_t, DeferredCopy> deferred_;
+  std::vector<DeferredCopy*> completion_copies_;
+  std::vector<DeferredCopy*> invalidation_copies_;
+  std::vector<VkMappedMemoryRange> invalidation_ranges_;
+  bool submit_deferred_early_ = false;
+  Counters counters_;
   uint64_t frame_ = 0;
 };
 

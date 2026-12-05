@@ -15,12 +15,21 @@
 #include <algorithm>
 #include <utility>
 
+#include <rex/chrono/clock.h>
+#include <rex/cvar.h>
+#include <rex/graphics/native/readback_completion.h>
 #include <rex/graphics/native/shared_memory.h>
 #include <rex/graphics/native/submission.h>
 #include <rex/graphics/shared_memory.h>
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/ui/vulkan/util.h>
+
+REXCVAR_DEFINE_BOOL(native_submit_deferred_readbacks, false, "GPU",
+                    "Experimental Native readback: submit a recorded deferred resolve copy "
+                    "immediately so the GPU can start it before the CPU asks for its bytes. "
+                    "Adds submissions; off keeps the normal submission boundaries")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace rex::graphics::native {
 
@@ -43,6 +52,10 @@ ResolveReadback::~ResolveReadback() {
 void ResolveReadback::Initialize(Submitter& submitter, NativeSharedMemory& shared_memory) {
   submitter_ = &submitter;
   shared_memory_ = &shared_memory;
+  submit_deferred_early_ = REXCVAR_GET(native_submit_deferred_readbacks);
+  if (submit_deferred_early_) {
+    REXGPU_INFO("Native renderer: deferred readback copies submitted early");
+  }
 }
 
 void ResolveReadback::Shutdown() {
@@ -54,6 +67,10 @@ void ResolveReadback::Shutdown() {
     }
   }
   deferred_.clear();
+  completion_copies_.clear();
+  invalidation_copies_.clear();
+  invalidation_ranges_.clear();
+  counters_ = {};
   submitter_ = nullptr;
   shared_memory_ = nullptr;
 }
@@ -185,6 +202,7 @@ bool ResolveReadback::CreateDeferredBuffer(DeferredCopy& copy, VkDeviceSize size
     return false;
   }
   copy.size = size;
+  ++counters_.allocations;
   return true;
 }
 
@@ -252,43 +270,81 @@ bool ResolveReadback::RecordDeferred(uint32_t address, uint32_t length) {
                                        0, 1, &barrier, 0, nullptr, 0, nullptr);
   copy.submission = submitter_->current();
   copy.last_frame = frame_;
+  copy.host_visible = false;
+  ++counters_.copies;
+  counters_.copy_bytes += length;
+  if (submit_deferred_early_) {
+    if (!submitter_->Submit()) {
+      return false;
+    }
+    ++counters_.early_submissions;
+  }
   return true;
 }
 
 void ResolveReadback::CompleteDeferred(const std::pair<uint32_t, uint32_t>* ranges, size_t count,
-                                       std::vector<const uint8_t*>& data_out) {
+                                       std::vector<const uint8_t*>& data_out, bool profile_wait) {
   data_out.assign(count, nullptr);
   if (!submitter_ || !count) {
     return;
   }
-  // The latest of the copies, waited for once (a submission's fence covers
-  // everything submitted before it).
-  uint64_t await_submission = 0;
+  ++counters_.completion_requests;
+  completion_copies_.clear();
+  completion_copies_.reserve(count);
   for (size_t i = 0; i < count; ++i) {
     auto it = deferred_.find(DeferredKey(ranges[i].first, ranges[i].second));
-    if (it != deferred_.end() && it->second.mapping && it->second.submission) {
-      await_submission = std::max(await_submission, it->second.submission);
+    DeferredCopy* copy = it != deferred_.end() && it->second.mapping && it->second.submission
+                             ? &it->second
+                             : nullptr;
+    completion_copies_.push_back(copy);
+    if (copy && copy->host_visible) {
+      ++counters_.cached_ranges;
     }
-  }
-  if (!await_submission || !submitter_->Await(await_submission)) {
-    return;
   }
   const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
-  for (size_t i = 0; i < count; ++i) {
-    auto it = deferred_.find(DeferredKey(ranges[i].first, ranges[i].second));
-    if (it == deferred_.end() || !it->second.mapping || !it->second.submission) {
-      continue;
+  const bool completed = CompleteDeferredCopies(
+      completion_copies_, invalidation_copies_,
+      [&](uint64_t submission) {
+        ++counters_.waits;
+        const uint64_t start = profile_wait ? rex::chrono::Clock::QueryHostTickCount() : 0;
+        const bool ok = submitter_->Await(submission);
+        if (profile_wait) {
+          counters_.wait_ticks += rex::chrono::Clock::QueryHostTickCount() - start;
+        }
+        return ok;
+      },
+      [&](const std::vector<DeferredCopy*>& copies) {
+        invalidation_ranges_.clear();
+        for (const DeferredCopy* copy : copies) {
+          VkMappedMemoryRange range = {};
+          range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+          range.memory = copy->memory;
+          range.offset = 0;
+          range.size = VK_WHOLE_SIZE;
+          invalidation_ranges_.push_back(range);
+        }
+        const VkResult result = dfn.vkInvalidateMappedMemoryRanges(
+            device, uint32_t(invalidation_ranges_.size()), invalidation_ranges_.data());
+        if (result != VK_SUCCESS) {
+          REXGPU_ERROR("Native renderer: deferred readback invalidation failed ({})", int32_t(result));
+          return false;
+        }
+        counters_.invalidated_ranges += invalidation_ranges_.size();
+        return true;
+      });
+  if (completed) {
+    for (size_t i = 0; i < count; ++i) {
+      if (completion_copies_[i]) {
+        data_out[i] = static_cast<const uint8_t*>(completion_copies_[i]->mapping);
+      }
     }
-    VkMappedMemoryRange memory_range = {};
-    memory_range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-    memory_range.memory = it->second.memory;
-    memory_range.offset = 0;
-    memory_range.size = VK_WHOLE_SIZE;
-    dfn.vkInvalidateMappedMemoryRanges(device, 1, &memory_range);
-    data_out[i] = static_cast<const uint8_t*>(it->second.mapping);
   }
+}
+
+ResolveReadback::Counters ResolveReadback::TakeCounters() {
+  return std::exchange(counters_, {});
 }
 
 void ResolveReadback::EndFrame(uint64_t frame) {

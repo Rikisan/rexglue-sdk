@@ -59,6 +59,25 @@ TEST_CASE("setjmp_address and longjmp_address take an address or an array", "[co
   CHECK_FALSE(config.isLongJmp(0x82002000));
 }
 
+TEST_CASE("host_vector_math_functions adds addresses across files", "[codegen][config]") {
+  RecompilerConfig config;
+  REQUIRE(config.LoadFromTable(toml::parse("file_path='game.xex'\n"
+                                           "out_directory_path='generated'\n"
+                                           "host_vector_math_functions=[0x82816FC8, 0x82001000]\n"),
+                               {}));
+  REQUIRE(config.LoadFromTable(toml::parse("host_vector_math_functions=[0x82002000]\n"), {}));
+  CHECK(config.Validate().warnings.empty());
+  CHECK(config.hostVectorMathFunctions.size() == 3);
+  CHECK(config.hostVectorMathFunctions.contains(0x82816FC8));
+  CHECK(config.hostVectorMathFunctions.contains(0x82002000));
+
+  RecompilerConfig misaligned;
+  CHECK_FALSE(misaligned.LoadFromTable(toml::parse("file_path='game.xex'\n"
+                                                   "out_directory_path='generated'\n"
+                                                   "host_vector_math_functions=[0x82001002]\n"),
+                                       {}));
+}
+
 TEST_CASE("A misaligned address in a setjmp_address array is an error", "[codegen][config]") {
   RecompilerConfig config;
   CHECK_FALSE(config.LoadFromTable(toml::parse("file_path='game.xex'\n"

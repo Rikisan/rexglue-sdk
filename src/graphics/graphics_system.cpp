@@ -94,6 +94,13 @@ GraphicsSystem::GraphicsSystem() : vsync_worker_running_(false) {}
 
 GraphicsSystem::~GraphicsSystem() = default;
 
+uint32_t GraphicsSystem::GetRegisterDrawProtocolVersion() const {
+  return command_processor_ ? command_processor_->GetRegisterDrawProtocolVersion() : 0;
+}
+bool GraphicsSystem::QueryRegisterDrawStats(uint64_t* values, uint32_t count) const {
+  return command_processor_ && command_processor_->QueryRegisterDrawStats(values, count);
+}
+
 uint32_t GraphicsSystem::GetTitleSceneProtocolVersion() const {
   return command_processor_ ? command_processor_->GetTitleSceneProtocolVersion() : 0;
 }

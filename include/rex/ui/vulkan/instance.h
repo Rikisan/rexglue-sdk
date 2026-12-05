@@ -82,6 +82,11 @@ class VulkanInstance {
 #include <rex/ui/vulkan/functions/instance_ext_debug_utils.inc>
 #undef XE_UI_VULKAN_FUNCTION_PROMOTED
 #undef XE_UI_VULKAN_FUNCTION
+    // VK_EXT_debug_utils command buffer labels (the native renderer's gpu_debug_markers): loaded
+    // when the extension is, but not required for the instance; null when the
+    // implementation doesn't give them.
+    PFN_vkCmdBeginDebugUtilsLabelEXT vkCmdBeginDebugUtilsLabelEXT = nullptr;
+    PFN_vkCmdEndDebugUtilsLabelEXT vkCmdEndDebugUtilsLabelEXT = nullptr;
   };
 
   const Functions& functions() const { return functions_; }

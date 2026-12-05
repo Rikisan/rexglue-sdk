@@ -52,6 +52,7 @@ constexpr std::array kBinaryKeys = {
     KeySpec{"non_argument_as_local", Kind::kBoolean},
     KeySpec{"non_volatile_as_local", Kind::kBoolean},
     KeySpec{"generate_exception_handlers", Kind::kBoolean},
+    KeySpec{"host_vector_math_functions", Kind::kArray},
     KeySpec{"is_dll", Kind::kBoolean},
     KeySpec{"analysis", Kind::kTable},
     KeySpec{"rexcrt", Kind::kTable},

@@ -364,6 +364,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
     uint32_t motion_capture_mask;
     uint32_t motion_capture_tag;
     uint32_t motion_capture_padding;
+
+    // color_exp_bias for the alpha: host render targets remapping 16-bit
+    // fixed formats to SNORM remap it only where it's stored and written.
+    float color_alpha_exp_bias[4];
   };
 
   enum ConstantBuffer : uint32_t {
@@ -1089,6 +1093,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     kSystemConstantMotionCaptureBase,
     kSystemConstantMotionCaptureMask,
     kSystemConstantMotionCaptureTag,
+    kSystemConstantColorAlphaExpBias,
   };
   spv::Id uniform_system_constants_;
   spv::Id uniform_float_constants_;

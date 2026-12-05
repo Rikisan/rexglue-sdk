@@ -136,6 +136,13 @@ struct RecompilerConfig {
   /// instructions in FP-heavy code (docs/codegen-performance.md).
   bool singleDenormalOperandQuirk = true;
   bool generateExceptionHandlers = false;  ///< Generate SEH exception handler wrappers
+  /// Functions (entry addresses) whose vector float math is the host's while
+  /// the runtime flag rex::ppc::vec_estimate_host is set
+  /// (`host_vector_math_functions`): vrefp / vrsqrtefp as the exact 1/x and
+  /// 1/sqrt(x); the multiply-adds, add, subtract, multiply, max and min without
+  /// the console's NaN and tiny-result handling. Every other function keeps the
+  /// console's math whatever the flag (docs/codegen-performance.md).
+  std::unordered_set<uint32_t> hostVectorMathFunctions;
 
   // === Analysis tuning (optional) ===
   uint32_t maxJumpExtension = 65536;  ///< Max bytes to extend function for jump table targets

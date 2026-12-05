@@ -11,6 +11,7 @@
 
 #include <rex/graphics/packet_disassembler.h>
 #include <rex/graphics/title_scene.h>
+#include <rex/graphics/register_draw.h>
 #include <rex/graphics/xenos.h>
 
 namespace rex::graphics {
@@ -29,6 +30,7 @@ PacketCategory PacketDisassembler::GetPacketCategory(const uint8_t* base_ptr) {
     case 0x03: {
       uint32_t opcode = (packet >> 8) & 0x7F;
       switch (opcode) {
+        case draw::kOpcode:
         case PM4_DRAW_INDX:
         case PM4_DRAW_INDX_2:
           return PacketCategory::kDraw;
@@ -218,6 +220,25 @@ bool PacketDisassembler::DisasmPacketType3(const uint8_t* base_ptr, uint32_t pac
       out_info->type_info = &op_info;
       uint32_t unk0 = memory::load_and_swap<uint32_t>(ptr + 0);
       uint32_t unk1 = memory::load_and_swap<uint32_t>(ptr + 4);
+      break;
+    }
+    case draw::kOpcode: {
+      static const PacketTypeInfo info = {PacketCategory::kDraw, "REGISTER_DRAW"};
+      out_info->type_info = &info;
+      if ((packet & 1) || count < 2 || count > draw::kMaxWords + 1 ||
+          memory::load_and_swap<uint32_t>(ptr) != draw::kVersion) return false;
+      std::vector<uint32_t> body(count - 1);
+      for (uint32_t i = 0; i < count - 1; ++i)
+        body[i] = memory::load_and_swap<uint32_t>(ptr + (i + 1) * 4);
+      if (!draw::Validate(std::span<const uint32_t>(body))) return false;
+      for (size_t i = 0; i < body.size();) {
+        const uint32_t header = body[i++];
+        if (header == 0x80000000u) continue;
+        if ((header >> 30) == 3) break;
+        const uint32_t values = ((header >> 16) & 0x3FFF) + 1;
+        for (uint32_t j = 0; j < values; ++j)
+          out_info->actions.emplace_back(PacketAction::RegisterWrite((header & 0x7FFF) + j, body[i++]));
+      }
       break;
     }
     case title::kSceneOpcode: {

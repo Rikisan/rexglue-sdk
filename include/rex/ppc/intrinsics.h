@@ -683,10 +683,15 @@ inline void fp_raise_invalid() {
 }
 
 // The host's square root instruction. The C library's sqrt may answer a NaN
-// operand in software, without the invalid flag of an SNaN (VXSNAN).
+// operand in software, without the invalid flag of an SNaN (VXSNAN). The
+// result is opaque: knowing that the root of a negative value is a NaN, clang
+// turned fsqrts' "isnan(root) ? default QNaN : root rounded" into a test of the
+// operand's sign and skipped sqrtsd for a negative one, so VXSQRT was never
+// raised (record forms got CR1 0 instead of FX | VX). Through the asm the
+// instruction runs on every path that uses its result.
 inline double fp_sqrt(double x) {
   const simde__m128d v = simde_mm_set_sd(x);
-  return simde_mm_cvtsd_f64(simde_mm_sqrt_sd(v, v));
+  return fp_opaque(simde_mm_cvtsd_f64(simde_mm_sqrt_sd(v, v)));
 }
 
 // Raise the host's divide-by-zero flag (ZX), and overflow with inexact (OX,
@@ -743,10 +748,15 @@ inline double fp_frsqrte(double b) {
   return r;
 }
 
-// vrefp and vrsqrtefp as the host's exact 1/x and 1/sqrt(x) instead of the
-// console's estimates: faster, not bit-exact (see estimates.h for the risk).
+// The host's vector float math in the functions the manifest lists in
+// host_vector_math_functions: vrefp and vrsqrtefp as the exact 1/x and
+// 1/sqrt(x), and the multiply-adds, add, subtract, multiply, maximum and
+// minimum without the console's NaN and tiny-result handling (the helpers'
+// overloads with a `host` argument below). Faster, not bit-exact. Each listed
+// function reads it once on entry (`vhost`); no other function reads it. On by
+// default: listing a function is the opt-in, this is the switch for A/B runs.
 // Per module (the title's code lives in the executable, which sets it).
-inline std::atomic<bool> vec_estimate_host{false};
+inline std::atomic<bool> vec_estimate_host{true};
 
 // The lane-parallel estimates' tables, one 32-bit entry per segment for a
 // single read per lane: two int16 for pmaddwd, which interpolates in one step.
@@ -932,17 +942,11 @@ inline bool vec_estimate_pow2_normal(simde__m128 x, simde__m128& out) {
 template <uint32_t (*Estimate)(uint32_t)>
 inline simde__m128 vec_estimate(simde__m128 x) {
   if constexpr (Estimate == &estimate_reciprocal_sqrt) {
-    if (vec_estimate_host.load(std::memory_order_relaxed)) [[unlikely]] {
-      return simde_mm_div_ps(simde_mm_set1_ps(1.0f), simde_mm_sqrt_ps(x));
-    }
     simde__m128 r;
     if (vec_estimate_rsqrt_normal(x, r)) [[likely]] {
       return r;
     }
   } else if constexpr (Estimate == &estimate_reciprocal) {
-    if (vec_estimate_host.load(std::memory_order_relaxed)) [[unlikely]] {
-      return simde_mm_div_ps(simde_mm_set1_ps(1.0f), x);
-    }
     simde__m128 r;
     if (vec_estimate_recip_normal(x, r)) [[likely]] {
       return r;
@@ -964,6 +968,22 @@ inline simde__m128 vec_estimate(simde__m128 x) {
     lane = Estimate(lane);
   }
   return simde_mm_load_ps(reinterpret_cast<const float*>(lanes));
+}
+
+// vrefp and vrsqrtefp in a function of host_vector_math_functions: with host
+// (its vhost), the host's 1/x and 1/sqrt(x); else the console's estimate.
+template <uint32_t (*Estimate)(uint32_t)>
+inline simde__m128 vec_estimate_or_host(simde__m128 x, bool host) {
+  static_assert(Estimate == &estimate_reciprocal_sqrt || Estimate == &estimate_reciprocal,
+                "only vrefp and vrsqrtefp have a host form");
+  if (host) {
+    if constexpr (Estimate == &estimate_reciprocal_sqrt) {
+      return simde_mm_div_ps(simde_mm_set1_ps(1.0f), simde_mm_sqrt_ps(x));
+    } else {
+      return simde_mm_div_ps(simde_mm_set1_ps(1.0f), x);
+    }
+  }
+  return vec_estimate<Estimate>(x);
 }
 
 // fsel's A >= 0 without a compare, which raises the invalid flag for an SNaN
@@ -1362,6 +1382,46 @@ inline simde__m128 vec_min(simde__m128 a, simde__m128 b) {
     r = vec_nan2(r, a, b);
   }
   return r;
+}
+
+// The helpers above as called in a function of host_vector_math_functions
+// (the codegen's `_or_host` forms): with host (the function's vhost), the
+// host's results as they come, without the checks above. The
+// multiply-adds stay fused (one rounding, as vmaddfp / vnmsubfp in the AltiVec
+// PEM, docs/ppc/altivec_instructions.pdf), and the flush mode is set as for the
+// console's forms, so the bits are the console's except:
+// - which NaN comes out: x86 takes the first source and its default NaN is
+//   negative; vnmsubfp's negation flips a NaN's sign ("a QNaN result is not
+//   negated" on the console); max/min give their second operand, NaN or not,
+//   when either is a NaN (the console: a QNaN);
+// - a multiply-add whose exact result is below FLT_MIN but rounds to it:
+//   +-FLT_MIN, where the console flushes it to a zero (hardware samples, see
+//   vec_madd_flush_tiny);
+// - max/min: a denormal operand's bits (later operations read it as a zero),
+//   and between equal zeros the second operand (the console: max +0, min -0).
+inline simde__m128 vec_arith_result_or_host(simde__m128 r, simde__m128 a, simde__m128 b,
+                                            bool host) {
+  return host ? r : vec_arith_result(r, a, b);
+}
+
+inline simde__m128 vec_madd_or_host(simde__m128 a, simde__m128 c, simde__m128 b, bool host) {
+  return host ? vec_fma(a, c, b) : vec_madd(a, c, b);
+}
+
+inline simde__m128 vec_nmsub_or_host(simde__m128 a, simde__m128 c, simde__m128 b, bool host) {
+  if (host) {
+    const simde__m128 sign = simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000)));
+    return simde_mm_xor_ps(vec_fms(a, c, b), sign);
+  }
+  return vec_nmsub(a, c, b);
+}
+
+inline simde__m128 vec_max_or_host(simde__m128 a, simde__m128 b, bool host) {
+  return host ? simde_mm_max_ps(a, b) : vec_max(a, b);
+}
+
+inline simde__m128 vec_min_or_host(simde__m128 a, simde__m128 b, bool host) {
+  return host ? simde_mm_min_ps(a, b) : vec_min(a, b);
 }
 
 // vmsum3fp128 and vmsum4fp128, fast form (codegen `fast_dot_products = true`;

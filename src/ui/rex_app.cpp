@@ -68,9 +68,12 @@ REXCVAR_DEFINE_BOOL(xex_image_check, true, "Runtime",
                     "was recompiled from (the log gets it either way)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
-REXCVAR_DEFINE_BOOL(vec_estimate_host, false, "Runtime",
-                    "vrefp and vrsqrtefp as the host's exact 1/x and 1/sqrt(x): faster, not "
-                    "the console's estimates (a title comparing them may behave differently)")
+REXCVAR_DEFINE_BOOL(vec_estimate_host, true, "Runtime",
+                    "The host's vector float math in the functions the manifest lists in "
+                    "host_vector_math_functions (none: no effect): 1/x and 1/sqrt(x) for vrefp "
+                    "and vrsqrtefp, multiply-adds and the rest without the console's NaN and "
+                    "tiny-result handling. Faster, not bit-exact; false: the console's math there "
+                    "too (for A/B runs)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 // REXGLUE_RECOMP_PGO=generate (set on the host target by rexglue_setup_target):
@@ -438,7 +441,7 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
   rex::ppc::vec_estimate_host.store(REXCVAR_GET(vec_estimate_host), std::memory_order_relaxed);
   rex::cvar::RegisterChangeCallback(
       "vec_estimate_host", [](std::string_view, std::string_view value) {
-        rex::ppc::vec_estimate_host.store(rex::string::from_string<bool>(value, false),
+        rex::ppc::vec_estimate_host.store(rex::string::from_string<bool>(value, true),
                                           std::memory_order_relaxed);
       });
   rex::perf::StartThreadSampler();

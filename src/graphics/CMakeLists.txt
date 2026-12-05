@@ -24,6 +24,7 @@ set(REXGPU_XENOS_SOURCES
     # GPU system
     graphics_system.cpp
     command_processor.cpp
+    register_draw.cpp
     null_command_processor.cpp
     trace_player.cpp
     trace_reader.cpp
@@ -258,6 +259,9 @@ if(REXGLUE_USE_VULKAN)
         native/edram_ownership.cpp
         native/edram_transfer.cpp
         native/edram_tiles.cpp
+        native/gpu_passes.cpp
+        native/gpu_operations.cpp
+        native/gpu_operation_scope.cpp
         native/memexport.cpp
         native/pipeline_storage.cpp
         native/pipelines.cpp
@@ -265,6 +269,8 @@ if(REXGLUE_USE_VULKAN)
         native/primitive_processor.cpp
         native/render_targets.cpp
         native/resolve.cpp
+        native/resolved_image_lifetime.cpp
+        native/texture_cache_resolve.cpp
         native/resolve_memory.cpp
         native/resolve_pass.cpp
         native/resolve_placement.cpp

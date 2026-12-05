@@ -1529,7 +1529,8 @@ PrimitiveProcessor::CacheTransaction::CacheTransaction(PrimitiveProcessor& proce
           processor_.memory_.RegisterPhysicalMemoryInvalidationCallback(
               MemoryInvalidationCallbackThunk, &processor_);
     }
-    processor_.memory_.EnablePhysicalMemoryAccessCallbacks(key_.base, size_bytes, true, false);
+    processor_.memory_.EnablePhysicalMemoryAccessCallbacks(
+        key_.base, size_bytes, true, false, memory::MemoryWatchSource::kPrimitiveCache);
   }
 }
 

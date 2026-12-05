@@ -22,6 +22,8 @@
 #include <vector>
 
 #include <rex/graphics/native/command_recorder.h>
+#include <rex/graphics/native/gpu_passes.h>
+#include <rex/graphics/native/gpu_operations.h>
 #include <rex/graphics/vulkan/gpu_time.h>
 #include <rex/thread.h>
 #include <rex/ui/vulkan/api.h>
@@ -140,6 +142,19 @@ GpuKind GpuLayoutKindOf(GpuKind kind);
 // The commands hoisted before a render pass run before commands recorded
 // earlier, so the stamps are put in their order on the graphics card when
 // read.
+//
+// With native_gpu_time_by_pass (read at Initialize; it times by kind too) the
+// draws are also timed by pass: EnterRenderPass takes the pass (an index of
+// gpu_passes(), the command processor's GpuPassKey of the targets) and marks
+// wherever the pass changes, not only the kind; the table counts each pass's
+// render passes, draws (CountGpuPassDraw) and why they ended.
+//
+// With gpu_debug_markers, or RenderDoc attached (read at Initialize, where
+// the instance has VK_EXT_debug_utils' command functions), the commands are
+// put in label regions for capture tools: each draws' render pass with its
+// pass's label, the work outside them by kind (OpenOutsideRenderPass's) until
+// the kind changes, and each run of commands hoisted before a render pass by
+// its kind. Regions never span command buffers.
 class Submitter {
  public:
   Submitter() = default;
@@ -190,9 +205,17 @@ class Submitter {
 
   // Begins the draws' render pass (attachments loaded and stored, moved to
   // their attachment layouts by the caller) unless the same pass, framebuffer
-  // and extent are already open; null on failure.
+  // and extent are already open; null on failure. gpu_pass: its index in
+  // gpu_passes() (native_gpu_time_by_pass, debug labels), or kNoGpuPass.
+  static constexpr uint32_t kNoGpuPass = GpuPassTable::kNone;
   CommandRecorder* EnterRenderPass(VkRenderPass render_pass, VkFramebuffer framebuffer,
-                                   VkExtent2D extent);
+                                   VkExtent2D extent, uint32_t gpu_pass = kNoGpuPass);
+  // Whether EnterRenderPass would begin a new render pass for these.
+  bool IsRenderPassOpen(VkRenderPass render_pass, VkFramebuffer framebuffer,
+                        VkExtent2D extent) const {
+    return render_pass_ == render_pass && render_pass_framebuffer_ == framebuffer &&
+           render_pass_extent_.width == extent.width && render_pass_extent_.height == extent.height;
+  }
   void EndRenderPass(RenderPassEnd reason = RenderPassEnd::kOther);
   bool in_render_pass() const { return render_pass_ != VK_NULL_HANDLE; }
   // The open draws' render pass and its framebuffer (VK_NULL_HANDLE outside).
@@ -256,6 +279,24 @@ class Submitter {
   // which reads the completed submissions), and the timestamps not written
   // because a command buffer had used all its own.
   void TakeGpuKindNs(uint64_t (&ns_out)[size_t(GpuKind::kCount)], uint64_t& marks_dropped_out);
+  // native_gpu_time_by_pass: whether the draws are timed by pass.
+  bool gpu_time_by_pass() const { return gpu_time_by_pass_; }
+  bool gpu_time_by_operation() const { return gpu_time_by_operation_; }
+  GpuOperationTable& gpu_operations() { return gpu_operations_; }
+  uint32_t ExchangeGpuOperation(uint32_t operation);
+  // Debug labels (gpu_debug_markers): whether label regions are recorded.
+  bool debug_labels() const { return debug_labels_; }
+  // Whether EnterRenderPass wants its pass (either of the two).
+  bool wants_gpu_passes() const { return gpu_time_by_pass_ || debug_labels_; }
+  // The passes; their nanoseconds are added as the submissions are read
+  // (TakeGpuTimeNs), their counts as they are recorded.
+  GpuPassTable& gpu_passes() { return gpu_passes_; }
+  // native_gpu_time_by_pass: a draw recorded in the open render pass.
+  void CountGpuPassDraw() {
+    if (gpu_time_by_pass_ && render_pass_ != VK_NULL_HANDLE) {
+      gpu_passes_.CountDraw(render_pass_gpu_pass_);
+    }
+  }
   // Builds with performance counters: adds the time by kind of the
   // submissions completed since the last call to the debug overlay's and
   // perf_log_csv's counters (kGpuTimeUs, kGpuDrawUs...), as the SDK's Vulkan
@@ -316,6 +357,17 @@ class Submitter {
   void ReadGpuTimes(uint64_t completed_submission);
   // Gives back the open command buffer's timing slot (not submitted).
   void ReleaseOpenGpuTimeSlot();
+  // MarkGpuKind with the pass (kNoGpuPass outside the draws).
+  void MarkGpu(GpuKind kind, uint32_t pass);
+  // Debug labels in the main stream: ends the open region (if any),
+  // begins one for `kind` (and `pass` for the draws) unless it is the open one.
+  void BeginMainLabel(GpuKind kind, uint32_t pass);
+  void EndMainLabel();
+  // Recording dropped without a replay (no label is open in it any more).
+  void ForgetLabels() {
+    main_label_open_ = false;
+    hoisted_label_open_ = false;
+  }
 
   ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
   std::unique_ptr<ui::vulkan::VulkanGPUCompletionTimeline> timeline_;
@@ -374,31 +426,57 @@ class Submitter {
   uint32_t open_gpu_time_slot_ = kNoGpuTimeSlot;
   uint32_t gpu_time_next_slot_ = 0;
   uint32_t gpu_time_slots_used_ = 0;
+  // What a mark began: a kind of work, and for the draws their pass
+  // (native_gpu_time_by_pass; kNoGpuPass otherwise).
+  struct GpuMark {
+    GpuKind kind = GpuKind::kOther;
+    uint32_t pass = kNoGpuPass;
+    uint32_t operation = GpuOperationTable::kNone;
+  };
   struct GpuTimeSubmission {
     uint64_t submission = 0;
     uint32_t slot = 0;
-    // The kind of work at the start stamp, and what each mark (queries 2...)
-    // began, in recording order.
-    GpuKind start_kind = GpuKind::kOther;
-    std::vector<GpuKind> marks;
+    // The work at the start stamp, and what each mark (queries 2...) began,
+    // in recording order.
+    GpuMark start;
+    std::vector<GpuMark> marks;
   };
   // Oldest first.
   std::deque<GpuTimeSubmission> gpu_time_submitted_;
   // The open command buffer's.
-  GpuKind open_gpu_start_kind_ = GpuKind::kOther;
-  std::vector<GpuKind> open_gpu_marks_;
-  // The kind the last mark in each stream began (kCount: none yet): the main
-  // stream's, and the open render pass's hoisted commands' (which start after
-  // its draws mark).
+  GpuMark open_gpu_start_;
+  std::vector<GpuMark> open_gpu_marks_;
+  // The kind (and pass) the last mark in each stream began (kCount: none
+  // yet): the main stream's, and the open render pass's hoisted commands'
+  // (which start after its draws mark).
   GpuKind gpu_kind_main_ = GpuKind::kOther;
+  uint32_t gpu_pass_main_ = kNoGpuPass;
+  uint32_t gpu_operation_main_ = GpuOperationTable::kNone;
   GpuKind gpu_kind_hoisted_ = GpuKind::kCount;
+  uint32_t gpu_pass_hoisted_ = kNoGpuPass;
+  uint32_t gpu_operation_hoisted_ = GpuOperationTable::kNone;
   bool gpu_kind_hoisted_marked_ = false;
   uint64_t gpu_time_ticks_ = 0;
   uint64_t gpu_kind_ticks_[size_t(GpuKind::kCount)] = {};
   uint64_t gpu_kind_perf_ticks_[size_t(GpuKind::kCount)] = {};
   uint64_t gpu_kind_marks_dropped_ = 0;
   std::vector<uint64_t> gpu_time_stamps_;
-  std::vector<std::pair<uint64_t, GpuKind>> gpu_time_sorted_marks_;
+  std::vector<std::pair<uint64_t, GpuMark>> gpu_time_sorted_marks_;
+  // native_gpu_time_by_pass.
+  bool gpu_time_by_pass_ = false;
+  bool gpu_time_by_operation_ = false;
+  uint32_t active_gpu_operation_ = GpuOperationTable::kNone;
+  GpuOperationTable gpu_operations_;
+  GpuPassTable gpu_passes_;
+  // The open draws' render pass's pass.
+  uint32_t render_pass_gpu_pass_ = kNoGpuPass;
+  // Debug labels: the open region in the main stream and what it is
+  // for, and whether one is open in the hoisted stream.
+  bool debug_labels_ = false;
+  bool main_label_open_ = false;
+  GpuKind main_label_kind_ = GpuKind::kOther;
+  uint32_t main_label_pass_ = kNoGpuPass;
+  bool hoisted_label_open_ = false;
   Counters counters_;
 };
 

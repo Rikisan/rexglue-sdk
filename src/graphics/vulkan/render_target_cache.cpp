@@ -436,13 +436,11 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count,
   }
 
   // Set up Xenos MSAA sample locations for sample counts the device supports.
+  // Always with attachments too: host positions give black triangles in tiled
+  // MSAA titles (xenia-edge f4ab5f922).
   if (vulkan_device->extensions().ext_EXT_sample_locations) {
     for (uint32_t i = 0; i < 2; ++i) {
       bool subpass_has_attachments = i != 0;
-      // FSI always uses Xenos' MSAA sample positions.
-      if (subpass_has_attachments && !REXCVAR_GET(xenos_sample_positions)) {
-        continue;
-      }
       // Draws without attachments can change sample counts within a render
       // pass, so they need variable sample locations.
       if (!subpass_has_attachments && !device_properties.variableSampleLocations) {
@@ -2052,10 +2050,11 @@ void VulkanRenderTargetCache::GetLastUpdateRenderingAttachments(
   for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
     VkRenderingAttachmentInfo& color_attachment = color_attachments[i];
     std::memset(&color_attachment, 0, sizeof(VkRenderingAttachmentInfo));
+    // Unused slots below a used one are counted in colorAttachmentCount too.
+    color_attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     if (!(key.depth_and_color_used & (1 << (1 + i)))) {
       continue;
     }
-    color_attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     color_attachment_count = i + 1;
     if (!rts[1 + i]) {
       continue;

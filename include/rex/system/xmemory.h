@@ -20,6 +20,7 @@
 #include <rex/memory/utils.h>
 #include <rex/ppc/func.h>  // PPCFunc type
 #include <rex/system/mmio_handler.h>
+#include <rex/system/memory_watch_stats.h>
 #include <rex/thread/mutex.h>
 
 namespace rex::stream {
@@ -351,7 +352,8 @@ class PhysicalHeap : public BaseHeap {
                uint32_t* old_protect = nullptr) override;
 
   void EnableAccessCallbacks(uint32_t physical_address, uint32_t length,
-                             bool enable_invalidation_notifications, bool enable_data_providers);
+                             bool enable_invalidation_notifications, bool enable_data_providers,
+                             MemoryWatchSource source = MemoryWatchSource::kOther);
   // Returns true if any page in the range was watched. With
   // invalidate_unwatched the callbacks are raised even when no watch is armed,
   // for a caller that knows the range is about to change rather than one
@@ -365,6 +367,9 @@ class PhysicalHeap : public BaseHeap {
 
  protected:
   bool IsHostPageWriteWatched(uint32_t host_page_number) const override;
+  void ProtectWatchRange(uint32_t first, uint32_t count, PageAccess access,
+                         MemoryWatchOperation operation,
+                         MemoryWatchSource source = MemoryWatchSource::kOther);
 
   // Allocation on these heaps delegates to parent_heap_, whose own reconcile
   // pass takes the global critical region. Acquire whenever this heap or its
@@ -419,6 +424,14 @@ class Memory {
   // This may fail if the host address space could not be reserved or the
   // mapping to the file system fails.
   bool Initialize();
+
+  // Configure only before worker threads start (also usable by isolated tests).
+  void SetMemoryWatchStatsEnabled(bool enabled);
+  bool memory_watch_stats_enabled() const { return watch_diagnostics_.enabled(); }
+  void AdvanceMemoryWatchStatsFrame();
+  MemoryWatchSnapshot TakeMemoryWatchStats();
+  void RecordSharedMemoryInvalidation(uint32_t requested, uint32_t expanded,
+                                     uint32_t valid, uint32_t gpu, bool exact);
 
   // Resets all memory to zero and resets all allocations.
   void Reset();
@@ -549,7 +562,8 @@ class Memory {
   // snapped to system page boundaries.
   void EnablePhysicalMemoryAccessCallbacks(uint32_t physical_address, uint32_t length,
                                            bool enable_invalidation_notifications,
-                                           bool enable_data_providers);
+                                           bool enable_data_providers,
+                                           MemoryWatchSource source = MemoryWatchSource::kOther);
 
   // Forces triggering of watch callbacks for a virtual address range if pages
   // are watched there and unwatching them. Returns whether any page was
@@ -677,6 +691,7 @@ class Memory {
   friend class BaseHeap;
 
   friend class PhysicalHeap;
+  MemoryWatchDiagnostics watch_diagnostics_;
   rex::thread::global_critical_region global_critical_region_;
   std::vector<std::pair<PhysicalMemoryInvalidationCallback, void*>*>
       physical_memory_invalidation_callbacks_;

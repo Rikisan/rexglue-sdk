@@ -221,10 +221,22 @@ void FillSystemConstants(const RegisterFile& regs, const SystemConstantsInput& i
     auto color_info = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[i]);
     int32_t color_exp_bias = color_info.color_exp_bias;
     float scale = std::ldexp(1.0f, color_exp_bias);
+    float alpha_scale = scale;
     if (input.fixed16_color_targets & (uint32_t(1) << i)) {
-      scale *= 1024.0f / 32767.0f;
+      bool color_remapped, alpha_remapped;
+      draw_util::GetFixed16RemappedOutputs(
+          regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[i]),
+          color_info.color_format == xenos::ColorRenderTargetFormat::k_16_16_16_16,
+          (input.color_mask >> (4 * i + 3)) & 1, color_remapped, alpha_remapped);
+      if (color_remapped) {
+        scale *= 1024.0f / 32767.0f;
+      }
+      if (alpha_remapped) {
+        alpha_scale *= 1024.0f / 32767.0f;
+      }
     }
     out.color_exp_bias[i] = scale;
+    out.color_alpha_exp_bias[i] = alpha_scale;
   }
 }
 

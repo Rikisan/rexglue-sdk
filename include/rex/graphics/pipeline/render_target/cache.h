@@ -604,7 +604,7 @@ class RenderTargetCache {
   // (vulkan_render_target_update_reuse, ForzaHorizon1-ReImagined 0340). Host
   // render targets only.
   struct UpdateInputs {
-    uint32_t values[10] = {};
+    uint32_t values[13] = {};
     bool operator==(const UpdateInputs& other) const {
       return std::memcmp(values, other.values, sizeof(values)) == 0;
     }

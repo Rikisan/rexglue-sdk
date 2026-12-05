@@ -482,6 +482,7 @@ void SpirvShaderTranslator::StartTranslation() {
       {"motion_capture_base", offsetof(SystemConstants, motion_capture_base), type_uint_},
       {"motion_capture_mask", offsetof(SystemConstants, motion_capture_mask), type_uint_},
       {"motion_capture_tag", offsetof(SystemConstants, motion_capture_tag), type_uint_},
+      {"color_alpha_exp_bias", offsetof(SystemConstants, color_alpha_exp_bias), type_float4_},
   };
   id_vector_temp_.clear();
   id_vector_temp_.reserve(rex::countof(system_constants));
@@ -3857,21 +3858,42 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
         builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
                                     id_vector_temp_),
         spv::NoPrecision);
-    // X - pixel X .0 in the magnitude, is back-facing in the sign bit.
+    // One host pixel does the memory export of its guest pixel, so there the
+    // position is that guest pixel's, (4 * x + 2) / scale4 as the export
+    // selection computes it. Otherwise truncating before the scale inversion
+    // keeps the host pixel's place within the guest pixel.
     assert_true(input_fragment_coordinates_ != spv::NoResult);
-    id_vector_temp_.clear();
-    id_vector_temp_.push_back(const_int_0_);
-    spv::Id param_gen_x = builder_->createUnaryBuiltinCall(
-        type_float_, ext_inst_glsl_std_450_, GLSLstd450Floor,
-        builder_->createLoad(
-            builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
-                                        id_vector_temp_),
-            spv::NoPrecision));
-    if (GetCurrentDrawResolutionScale4X() > 4) {
-      param_gen_x = builder_->createNoContractionBinOp(
-          spv::OpFMul, type_float_, param_gen_x,
-          builder_->makeFloatConstant(4.0f / float(GetCurrentDrawResolutionScale4X())));
-    }
+    bool param_gen_guest_pixel = current_shader().memexport_eM_written() != 0;
+    auto param_gen_position = [&](int component, uint32_t scale4) -> spv::Id {
+      id_vector_temp_.clear();
+      id_vector_temp_.push_back(builder_->makeIntConstant(component));
+      spv::Id position = builder_->createLoad(
+          builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
+                                      id_vector_temp_),
+          spv::NoPrecision);
+      if (scale4 > 4 && param_gen_guest_pixel) {
+        spv::Id guest = builder_->createBinOp(
+            spv::OpUDiv, type_uint_,
+            builder_->createBinOp(
+                spv::OpIAdd, type_uint_,
+                builder_->createBinOp(
+                    spv::OpShiftLeftLogical, type_uint_,
+                    builder_->createUnaryOp(spv::OpConvertFToU, type_uint_, position),
+                    builder_->makeUintConstant(2)),
+                builder_->makeUintConstant(2)),
+            builder_->makeUintConstant(scale4));
+        return builder_->createUnaryOp(spv::OpConvertUToF, type_float_, guest);
+      }
+      position = builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_,
+                                                  GLSLstd450Floor, position);
+      if (scale4 > 4) {
+        position = builder_->createNoContractionBinOp(
+            spv::OpFMul, type_float_, position, builder_->makeFloatConstant(4.0f / float(scale4)));
+      }
+      return position;
+    };
+    // X - pixel X .0 in the magnitude, is back-facing in the sign bit.
+    spv::Id param_gen_x = param_gen_position(0, GetCurrentDrawResolutionScale4X());
     param_gen_x = builder_->createBinOp(
         spv::OpFAdd, type_float_, param_gen_x,
         builder_->createCompositeExtract(param_gen_window_offset, type_float_, 0));
@@ -3898,19 +3920,7 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
                   const_sign_bit)));
     }
     // Y - pixel Y .0 in the magnitude, is point in the sign bit.
-    id_vector_temp_.clear();
-    id_vector_temp_.push_back(builder_->makeIntConstant(1));
-    spv::Id param_gen_y = builder_->createUnaryBuiltinCall(
-        type_float_, ext_inst_glsl_std_450_, GLSLstd450Floor,
-        builder_->createLoad(
-            builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
-                                        id_vector_temp_),
-            spv::NoPrecision));
-    if (GetCurrentDrawResolutionScale4Y() > 4) {
-      param_gen_y = builder_->createNoContractionBinOp(
-          spv::OpFMul, type_float_, param_gen_y,
-          builder_->makeFloatConstant(4.0f / float(GetCurrentDrawResolutionScale4Y())));
-    }
+    spv::Id param_gen_y = param_gen_position(1, GetCurrentDrawResolutionScale4Y());
     param_gen_y = builder_->createBinOp(
         spv::OpFAdd, type_float_, param_gen_y,
         builder_->createCompositeExtract(param_gen_window_offset, type_float_, 1));

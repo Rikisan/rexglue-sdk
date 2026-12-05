@@ -89,9 +89,10 @@ REXCVAR_DEFINE_BOOL(gpu_shader_translation_memo, true, "GPU",
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(xenos_sample_positions, false, "GPU",
-                    "Rasterize 2x and 4x MSAA render targets at the Xenos sample positions, like "
-                    "real hardware, if the GPU and driver support it.\n"
-                    "Only applies to RTV/FBO - ROV/FSI render targets always use Xenos positions "
+                    "Direct3D 12: rasterize 2x and 4x MSAA render targets at the Xenos sample "
+                    "positions, like real hardware, if the GPU and driver support it. Vulkan "
+                    "always does where the device supports sample locations.\n"
+                    "Only applies to RTV - ROV render targets always use Xenos positions "
                     "since they safely map coverage and calculate depth in-shader.");
 // Used by both the DXBC and the SPIR-V translators.
 REXCVAR_DEFINE_BOOL(texture_point_snap, false, "GPU",

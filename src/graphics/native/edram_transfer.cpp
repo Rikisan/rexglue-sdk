@@ -19,6 +19,7 @@
 #include <string>
 
 #include <rex/graphics/native/edram_ownership.h>
+#include <rex/graphics/native/gpu_operation_scope.h>
 #include <rex/graphics/native/render_targets.h>
 #include <rex/graphics/native/submission.h>
 #include <rex/cvar.h>
@@ -1099,6 +1100,9 @@ void EdramTransfers::Transfer(RenderTarget& dst, RenderTarget& src, uint32_t par
   }
 
   // Host scissor rectangles.
+  GpuOperationScope operation(*submitter_);
+  std::array<int32_t, 4> operation_bounds{INT32_MAX, INT32_MAX, 0, 0};
+  uint64_t operation_pixels = 0;
   std::vector<VkRect2D> scissors;
   scissors.reserve(rects.size());
   for (const Rect& rect : rects) {
@@ -1120,6 +1124,13 @@ void EdramTransfers::Transfer(RenderTarget& dst, RenderTarget& src, uint32_t par
     scissor.offset = {host.left, host.top};
     scissor.extent = {uint32_t(host.right - host.left), uint32_t(host.bottom - host.top)};
     scissors.push_back(scissor);
+    if (operation) {
+      operation_bounds[0] = std::min(operation_bounds[0], guest.left);
+      operation_bounds[1] = std::min(operation_bounds[1], guest.top);
+      operation_bounds[2] = std::max(operation_bounds[2], guest.right);
+      operation_bounds[3] = std::max(operation_bounds[3], guest.bottom);
+      operation_pixels += uint64_t(scissor.extent.width) * scissor.extent.height;
+    }
   }
   if (scissors.empty()) {
     return;
@@ -1128,6 +1139,16 @@ void EdramTransfers::Transfer(RenderTarget& dst, RenderTarget& src, uint32_t par
   CommandRecorder* command_buffer = submitter_->OpenOutsideRenderPass(RenderPassEnd::kEdram);
   if (command_buffer == nullptr) {
     return;
+  }
+  if (operation) {
+    GpuOperationKey key;
+    key.source = DescribeGpuSurface(src);
+    key.destination = DescribeGpuSurface(dst);
+    key.rect = operation_bounds;
+    key.variant = parts | (uint32_t(sample_shading) << 8) | (uint32_t(stencil_export) << 9) |
+                  (uint32_t(stencil_sample_mask) << 10);
+    operation.Begin(key);
+    operation.Count(scissors.size(), operation_pixels);
   }
   render_targets_->Transition(command_buffer, src,
                               src.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
@@ -1193,6 +1214,7 @@ void EdramTransfers::Transfer(RenderTarget& dst, RenderTarget& src, uint32_t par
       for (const VkRect2D& scissor : scissors) {
         command_buffer->CmdVkSetScissor(0, 1, &scissor);
         command_buffer->CmdVkDraw(3, 1, 0, 0);
+        operation.Count(0, 0, 1);  // Issued, including conditionally skipped stencil draws.
       }
     }
   };

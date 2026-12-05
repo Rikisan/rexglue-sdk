@@ -1124,14 +1124,6 @@ uint32_t CommandProcessor::GetResolveReadbackLength(uint32_t written_address,
   // destination format and texel size derivation that GetResolveInfo
   // calculated the written extent with.
   uint32_t pixel_size_log2 = draw_util::GetResolveDownscalePixelSizeLog2(copy_dest_info);
-  if (pixel_size_log2 > 3) {
-    // 128bpp - not supported by the tiled scaled addressing reversal in the
-    // downscale shader.
-    REXGPU_DEBUG(
-        "Skipping readback of a resolution-scaled resolve to a 128bpp "
-        "destination - not supported by the downscale shader");
-    return 0;
-  }
   // The scaled addressing is periodic per guest group - the written extent
   // must be group-aligned for the reversal to be valid (tiled destinations
   // are 32x32-tile-aligned, so this normally holds).
@@ -2096,7 +2088,9 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
   // the packet. Only type 3 packets are affected.
   // We also skip predicated swaps, as they are never valid (probably?).
   current_packet_predicated_ = (packet & 1) != 0;
-  if (packet & 1) {
+  // The draw batch owns an inner predicate; its outer wrapper must never
+  // predicate the register writes. Let its validator reject a bad wrapper.
+  if ((packet & 1) && opcode != draw::kOpcode) {
     bool any_pass = (bin_select_ & bin_mask_) != 0;
     if (!any_pass || opcode == PM4_XE_SWAP) {
       reader->AdvanceRead(count * sizeof(uint32_t));
@@ -2106,6 +2100,9 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
 
   bool result = false;
   switch (opcode) {
+    case draw::kOpcode:
+      result = ExecuteRegisterDraw(reader, packet, count);
+      break;
     case title::kSceneOpcode:
       result = ExecuteTitleScene(reader, count);
       break;
@@ -2379,6 +2376,9 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
 #endif
   rex::perf::Profiler::Flip();
 
+  if (memory_->memory_watch_stats_enabled()) {
+    memory_->AdvanceMemoryWatchStatsFrame();
+  }
   SharedMemory* stats_shared_memory = GetSharedMemoryForStats();
   if (int32_t interval = REXCVAR_GET(frame_stats_interval); interval > 0) {
     frame_stats_enabled_ = true;
@@ -2454,6 +2454,12 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
           REXGPU_INFO("Tiled draws: {}", tiled_line.empty() ? std::string("no draws") : tiled_line);
         }
         tiled_draw_survey_.ResetCounts();
+        if (memory_->memory_watch_stats_enabled()) {
+          for (const auto& line : memory::FormatMemoryWatchStats(
+                   memory_->TakeMemoryWatchStats(), summary.frames, freq)) {
+            REXGPU_INFO("Memory watch: {}", line);
+          }
+        }
         if (stats_shared_memory) {
           REXGPU_INFO("Shared memory uploads: {}",
                       stats_shared_memory->FormatUploadStats(stats_shared_memory->TakeUploadStats(),
@@ -2461,6 +2467,9 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
         }
       }
     } else {
+      if (memory_->memory_watch_stats_enabled()) {
+        memory_->TakeMemoryWatchStats();
+      }
       // The first window: the renderer's counts from before are dropped.
       RendererFrameCounters renderer_counters;
       CollectRendererFrameCounters(renderer_counters);
@@ -2478,6 +2487,9 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
     frame_stats_idle_ticks_ = 0;
     frame_stats_wait_reg_ticks_ = 0;
   } else if (frame_stats_last_swap_tick_) {
+    if (memory_->memory_watch_stats_enabled()) {
+      memory_->TakeMemoryWatchStats();
+    }
     // Switched off while running: start over when it is switched on again, so
     // no frame time spans the off period and no partial window carries over.
     frame_stats_enabled_ = false;

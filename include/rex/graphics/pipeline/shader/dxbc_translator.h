@@ -429,6 +429,10 @@ class DxbcShaderTranslator : public ShaderTranslator {
     float param_gen_window_offset[2];
     uint32_t param_gen_window_offset_padding[2];
 
+    // color_exp_bias for the alpha: host render targets remapping 16-bit
+    // fixed formats to SNORM remap it only where it's stored and written.
+    float color_alpha_exp_bias[4];
+
    private:
     friend class DxbcShaderTranslator;
 
@@ -485,6 +489,8 @@ class DxbcShaderTranslator : public ShaderTranslator {
       kTextureIntegerScaleBits,
 
       kParamGenWindowOffset,
+
+      kColorAlphaExpBias,
 
       kCount,
     };

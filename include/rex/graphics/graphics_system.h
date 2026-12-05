@@ -70,6 +70,8 @@ class GraphicsSystem : public system::IGraphicsSystem {
 
   RegisterFile* register_file() { return &register_file_; }
   CommandProcessor* command_processor() const { return command_processor_.get(); }
+  uint32_t GetRegisterDrawProtocolVersion() const override;
+  bool QueryRegisterDrawStats(uint64_t* values, uint32_t count) const override;
   uint32_t GetTitleSceneProtocolVersion() const override;
   bool QueryTitleSceneStats(uint64_t* values, uint32_t count) const override;
 

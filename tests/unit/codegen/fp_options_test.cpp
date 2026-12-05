@@ -126,3 +126,49 @@ TEST_CASE("Operands known to be inside the single range are not tested", "[codeg
   CHECK(Count(code, "<1>(ctx.f5.f64, ctx.f1.f64)") + Count(code, "<1>(f5.f64, f1.f64)") == 1);
   CHECK(Count(code, "<1>(ctx.f2.f64, ctx.f3.f64)") + Count(code, "<1>(f2.f64, f3.f64)") == 1);
 }
+
+// vrefp v1,v2; vrsqrtefp v1,v2; vexptefp v1,v2; vlogefp v1,v2;
+// vaddfp v1,v2,v3; vsubfp v1,v2,v3; vmaddfp v1,v2,v4,v3; vnmsubfp v1,v2,v4,v3;
+// vmaxfp v1,v2,v3; vminfp v1,v2,v3; blr
+const std::vector<uint32_t> kVectorFpWords = {0x1020110A, 0x1020114A, 0x1020118A, 0x102011CA,
+                                              0x1022180A, 0x1022184A, 0x1022192E, 0x1022192F,
+                                              0x10221C0A, 0x10221C4A, 0x4E800020};
+
+TEST_CASE("host_vector_math_functions decides which functions get the host math",
+          "[codegen][vmx]") {
+  // Not listed (the default): the console's forms, no flag read.
+  const std::string exact = Emit(RecompilerConfig{}, kVectorFpWords);
+  INFO(exact);
+  CHECK(Count(exact, "vhost") == 0);
+  CHECK(Count(exact, "_or_host") == 0);
+  CHECK(Count(exact, "vec_estimate<rex::ppc::estimate_reciprocal>(") == 1);
+  CHECK(Count(exact, "vec_estimate<rex::ppc::estimate_reciprocal_sqrt>(") == 1);
+  CHECK(Count(exact, "rex::ppc::vec_arith_result(") == 2);
+  CHECK(Count(exact, "rex::ppc::vec_madd(") == 1);
+  CHECK(Count(exact, "rex::ppc::vec_nmsub(") == 1);
+  CHECK(Count(exact, "rex::ppc::vec_max(") == 1);
+  CHECK(Count(exact, "rex::ppc::vec_min(") == 1);
+
+  // Listed: the flag read once on entry, passed to every helper with a host form.
+  RecompilerConfig listed;
+  listed.hostVectorMathFunctions.insert(kText);
+  const std::string host = Emit(listed, kVectorFpWords);
+  INFO(host);
+  CHECK(Count(host, "const bool vhost = rex::ppc::vec_estimate_host.load(") == 1);
+  CHECK(Count(host, "vec_estimate_or_host<rex::ppc::estimate_reciprocal>(") == 1);
+  CHECK(Count(host, "vec_estimate_or_host<rex::ppc::estimate_reciprocal_sqrt>(") == 1);
+  CHECK(Count(host, "rex::ppc::vec_arith_result_or_host(") == 2);
+  CHECK(Count(host, "rex::ppc::vec_madd_or_host(") == 1);
+  CHECK(Count(host, "rex::ppc::vec_nmsub_or_host(") == 1);
+  CHECK(Count(host, "rex::ppc::vec_max_or_host(") == 1);
+  CHECK(Count(host, "rex::ppc::vec_min_or_host(") == 1);
+  CHECK(Count(host, ", vhost))") == 8);
+  // vexptefp and vlogefp have no host form.
+  CHECK(Count(host, "vec_estimate<rex::ppc::estimate_pow2>(") == 1);
+  CHECK(Count(host, "vec_estimate<rex::ppc::estimate_log2>(") == 1);
+
+  // Another function listed: this one is as the default.
+  RecompilerConfig other;
+  other.hostVectorMathFunctions.insert(kText + 0x100);
+  CHECK(Emit(other, kVectorFpWords) == exact);
+}

@@ -26,6 +26,7 @@
 #include <vector>
 
 #include <rex/graphics/frame_stats.h>
+#include <rex/graphics/register_draw.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/register_groups.h>
 #include <rex/graphics/tiled_draw_survey.h>
@@ -147,6 +148,16 @@ class CommandProcessor {
 
   void CallInThread(std::function<void()> fn);
 
+  // Ordered register/draw batches (register_draw.h), carried in the stream.
+  // Implemented by the common processor; custom plugins may opt out.
+  virtual uint32_t GetRegisterDrawProtocolVersion() const { return draw::kVersion; }
+  bool QueryRegisterDrawStats(uint64_t* values, uint32_t count) const {
+    if (!values || count < 3) return false;
+    values[0] = register_draw_consumed_.load(std::memory_order_relaxed);
+    values[1] = register_draw_completed_.load(std::memory_order_relaxed);
+    values[2] = register_draw_rejected_.load(std::memory_order_relaxed);
+    return true;
+  }
   // Title scene markers (title_scene.h): titles negotiate the version before
   // emitting them. The stream, rather than CallInThread, provides ordering
   // with state, queries and fences.
@@ -571,6 +582,8 @@ class CommandProcessor {
                                           uint32_t count);
   bool ExecutePacketType3Draw(memory::RingBuffer* reader, uint32_t packet, const char* opcode_name,
                               uint32_t viz_query_condition, uint32_t count_remaining);
+  bool ExecuteRegisterDraw(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
+  std::atomic<uint64_t> register_draw_consumed_{0}, register_draw_completed_{0}, register_draw_rejected_{0};
   bool ExecuteTitleScene(memory::RingBuffer* reader, uint32_t count);
   std::atomic<uint64_t> title_scene_consumed_{0}, title_scene_completed_{0}, title_scene_failed_{0};
   std::atomic<uint64_t> title_scene_views_accepted_{0}, title_scene_last_view_source_{0};

@@ -96,6 +96,11 @@ REXCVAR_DEFINE_BOOL(native_defer_full_resolve_loads, false, "GPU",
                     "after a compatible single scaled resolve wholly covers the view. "
                     "Keeps dirty data and eager fallback; disabled for the context after memexport")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(native_batch_vertex_ranges, false, "GPU",
+                    "Experimental Native vertex uploads: request all vertex and pixel shader "
+                    "vertex-buffer ranges of a draw together, merging overlapping pages before "
+                    "their validation, protection, hashing and upload. Off: one request per fetch")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_DOUBLE(native_resolution_scale, 0.0, "GPU",
                       "Native renderer: the draw resolution scale in steps of 0.25 (1.5 = "
                       "1920x1080 for a 1280x720 game, up to 4); 0: resolution_scale. Read at start")
@@ -403,6 +408,37 @@ uint64_t NativeCommandProcessor::CompletedFrame() {
   return completed_frame_;
 }
 
+uint32_t NativeCommandProcessor::InternGpuPass(
+    RenderTarget* const color[xenos::kMaxColorRenderTargets], const RenderTarget* depth,
+    VkExtent2D extent) {
+  static_assert(GpuPassKey::kColorCount == xenos::kMaxColorRenderTargets);
+  auto pass_target = [](const RenderTarget* target) {
+    GpuPassTarget out;
+    if (target) {
+      out.present = true;
+      out.format = target->format;
+      out.base_tiles = target->base_tiles;
+      out.pitch = target->pitch;
+      out.msaa = uint32_t(target->msaa);
+      out.scale4 = target->scale4;
+    }
+    return out;
+  };
+  GpuPassKey key;
+  bool any = depth != nullptr;
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    key.color[i] = pass_target(color[i]);
+    any |= color[i] != nullptr;
+  }
+  key.depth = pass_target(depth);
+  if (any) {
+    // Without targets the extent follows the draw: one pass for them all.
+    key.width = extent.width;
+    key.height = extent.height;
+  }
+  return submitter_.gpu_passes().Intern(key);
+}
+
 void NativeCommandProcessor::InvalidateGpuMemory() {
   if (shared_memory_) {
     shared_memory_->InvalidateAllPages();
@@ -495,6 +531,28 @@ void NativeCommandProcessor::CollectRendererFrameCounters(RendererFrameCounters&
   uint64_t gpu_kind_marks_dropped;
   submitter_.TakeGpuKindNs(gpu_kind_ns, gpu_kind_marks_dropped);
   Submitter::Counters submitter_counters = submitter_.TakeCounters();
+  const auto readback_counters = readback_.TakeCounters();
+  if (submitter_.gpu_time_by_operation()) {
+    const auto rows = submitter_.gpu_operations().Take();
+    for (const auto& line : submitter_.gpu_operations().Format(
+             rows, double(counters.frames), 24,
+             [](uint32_t kind) { return GpuKindName(GpuKind(kind)); })) {
+      REXGPU_INFO("Native {}", line);
+    }
+  }
+  if (submitter_.gpu_time_by_pass()) {
+    // native_gpu_time_by_pass, of the same submissions: its own lines, before
+    // the "Renderer:" line (taken in the first window too, which is dropped).
+    static constexpr size_t kGpuPassRowsLogged = 24;
+    const std::vector<GpuPassTable::Row> pass_rows = submitter_.gpu_passes().Take();
+    if (counters.frames) {
+      for (const std::string& line : submitter_.gpu_passes().Format(
+               pass_rows, double(counters.frames), kGpuPassRowsLogged, double(counters.gpu_ns),
+               [](uint32_t reason) { return RenderPassEndName(RenderPassEnd(reason)); })) {
+        REXGPU_INFO("Native {}", line);
+      }
+    }
+  }
   counters.submissions += submitter_counters.submissions;
   counters.draw_render_passes += submitter_counters.render_passes;
   counters.draw_pipeline_binds += stats_pipeline_binds_;
@@ -573,6 +631,23 @@ void NativeCommandProcessor::CollectRendererFrameCounters(RendererFrameCounters&
         double(submitter_counters.thread_wait_ticks) * ms_per_tick / frames,
         double(stats_scaled_view_lookups_) / frames,
         double(stats_scaled_view_computed_) / frames, resolver_.texture_count());
+    detail += fmt::format(
+        "; vertex ranges a frame: total {:.1f}, individual requests {:.1f}, batches {:.1f}",
+        double(stats_vertex_ranges_) / frames, double(stats_vertex_range_requests_) / frames,
+        double(stats_vertex_range_batches_) / frames);
+    detail += fmt::format(
+        "; deferred readback a frame: copies {:.1f}, early submits {:.1f}, completions {:.1f}, "
+        "waits {:.1f}, wait ms {:.2f}, invalidated mappings {:.1f}, cached mappings {:.1f}, "
+        "allocations {:.1f}, staged MiB {:.2f}",
+        double(readback_counters.copies) / frames,
+        double(readback_counters.early_submissions) / frames,
+        double(readback_counters.completion_requests) / frames,
+        double(readback_counters.waits) / frames,
+        double(readback_counters.wait_ticks) * ms_per_tick / frames,
+        double(readback_counters.invalidated_ranges) / frames,
+        double(readback_counters.cached_ranges) / frames,
+        double(readback_counters.allocations) / frames,
+        double(readback_counters.copy_bytes) / (1048576.0 * frames));
     if (stats_submission_splits_) {
       detail += fmt::format("; submissions ended for vulkan_submission_draw_limit a frame {:.1f}",
                             double(stats_submission_splits_) / frames);
@@ -607,13 +682,29 @@ void NativeCommandProcessor::CollectRendererFrameCounters(RendererFrameCounters&
           "; resolves into textures a frame {:.1f} (not: format {:.1f}, red/blue unswizzled "
           "{:.1f}, memory not valid {:.1f}, none {:.1f}), images not written {:.1f}, copied "
           "from the render target without an image {:.1f}",
-          double(into[size_t(NativeTextureCache::ResolveCopy::kCopied)]) / frames,
+          double(into[size_t(NativeTextureCache::ResolveCopy::kCopied)] +
+                 into[size_t(NativeTextureCache::ResolveCopy::kShared)]) / frames,
           double(into[size_t(NativeTextureCache::ResolveCopy::kFormat)]) / frames,
           double(into[size_t(NativeTextureCache::ResolveCopy::kSwap)]) / frames,
           double(into[size_t(NativeTextureCache::ResolveCopy::kNotMarked)]) / frames,
           double(into[size_t(NativeTextureCache::ResolveCopy::kNoTexture)]) / frames,
           double(resolve_stats.images_skipped) / frames,
           double(resolve_stats.images_direct) / frames);
+      if (texture_cache_->resolve_image_sharing_enabled()) {
+        const auto sharing = texture_cache_->TakeResolveSharingStats();
+        detail += fmt::format(
+            "; resolve sharing a frame: candidates {:.2f}, shared {:.2f}, fallback {:.2f}, "
+            "detached {:.2f}, replaced {:.2f}, sampled {:.2f}, live aliases {}, cow {:.2f}, reuse {:.2f}, allocations {:.2f}; "
+            "resolve sharing guards a frame: source {:.2f}, shape {:.2f}, format {:.2f}, signed {:.2f}, memory {:.2f}",
+            double(sharing.candidates) / frames, double(sharing.shared) / frames,
+            double(sharing.fallback) / frames, double(sharing.detached) / frames,
+            double(sharing.replaced) / frames, double(sharing.sampled) / frames, sharing.live,
+            double(resolve_stats.sharing_cow) / frames, double(resolve_stats.sharing_reused) / frames,
+            double(resolve_stats.sharing_allocated) / frames,
+            double(sharing.guards[0]) / frames, double(sharing.guards[1]) / frames,
+            double(sharing.guards[2]) / frames, double(sharing.guards[3]) / frames,
+            double(sharing.guards[4]) / frames);
+      }
     }
     detail += fmt::format(
         "; binding work per frame: uniform requests {:.0f}, bytes {:.0f}, "
@@ -702,6 +793,9 @@ void NativeCommandProcessor::CollectRendererFrameCounters(RendererFrameCounters&
   stats_binding_views_reused_ = 0;
   stats_copy_resolve_ticks_ = 0;
   stats_copy_readback_ticks_ = 0;
+  stats_vertex_ranges_ = 0;
+  stats_vertex_range_requests_ = 0;
+  stats_vertex_range_batches_ = 0;
   stats_scaled_view_lookups_ = 0;
   stats_scaled_view_computed_ = 0;
   stats_large_coverage_ = {};
@@ -1515,7 +1609,7 @@ void NativeCommandProcessor::ReadbackResolve(uint32_t written_start, uint32_t wr
     if (DeferResolveReadback(written_start, length, true, kNoPieces)) {
       return;
     }
-    readback_.CompleteDeferred(readback_ranges_.data(), 1, readback_data_);
+    readback_.CompleteDeferred(readback_ranges_.data(), 1, readback_data_, frame_stats_enabled());
   } else {
     readback_.ReadNow(readback_ranges_.data(), 1, readback_data_);
   }
@@ -1534,7 +1628,7 @@ void NativeCommandProcessor::CompleteDeferredReadbacks(const ResolveFetch* fetch
   for (size_t i = 0; i < count; ++i) {
     readback_ranges_.emplace_back(fetches[i].address, fetches[i].length);
   }
-  readback_.CompleteDeferred(readback_ranges_.data(), count, data_out);
+  readback_.CompleteDeferred(readback_ranges_.data(), count, data_out, frame_stats_enabled());
 }
 
 void NativeCommandProcessor::ReadBackResolvesNow(const ResolveFetch* fetches, size_t count,
@@ -1552,7 +1646,8 @@ void NativeCommandProcessor::ReadBackResolvesNow(const ResolveFetch* fetches, si
 }
 
 bool NativeCommandProcessor::RequestVertexBuffers(
-    const Shader& shader, const Shader::HostVertexShaderType* host_vertex_shader_type) {
+    const Shader& shader, const Shader::HostVertexShaderType* host_vertex_shader_type,
+    bool defer_uploads) {
   const RegisterFile& regs = *register_file_;
   const Shader::ConstantRegisterMap& constant_map = shader.constant_register_map();
   for (uint32_t i = 0; i < uint32_t(rex::countof(constant_map.vertex_fetch_bitmap)); ++i) {
@@ -1576,7 +1671,7 @@ bool NativeCommandProcessor::RequestVertexBuffers(
         draw_util::GetVertexFetchReadRange(regs, shader, *host_vertex_shader_type, vfetch_index,
                                            vfetch_start, vfetch_length);
       }
-      if (!shared_memory_->RequestRange(vfetch_start, vfetch_length,
+      if (!defer_uploads && !shared_memory_->RequestRange(vfetch_start, vfetch_length,
                                         SharedMemory::RequestKind::kVertex)) {
         REXGPU_ERROR("Native renderer: failed to request vertex data at {:08X} ({} bytes)",
                      vfetch_start, vfetch_length);
@@ -1945,9 +2040,22 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // Vertex data the shaders fetch.
   phase_timer.Next(DrawPhase::kVertexData);
   draw_read_ranges_.clear();
-  if (!RequestVertexBuffers(*vertex_shader, &primitive_processing_result.host_vertex_shader_type) ||
-      (pixel_shader && !RequestVertexBuffers(*pixel_shader, nullptr))) {
+  const bool batch_vertex_ranges = REXCVAR_GET(native_batch_vertex_ranges);
+  if (!RequestVertexBuffers(*vertex_shader, &primitive_processing_result.host_vertex_shader_type,
+                            batch_vertex_ranges) ||
+      (pixel_shader && !RequestVertexBuffers(*pixel_shader, nullptr, batch_vertex_ranges))) {
     return true;
+  }
+  stats_vertex_ranges_ += draw_read_ranges_.size();
+  if (batch_vertex_ranges && !draw_read_ranges_.empty()) {
+    ++stats_vertex_range_batches_;
+    if (!shared_memory_->RequestRanges(draw_read_ranges_.data(), draw_read_ranges_.size(),
+                                       SharedMemory::RequestKind::kVertex)) {
+      REXGPU_ERROR("Native renderer: failed to request the draw's vertex ranges");
+      return true;
+    }
+  } else {
+    stats_vertex_range_requests_ += draw_read_ranges_.size();
   }
   // The memory the shaders export to, up to date in the shared memory (the
   // draw may write only part of it), and its extent for the barrier. Unknown
@@ -2640,6 +2748,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   constants_input.shader_32bit_index_dma = shader_32bit_index_dma;
   constants_input.viewport_info = &viewport_info;
   constants_input.fixed16_color_targets = fixed16_color_targets;
+  constants_input.color_mask = color_mask;
   constants_input.texture_cache = texture_cache_.get();
   constants_input.used_texture_mask = used_texture_mask;
   constants_input.image_view_format_swizzle = device_properties.imageViewFormatSwizzle;
@@ -3008,7 +3117,15 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
 
   // In the render pass (kept open across draws to the same targets).
   phase_timer.Next(DrawPhase::kPass);
-  CommandRecorder* command_buffer = submitter_.EnterRenderPass(render_pass, framebuffer, extent);
+  // native_gpu_time_by_pass, debug labels (gpu_debug_markers): the pass a new
+  // render pass is for, by its targets (the open one keeps its own).
+  uint32_t gpu_pass = Submitter::kNoGpuPass;
+  if (submitter_.wants_gpu_passes() &&
+      !submitter_.IsRenderPassOpen(render_pass, framebuffer, extent)) {
+    gpu_pass = InternGpuPass(color_targets, depth_target, extent);
+  }
+  CommandRecorder* command_buffer =
+      submitter_.EnterRenderPass(render_pass, framebuffer, extent, gpu_pass);
   if (command_buffer == nullptr) {
     return false;
   }
@@ -3195,6 +3312,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
        pixel_shader ? pixel_shader->ucode_data_hash() : 0, vertex_count, false,
        breadcrumb_details}));
   ++frame_draws_recorded_;
+  submitter_.CountGpuPassDraw();
   if (REXCVAR_GET(native_scene_probe_tracking) || scene_frames_) {
     scene_last_draw_frame_ = frame_ + 1; scene_last_draw_ordinal_ = frame_draws_recorded_;
     scene_last_vs_hash_ = vertex_shader->ucode_data_hash();

@@ -62,15 +62,31 @@ namespace rex::codegen {
 // Vector Floating Point Arithmetic
 //=============================================================================
 
+// In a function of host_vector_math_functions, a helper with a host form is
+// called as its `_or_host` form with the function's `vhost`, read once on
+// entry (FunctionNode::emitCpp). Elsewhere: the console's form.
+struct HostForm {
+  const char* suffix;
+  const char* argument;
+};
+
+static HostForm host_form(const BuilderContext& ctx, bool has_host_form = true) {
+  if (has_host_form && ctx.config().hostVectorMathFunctions.contains(ctx.fn.base())) {
+    return {"_or_host", ", vhost"};
+  }
+  return {"", ""};
+}
+
 // vD = vA op vB, with the NaN lanes of rex::ppc::vec_arith_result.
 static void emit_vec_fp_arith(BuilderContext& ctx, const char* simd_op) {
   ctx.emit_set_flush_mode(true);
   const auto a = fmt::format("simde_mm_load_ps({}.f32)", ctx.v(ctx.insn.operands[1]));
   const auto b = fmt::format("simde_mm_load_ps({}.f32)", ctx.v(ctx.insn.operands[2]));
+  const HostForm host = host_form(ctx);
   ctx.println(
-      "\tsimde_mm_store_ps({0}.f32, rex::ppc::vec_arith_result(simde_mm_{1}_ps({2}, {3}), {2}, "
-      "{3}));",
-      ctx.v(ctx.insn.operands[0]), simd_op, a, b);
+      "\tsimde_mm_store_ps({0}.f32, rex::ppc::vec_arith_result{4}(simde_mm_{1}_ps({2}, {3}), "
+      "{2}, {3}{5}));",
+      ctx.v(ctx.insn.operands[0]), simd_op, a, b, host.suffix, host.argument);
 }
 
 bool build_vaddfp(BuilderContext& ctx) {
@@ -93,11 +109,12 @@ bool build_vmulfp128(BuilderContext& ctx) {
 // vnmsubfp128 come here with theirs in that order too.
 static void emit_vec_madd(BuilderContext& ctx, const char* helper) {
   ctx.emit_set_flush_mode(true);
+  const HostForm host = host_form(ctx);
   ctx.println(
-      "\tsimde_mm_store_ps({}.f32, rex::ppc::{}(simde_mm_load_ps({}.f32), "
-      "simde_mm_load_ps({}.f32), simde_mm_load_ps({}.f32)));",
-      ctx.v(ctx.insn.operands[0]), helper, ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]),
-      ctx.v(ctx.insn.operands[3]));
+      "\tsimde_mm_store_ps({}.f32, rex::ppc::{}{}(simde_mm_load_ps({}.f32), "
+      "simde_mm_load_ps({}.f32), simde_mm_load_ps({}.f32){}));",
+      ctx.v(ctx.insn.operands[0]), helper, host.suffix, ctx.v(ctx.insn.operands[1]),
+      ctx.v(ctx.insn.operands[2]), ctx.v(ctx.insn.operands[3]), host.argument);
 }
 
 bool build_vmaddfp(BuilderContext& ctx) {
@@ -110,44 +127,52 @@ bool build_vnmsubfp(BuilderContext& ctx) {
   return true;
 }
 
-// vD = helper(vA, vB), with a helper of rex/ppc/intrinsics.h.
-static void emit_vec_fp_helper(BuilderContext& ctx, const char* helper) {
+// vD = helper(vA, vB), with a helper of rex/ppc/intrinsics.h; has_host_form:
+// it has an `_or_host` form (vec_max, vec_min).
+static void emit_vec_fp_helper(BuilderContext& ctx, const char* helper,
+                               bool has_host_form = false) {
   ctx.emit_set_flush_mode(true);
+  const HostForm host = host_form(ctx, has_host_form);
   ctx.println(
-      "\tsimde_mm_store_ps({}.f32, rex::ppc::{}(simde_mm_load_ps({}.f32), "
-      "simde_mm_load_ps({}.f32)));",
-      ctx.v(ctx.insn.operands[0]), helper, ctx.v(ctx.insn.operands[1]),
-      ctx.v(ctx.insn.operands[2]));
+      "\tsimde_mm_store_ps({}.f32, rex::ppc::{}{}(simde_mm_load_ps({}.f32), "
+      "simde_mm_load_ps({}.f32){}));",
+      ctx.v(ctx.insn.operands[0]), helper, host.suffix, ctx.v(ctx.insn.operands[1]),
+      ctx.v(ctx.insn.operands[2]), host.argument);
 }
 
 bool build_vmaxfp(BuilderContext& ctx) {
-  emit_vec_fp_helper(ctx, "vec_max");
+  emit_vec_fp_helper(ctx, "vec_max", true);
   return true;
 }
 
 bool build_vminfp(BuilderContext& ctx) {
-  emit_vec_fp_helper(ctx, "vec_min");
+  emit_vec_fp_helper(ctx, "vec_min", true);
   return true;
 }
 
 // vrefp, vrsqrtefp, vexptefp, vlogefp and their VMX128 forms: the console's
 // estimates, lane by lane (rex/ppc/estimates.h). Integer arithmetic on the
 // bits, so the result does not depend on the flush mode (a denormal input is
-// a zero, as with VSCR[NJ] set).
-static void emit_vec_estimate(BuilderContext& ctx, const char* estimate) {
+// a zero, as with VSCR[NJ] set). vrefp and vrsqrtefp in a function of
+// host_vector_math_functions take the host's 1/x and 1/sqrt(x) instead while
+// its vhost is set (the vector flush mode applies to those).
+static void emit_vec_estimate(BuilderContext& ctx, const char* estimate,
+                              bool has_host_form = false) {
+  const HostForm host = host_form(ctx, has_host_form);
   ctx.println(
       "\tsimde_mm_store_ps({}.f32, "
-      "rex::ppc::vec_estimate<rex::ppc::{}>(simde_mm_load_ps({}.f32)));",
-      ctx.v(ctx.insn.operands[0]), estimate, ctx.v(ctx.insn.operands[1]));
+      "rex::ppc::vec_estimate{}<rex::ppc::{}>(simde_mm_load_ps({}.f32){}));",
+      ctx.v(ctx.insn.operands[0]), host.suffix, estimate, ctx.v(ctx.insn.operands[1]),
+      host.argument);
 }
 
 bool build_vrefp(BuilderContext& ctx) {
-  emit_vec_estimate(ctx, "estimate_reciprocal");
+  emit_vec_estimate(ctx, "estimate_reciprocal", true);
   return true;
 }
 
 bool build_vrsqrtefp(BuilderContext& ctx) {
-  emit_vec_estimate(ctx, "estimate_reciprocal_sqrt");
+  emit_vec_estimate(ctx, "estimate_reciprocal_sqrt", true);
   return true;
 }
 

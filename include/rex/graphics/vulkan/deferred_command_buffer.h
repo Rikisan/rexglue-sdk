@@ -426,6 +426,20 @@ class DeferredCommandBuffer {
     args.flags = flags;
   }
 
+  // VK_EXT_debug_utils label regions (the native renderer's gpu_debug_markers), for capture tools
+  // (RenderDoc, Nsight Graphics, Intel GPA). The name is copied into the
+  // stream. Replayed only where the instance has the functions; the caller
+  // balances each begin with an end in the same command buffer.
+  void CmdVkBeginDebugUtilsLabelEXT(const char* name, const float color[4]) {
+    const size_t name_size = std::strlen(name) + 1;
+    auto* args_ptr = reinterpret_cast<uint8_t*>(WriteCommand(
+        Command::kVkBeginDebugUtilsLabelEXT, sizeof(ArgsVkBeginDebugUtilsLabelEXT) + name_size));
+    auto& args = *reinterpret_cast<ArgsVkBeginDebugUtilsLabelEXT*>(args_ptr);
+    std::memcpy(args.color, color, sizeof(args.color));
+    std::memcpy(args_ptr + sizeof(ArgsVkBeginDebugUtilsLabelEXT), name, name_size);
+  }
+  void CmdVkEndDebugUtilsLabelEXT() { WriteCommand(Command::kVkEndDebugUtilsLabelEXT, 0); }
+
   // Work recorded by code that needs the real command buffer (a vendor SDK
   // such as AMD FSR): called during replay, in stream order, possibly on the
   // submission thread. The payload is copied into the stream (trivially
@@ -652,6 +666,8 @@ class DeferredCommandBuffer {
     kVkClearDepthStencilImage,
     kHoistedCommands,
     kExternal,
+    kVkBeginDebugUtilsLabelEXT,
+    kVkEndDebugUtilsLabelEXT,
   };
 
   struct CommandHeader {
@@ -795,6 +811,11 @@ class DeferredCommandBuffer {
     size_t payload_size;  // Followed by the payload.
   };
   static_assert(sizeof(ArgsExternal) % alignof(uintmax_t) == 0);
+
+  struct ArgsVkBeginDebugUtilsLabelEXT {
+    float color[4];
+    // Followed by the name, null-terminated.
+  };
 
   struct ArgsVkDispatch {
     uint32_t group_count_x;

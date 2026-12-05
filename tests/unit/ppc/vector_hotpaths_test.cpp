@@ -268,6 +268,120 @@ TEST_CASE("Vector D3D fields retain scalar clamping NaNs and sticky SAT",
   CHECK(mismatches == 0);
 }
 
+namespace {
+
+bool IsNan(uint32_t x) {
+  return (x & 0x7FFFFFFF) > 0x7F800000;
+}
+
+bool IsZero(uint32_t x) {
+  return (x & 0x7FFFFFFF) == 0;
+}
+
+bool IsDenormal(uint32_t x) {
+  return (x & 0x7F800000) == 0 && !IsZero(x);
+}
+
+Words Bits(simde__m128 v) {
+  return Store(simde_mm_castps_si128(v));
+}
+
+simde__m128 Floats(const Words& words) {
+  return simde_mm_castsi128_ps(Load(words));
+}
+
+}  // namespace
+
+// host_vector_math_functions: the `_or_host` helpers are the console's forms
+// without host, and the host's results with it, which differ only in the cases
+// intrinsics.h lists (NaNs, a multiply-add's tiny result, max/min of denormals
+// and of equal zeros).
+TEST_CASE("Host forms of the vector float helpers differ only where documented", "[ppc][vmx]") {
+  HostMode mode;
+  std::mt19937 random(0x0882);
+  uint64_t console_mismatches = 0, host_mismatches = 0, compared = 0;
+  for (int i = 0; i < 100000; ++i) {
+    const Words aw = Vector(random), bw = Vector(random), cw = Vector(random);
+    const simde__m128 a = Floats(aw), b = Floats(bw), c = Floats(cw);
+    const Words product = Bits(simde_mm_mul_ps(a, b));
+    const Words madd = Bits(vec_madd(a, c, b)), nmsub = Bits(vec_nmsub(a, c, b));
+    const Words mul = Bits(vec_arith_result(Floats(product), a, b));
+    const Words max = Bits(vec_max(a, b)), min = Bits(vec_min(a, b));
+
+    // Without host: the console's forms, bit for bit.
+    console_mismatches += Bits(vec_madd_or_host(a, c, b, false)) != madd;
+    console_mismatches += Bits(vec_nmsub_or_host(a, c, b, false)) != nmsub;
+    console_mismatches += Bits(vec_arith_result_or_host(Floats(product), a, b, false)) != mul;
+    console_mismatches += Bits(vec_max_or_host(a, b, false)) != max;
+    console_mismatches += Bits(vec_min_or_host(a, b, false)) != min;
+
+    // With host: the same bits outside the documented cases.
+    const Words host_madd = Bits(vec_madd_or_host(a, c, b, true));
+    const Words host_nmsub = Bits(vec_nmsub_or_host(a, c, b, true));
+    const Words host_mul = Bits(vec_arith_result_or_host(Floats(product), a, b, true));
+    const Words host_max = Bits(vec_max_or_host(a, b, true));
+    const Words host_min = Bits(vec_min_or_host(a, b, true));
+    for (size_t lane = 0; lane < 4; ++lane) {
+      const bool nan_operand = IsNan(aw[lane]) || IsNan(bw[lane]) || IsNan(cw[lane]);
+      const auto tiny = [&](uint32_t console, uint32_t host) {
+        return IsZero(console) && (host & 0x7FFFFFFF) == 0x00800000;
+      };
+      if (!nan_operand && !IsNan(madd[lane]) && !tiny(madd[lane], host_madd[lane])) {
+        host_mismatches += host_madd[lane] != madd[lane];
+        ++compared;
+      }
+      if (!nan_operand && !IsNan(nmsub[lane]) && !tiny(nmsub[lane], host_nmsub[lane])) {
+        host_mismatches += host_nmsub[lane] != nmsub[lane];
+        ++compared;
+      }
+      if (!IsNan(mul[lane])) {
+        host_mismatches += host_mul[lane] != mul[lane];
+        ++compared;
+      }
+      if (!IsNan(aw[lane]) && !IsNan(bw[lane]) && !IsDenormal(aw[lane]) && !IsDenormal(bw[lane]) &&
+          !(IsZero(aw[lane]) && IsZero(bw[lane]))) {
+        host_mismatches += host_max[lane] != max[lane];
+        host_mismatches += host_min[lane] != min[lane];
+        compared += 2;
+      }
+    }
+  }
+  CHECK(console_mismatches == 0);
+  CHECK(host_mismatches == 0);
+  CHECK(compared > 1000000);
+}
+
+TEST_CASE("Host forms of the vector float helpers show the documented differences", "[ppc][vmx]") {
+  HostMode mode;
+  const simde__m128 one = simde_mm_set1_ps(1.0f), zero = simde_mm_setzero_ps();
+  const simde__m128 nan = Floats({0x7FC00001, 0x7FC00001, 0x7FC00001, 0x7FC00001});
+
+  // vmaxfp / vminfp: "the maximum of any value and a NaN is a QNaN" on the
+  // console; maxps / minps give the second operand.
+  CHECK(IsNan(Bits(vec_max(nan, one))[0]));
+  CHECK(Bits(vec_max_or_host(nan, one, true))[0] == 0x3F800000);
+  CHECK(Bits(vec_min_or_host(nan, one, true))[0] == 0x3F800000);
+  // The maximum of +0 and -0 is +0, the minimum -0, on the console.
+  const simde__m128 negative_zero = simde_mm_set1_ps(-0.0f);
+  CHECK(Bits(vec_max(negative_zero, zero))[0] == 0x00000000);
+  CHECK(Bits(vec_min(zero, negative_zero))[0] == 0x80000000);
+  CHECK(Bits(vec_max_or_host(zero, negative_zero, true))[0] == 0x80000000);
+  CHECK(Bits(vec_min_or_host(negative_zero, zero, true))[0] == 0x00000000);
+
+  // vnmsubfp: "a QNaN result is not negated" on the console.
+  const Words console_nmsub = Bits(vec_nmsub(nan, one, zero));
+  const Words host_nmsub = Bits(vec_nmsub_or_host(nan, one, zero, true));
+  CHECK((IsNan(console_nmsub[0]) && console_nmsub[0] >> 31 == 0));
+  CHECK((IsNan(host_nmsub[0]) && host_nmsub[0] >> 31 == 1));
+
+  // vmaddfp with an exact result just below FLT_MIN that rounds to it: the
+  // console's -0 (an upstream hardware sample), the host's -FLT_MIN.
+  const simde__m128 a = Floats({0xAE7F7053, 0xAE7F7053, 0xAE7F7053, 0xAE7F7053});
+  const simde__m128 minus_min = Floats({0x80800000, 0x80800000, 0x80800000, 0x80800000});
+  CHECK(Bits(vec_madd(a, minus_min, minus_min))[0] == 0x80000000);
+  CHECK(Bits(vec_madd_or_host(a, minus_min, minus_min, true))[0] == 0x80800000);
+}
+
 // Opt-in sweeps; excluded from the normal suite. Select by the exact name or
 // [vector_hotpaths_exhaustive]. Do not give these ordinary [ppc]/[estimate]
 // tags: an explicit Catch tag filter includes hidden tests with that tag too.
@@ -275,11 +389,6 @@ TEST_CASE("Vector D3D fields retain scalar clamping NaNs and sticky SAT",
 TEST_CASE("Exhaustive vector estimate follow-ups over all 2^32 inputs",
           "[.][vector_hotpaths_exhaustive][estimate_sweep]") {
   HostMode mode;
-  const bool saved = vec_estimate_host.exchange(false);
-  struct Restore {
-    bool value;
-    ~Restore() { vec_estimate_host.store(value); }
-  } restore{saved};
   uint64_t rsqrt_mismatches = 0, recip_mismatches = 0;
   for (uint64_t base = 0; base < (uint64_t(1) << 32); base += 4) {
     const Words words = {uint32_t(base), uint32_t(base + 1), uint32_t(base + 2),

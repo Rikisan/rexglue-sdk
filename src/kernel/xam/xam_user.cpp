@@ -1148,7 +1148,8 @@ REX_EXPORT_STUB(__imp__XamUserCreatePlayerEnumerator);
 REX_EXPORT_STUB(__imp__XamUserCreateTitlesPlayedEnumerator);
 REX_EXPORT_STUB(__imp__XamUserFlushLogonQueue);
 REX_EXPORT_STUB(__imp__XamUserGetAge);
-REX_EXPORT_STUB(__imp__XamUserGetAgeGroup);
+// X_ERROR_FUNCTION_FAILED, as an offline console answers.
+REX_EXPORT_STUB_RETURN(__imp__XamUserGetAgeGroup, 0x0000065B);
 REX_EXPORT_STUB(__imp__XamUserGetDeviceId);
 REX_EXPORT_STUB(__imp__XamUserGetOnlineXUIDFromOfflineXUID);
 REX_EXPORT_STUB(__imp__XamUserGetReportingInfo);

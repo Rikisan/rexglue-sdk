@@ -411,6 +411,12 @@ if(REXGLUE_ENABLE_TRACY)
             TRACY_FIBERS
     )
 
+    # Tracy's POSIX crash handler replaces the runtime's SIGSEGV write-watch
+    # handler (sigaction); on Windows it is only the unhandled-exception filter.
+    if(NOT WIN32)
+        target_compile_definitions(TracyClient PUBLIC TRACY_NO_CRASH_HANDLER)
+    endif()
+
     target_compile_options(TracyClient PRIVATE -w)
 
     install(DIRECTORY ${TRACY_PUBLIC_DIR}/tracy

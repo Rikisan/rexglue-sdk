@@ -532,6 +532,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
   }
   if (vulkan_instance->extensions_.ext_EXT_debug_utils) {
 #include <rex/ui/vulkan/functions/instance_ext_debug_utils.inc>
+    // Optional (Functions): a missing one only turns the labels off.
+    ifn.vkCmdBeginDebugUtilsLabelEXT = PFN_vkCmdBeginDebugUtilsLabelEXT(
+        ifn.vkGetInstanceProcAddr(vulkan_instance->instance_, "vkCmdBeginDebugUtilsLabelEXT"));
+    ifn.vkCmdEndDebugUtilsLabelEXT = PFN_vkCmdEndDebugUtilsLabelEXT(
+        ifn.vkGetInstanceProcAddr(vulkan_instance->instance_, "vkCmdEndDebugUtilsLabelEXT"));
   }
 #undef XE_UI_VULKAN_FUNCTION_PROMOTED
 

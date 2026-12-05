@@ -31,6 +31,8 @@ struct SystemConstantsInput {
   // Render targets of 16-bit fixed formats, stored /32 on the host
   // (RenderTarget::fixed16), by index.
   uint32_t fixed16_color_targets = 0;
+  // Normalized colour write mask (4 bits a target).
+  uint32_t color_mask = 0;
   // The fetch constants the shaders sample, after TextureCache::RequestTextures.
   const TextureCache* texture_cache = nullptr;
   uint32_t used_texture_mask = 0;

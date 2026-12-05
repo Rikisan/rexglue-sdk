@@ -202,8 +202,11 @@ class NativeCommandProcessor : public NullCommandProcessor {
   // For the vertex shader, host_vertex_shader_type narrows each buffer to the
   // elements the draw's indices can fetch (draw_util::GetVertexFetchReadRange);
   // nullptr for the pixel shader (its r0 is not the vertex index).
+  // With defer_uploads, collect only: IssueDraw requests the two shaders'
+  // combined ranges once before either can read them.
   bool RequestVertexBuffers(const Shader& shader,
-                            const Shader::HostVertexShaderType* host_vertex_shader_type);
+                            const Shader::HostVertexShaderType* host_vertex_shader_type,
+                            bool defer_uploads);
   // readback_resolve after a resolve that wrote the guest's bytes to
   // [written_start, + written_length) of the shared memory: copied into guest
   // memory now, the GPU waited for, if the SDK says so.
@@ -390,6 +393,11 @@ class NativeCommandProcessor : public NullCommandProcessor {
     RenderTarget* depth = nullptr;
   };
   OpenPassTargets open_pass_;
+  // native_gpu_time_by_pass, debug labels (gpu_debug_markers): the index in
+  // the submitter's pass table of a render pass with these targets (null
+  // where a slot has none).
+  uint32_t InternGpuPass(RenderTarget* const color[xenos::kMaxColorRenderTargets],
+                         const RenderTarget* depth, VkExtent2D extent);
   // Draw pipeline binds since the last CollectRendererFrameCounters.
   uint64_t stats_pipeline_binds_ = 0;
   // The views and samplers of the last draw's textures (draw_textures_,
@@ -483,6 +491,9 @@ class NativeCommandProcessor : public NullCommandProcessor {
   // fetch constant's memo.
   uint64_t stats_copy_resolve_ticks_ = 0;
   uint64_t stats_copy_readback_ticks_ = 0;
+  uint64_t stats_vertex_ranges_ = 0;
+  uint64_t stats_vertex_range_requests_ = 0;
+  uint64_t stats_vertex_range_batches_ = 0;
   uint64_t stats_scaled_view_lookups_ = 0;
   uint64_t stats_scaled_view_computed_ = 0;
   // Textures of 1 MiB and more that resolves overlap, per

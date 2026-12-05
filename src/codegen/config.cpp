@@ -164,6 +164,15 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
   jmpAddresses("longjmp_address", cfg.longJmpAddress, cfg.longJmpAddresses);
   jmpAddresses("setjmp_address", cfg.setJmpAddress, cfg.setJmpAddresses);
 
+  // host_vector_math_functions: a set, additive across included files.
+  if (auto* arr = toml["host_vector_math_functions"].as_array()) {
+    for (const auto& e : *arr) {
+      if (auto a = e.value<int64_t>()) {
+        cfg.hostVectorMathFunctions.insert(static_cast<uint32_t>(*a));
+      }
+    }
+  }
+
   // --- [analysis] section scalars ---
   if (auto* analysisTable = toml["analysis"].as_table()) {
     if (auto v = (*analysisTable)["max_jump_extension"].value<uint32_t>()) {
@@ -561,6 +570,8 @@ RecompilerConfig::ValidationResult RecompilerConfig::Validate() const {
     checkAlignment(addr, "longjmp");
   for (uint32_t addr : setJmpAddresses)
     checkAlignment(addr, "setjmp");
+  for (uint32_t addr : hostVectorMathFunctions)
+    checkAlignment(addr, "host_vector_math_functions");
 
   for (const auto& [name, addr] : rexcrtFunctions) {
     if (addr & 0x3) {

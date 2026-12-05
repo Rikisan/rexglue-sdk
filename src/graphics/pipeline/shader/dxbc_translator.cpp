@@ -671,16 +671,28 @@ void DxbcShaderTranslator::StartPixelShader() {
     // derivative calculation at odd locations, the left and top edges will have
     // correct derivative magnitude and LODs.
     in_position_used_ |= 0b0011;
-    a_.OpRoundNI(dxbc::Dest::R(param_gen_temp, 0b0011), dxbc::Src::V1D(in_reg_ps_position_));
     uint32_t resolution_scaled_axes = uint32_t(GetCurrentDrawResolutionScaleX() > 1) |
                                       (uint32_t(GetCurrentDrawResolutionScaleY() > 1) << 1);
-    if (resolution_scaled_axes) {
-      // Revert resolution scale - after truncating, so if the pixel position
-      // is passed to tfetch (assuming the game doesn't round it by itself),
-      // it will be sampled with higher resolution too.
-      a_.OpMul(dxbc::Dest::R(param_gen_temp, resolution_scaled_axes), dxbc::Src::R(param_gen_temp),
-               dxbc::Src::LF(1.0f / GetCurrentDrawResolutionScaleX(),
-                             1.0f / GetCurrentDrawResolutionScaleY(), 1.0f, 1.0f));
+    if (resolution_scaled_axes && current_shader().memexport_eM_written()) {
+      // One host pixel does the memory export of its guest pixel, so the
+      // position is the guest pixel's: truncated after the scale inversion.
+      a_.OpFToU(dxbc::Dest::R(param_gen_temp, 0b0011), dxbc::Src::V1D(in_reg_ps_position_));
+      a_.OpUDiv(dxbc::Dest::R(param_gen_temp, resolution_scaled_axes), dxbc::Dest::Null(),
+                dxbc::Src::R(param_gen_temp),
+                dxbc::Src::LU(GetCurrentDrawResolutionScaleX(), GetCurrentDrawResolutionScaleY(),
+                              1, 1));
+      a_.OpUToF(dxbc::Dest::R(param_gen_temp, 0b0011), dxbc::Src::R(param_gen_temp));
+    } else {
+      a_.OpRoundNI(dxbc::Dest::R(param_gen_temp, 0b0011), dxbc::Src::V1D(in_reg_ps_position_));
+      if (resolution_scaled_axes) {
+        // Revert resolution scale - after truncating, so if the pixel position
+        // is passed to tfetch (assuming the game doesn't round it by itself),
+        // it will be sampled with higher resolution too.
+        a_.OpMul(dxbc::Dest::R(param_gen_temp, resolution_scaled_axes),
+                 dxbc::Src::R(param_gen_temp),
+                 dxbc::Src::LF(1.0f / GetCurrentDrawResolutionScaleX(),
+                               1.0f / GetCurrentDrawResolutionScaleY(), 1.0f, 1.0f));
+      }
     }
     // Add the window offset back when it's carried in the EDRAM bases.
     // PsParamGen includes it.
@@ -2032,6 +2044,8 @@ const DxbcShaderTranslator::SystemConstantRdef DxbcShaderTranslator::system_cons
 
     {"xe_param_gen_window_offset", ShaderRdefTypeIndex::kFloat2, sizeof(float) * 2,
      sizeof(uint32_t) * 2},
+
+    {"xe_color_alpha_exp_bias", ShaderRdefTypeIndex::kFloat4, sizeof(float) * 4},
 };
 
 void DxbcShaderTranslator::WriteResourceDefinition() {

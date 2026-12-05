@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <bit>
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
@@ -36,10 +37,21 @@ REXCVAR_DEFINE_INT32(gpu_memory_watch_bucket_log2, 22, "GPU",
                      "watches per write and link a few more nodes per watch")
     .range(18, 22)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_INT32(shared_memory_invalidation_page_log2, 6, "GPU",
+                     "Maximum CPU-write invalidation expansion in system pages, log2: "
+                     "6 = existing 64 pages, 4 = 16 pages, 0 = requested pages only. "
+                     "Smaller ranges retain neighbouring GPU copies but may cause more faults")
+    .range(0, 6)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(shared_memory_hot_pages, false, "GPU",
                     "Don't write-protect pages the CPU rewrites every frame (such as dynamic "
                     "vertex data): compare them with their last upload when requested instead. "
                     "Vulkan and Direct3D 12")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(shared_memory_hot_index_pages, false, "GPU",
+                    "Experimental hot pages for index-buffer requests only. Vertex, texture "
+                    "and other requests return overlapping hot pages to ordinary write watches. "
+                    "Avoids hot vertex-page comparisons; shared_memory_hot_pages takes priority")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 // Idea from the WWE 2K14 recomp project (gpu_upload_skip_unchanged, session
 // 7b): with clear_memory_page_state most re-uploads carry the bytes the buffer
@@ -191,6 +203,7 @@ SharedMemory::~SharedMemory() {
 }
 
 void SharedMemory::InitializeCommon() {
+  invalidation_page_mask_ = (uint32_t(1) << REXCVAR_GET(shared_memory_invalidation_page_log2)) - 1;
   num_system_page_flags_ = ((kBufferSize >> page_size_log2_) + 63) / 64;
   system_page_flags_valid_.assign(num_system_page_flags_, 0);
   system_page_flags_valid_and_gpu_written_.assign(num_system_page_flags_, 0);
@@ -262,6 +275,7 @@ void SharedMemory::ShutdownCommon() {
   page_stats_upload_frame_.shrink_to_fit();
 
   hot_pages_enabled_ = false;
+  hot_pages_indices_only_ = false;
   hot_pages_.clear();
   hot_pages_.shrink_to_fit();
   hot_page_count_ = 0;
@@ -279,9 +293,11 @@ void SharedMemory::ShutdownCommon() {
 }
 
 void SharedMemory::EnableHotPages() {
-  if (!REXCVAR_GET(shared_memory_hot_pages)) {
+  const bool all_kinds = REXCVAR_GET(shared_memory_hot_pages);
+  if (!all_kinds && !REXCVAR_GET(shared_memory_hot_index_pages)) {
     return;
   }
+  hot_pages_indices_only_ = !all_kinds;
   uint32_t page_count = kBufferSize >> page_size_log2_;
   hot_pages_.assign(num_system_page_flags_, 0);
   page_last_upload_frame_.assign(page_count, 0);
@@ -441,7 +457,8 @@ void SharedMemory::DemoteHotPages(uint32_t page_first, uint32_t page_last) {
   protect_run(page);
 }
 
-void SharedMemory::FilterHotPageUploads(const std::unique_lock<std::recursive_mutex>& global_lock) {
+void SharedMemory::FilterHotPageUploads(const std::unique_lock<std::recursive_mutex>& global_lock,
+                                       RequestKind kind) {
   const uint32_t page_size = uint32_t(1) << page_size_log2_;
   hot_page_upload_ranges_.clear();
   auto include = [this](uint32_t page) {
@@ -493,7 +510,8 @@ void SharedMemory::FilterHotPageUploads(const std::unique_lock<std::recursive_mu
       // Only uploads after a CPU write count: with clear_memory_page_state,
       // every page a frame uses is uploaded again each frame, written or not.
       uint32_t last_upload_frame = page_last_upload_frame_[page];
-      if (cpu_written && last_upload_frame != hot_page_frame_) {
+      if (cpu_written && last_upload_frame != hot_page_frame_ &&
+          (!hot_pages_indices_only_ || kind == RequestKind::kIndex)) {
         uint8_t& streak = page_upload_streak_[page];
         streak = last_upload_frame + 1 == hot_page_frame_ ? uint8_t(std::min(streak + 1, 255))
                                                           : uint8_t(1);
@@ -752,7 +770,8 @@ bool SharedMemory::AllocateSparseHostGpuMemoryRange(uint32_t offset_allocations,
   return false;
 }
 
-void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_by_gpu) {
+void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_by_gpu,
+                                  memory::MemoryWatchSource source) {
   if (length == 0 || start >= kBufferSize) {
     return;
   }
@@ -795,7 +814,7 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
     if (!any_hot) {
       memory().EnablePhysicalMemoryAccessCallbacks(
           valid_page_first << page_size_log2_,
-          (valid_page_last - valid_page_first + 1) << page_size_log2_, true, false);
+          (valid_page_last - valid_page_first + 1) << page_size_log2_, true, false, source);
     } else {
       // Protect only the runs of pages that aren't hot.
       uint32_t run_first = UINT32_MAX;
@@ -805,7 +824,7 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
           run_first = page;
         } else if (!protect && run_first != UINT32_MAX) {
           memory().EnablePhysicalMemoryAccessCallbacks(
-              run_first << page_size_log2_, (page - run_first) << page_size_log2_, true, false);
+              run_first << page_size_log2_, (page - run_first) << page_size_log2_, true, false, source);
           run_first = UINT32_MAX;
         }
       }
@@ -938,8 +957,12 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
     }
     if (!upload_ranges_.empty()) {
       std::pair<uint32_t, uint32_t>& last_upload_range = upload_ranges_.back();
-      if (last_upload_range.first + last_upload_range.second == page_start) {
-        last_upload_range.second += page_count;
+      // Disjoint byte ranges can still cover the same system page. Keep
+      // their page union once, rather than hashing/protecting/uploading that
+      // page twice in a batched request.
+      if (last_upload_range.first + last_upload_range.second >= page_start) {
+        last_upload_range.second = std::max(last_upload_range.second,
+                                           page_start + page_count - last_upload_range.first);
         return;
       }
     }
@@ -950,6 +973,18 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
     for (const std::pair<uint32_t, uint32_t>& range : merged_ranges) {
       uint32_t page_first = range.first >> page_size_log2_;
       uint32_t page_last = (range.first + range.second - 1) >> page_size_log2_;
+      // A buffer page may have become hot before a texture used it. Texture
+      // loads must finish with valid, write-watched pages so that
+      // Texture::MakeUpToDateAndWatch can accept the data and arm its watch.
+      // A hot page is deliberately never valid: leaving it hot here makes
+      // every draw retry the texture load and break its render pass.
+      // In the selective mode a page shared with any non-index input must
+      // leave the hot path too, including a vertex buffer on the same page.
+      if (hot_page_count_ &&
+          (kind == RequestKind::kTexture ||
+           (hot_pages_indices_only_ && kind != RequestKind::kIndex))) {
+        DemoteHotPages(page_first, page_last);
+      }
       uint32_t block_first = page_first >> 6;
       uint32_t block_last = page_last >> 6;
       uint32_t range_start = UINT32_MAX;
@@ -995,8 +1030,9 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
         append_upload_range(range_start, page_last + 1 - range_start);
       }
     }
-    if (hot_pages_enabled_ && !upload_ranges_.empty()) {
-      FilterHotPageUploads(global_lock);
+    if (hot_pages_enabled_ && (!hot_pages_indices_only_ || kind == RequestKind::kIndex) &&
+        !upload_ranges_.empty()) {
+      FilterHotPageUploads(global_lock, kind);
     }
   }
 
@@ -1103,7 +1139,7 @@ bool SharedMemory::FilterUnchangedUploads(bool gather_stats) {
         // Valid and protected before the comparison, as before an upload's
         // copy, so a write from here on invalidates the page again.
         MakeRangeValid(run_first << page_size_log2_, (run_end - run_first) << page_size_log2_,
-                       false);
+                       false, memory::MemoryWatchSource::kUploadHash);
       }
       // Each page's flags byte is written by one thread only.
       HashPages(run_first, run_end - run_first, [this, run_first](uint32_t begin, uint32_t end) {
@@ -1185,6 +1221,11 @@ std::string SharedMemory::FormatUploadStats(const UploadStats& stats, size_t fra
         mb(stats.changed_after_reset_only), mb(stats.unchanged),
         upload_skip_unchanged_ ? "not uploaded" : "uploaded anyway");
   }
+  if (hot_pages_enabled_) {
+    line += fmt::format("; hot pages tracked {}, index-only {}", hot_page_count_,
+                        hot_pages_indices_only_);
+  }
+  line += fmt::format("; invalidation expansion pages {}", invalidation_page_mask_ + 1);
   return line;
 }
 
@@ -1322,6 +1363,7 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
 
   uint32_t page_first = physical_address_start >> page_size_log2_;
   uint32_t page_last = physical_address_last >> page_size_log2_;
+  const uint32_t requested_first = page_first, requested_last = page_last;
   uint32_t block_first = page_first >> 6;
   uint32_t block_last = page_last >> 6;
 
@@ -1347,8 +1389,13 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
       page_last =
           (page_last & ~uint32_t(63)) + (std::max(rex::tzcnt(gpu_written_end), uint8_t(1)) - 1);
     }
+    // Keep the existing GPU-written boundaries; only narrow excess pages.
+    page_first = std::max(page_first, requested_first & ~invalidation_page_mask_);
+    page_last = std::min(page_last, requested_last | invalidation_page_mask_);
   }
 
+  const bool measure = memory_.memory_watch_stats_enabled();
+  uint32_t valid_pages = 0, gpu_pages = 0;
   for (uint32_t i = block_first; i <= block_last; ++i) {
     uint64_t invalidate_bits = UINT64_MAX;
     if (i == block_first) {
@@ -1356,6 +1403,10 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
     }
     if (i == block_last && (page_last & 63) != 63) {
       invalidate_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+    }
+    if (measure) {
+      valid_pages += std::popcount(system_page_flags_valid_[i] & invalidate_bits);
+      gpu_pages += std::popcount(system_page_flags_valid_and_gpu_written_[i] & invalidate_bits);
     }
     system_page_flags_valid_[i] &= ~invalidate_bits;
     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
@@ -1365,6 +1416,11 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
     }
   }
 
+  if (measure) {
+    memory_.RecordSharedMemoryInvalidation(requested_last - requested_first + 1,
+                                           page_last - page_first + 1, valid_pages,
+                                           gpu_pages, exact_range);
+  }
   FireWatches(page_first, page_last, false);
 
   return std::make_pair(page_first << page_size_log2_, (page_last - page_first + 1)

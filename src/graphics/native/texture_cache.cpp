@@ -13,6 +13,7 @@
  */
 
 #include <rex/graphics/native/texture_cache.h>
+#include <rex/graphics/native/resolve.h>
 #include <rex/graphics/native/deferred_texture.h>
 
 #include <algorithm>
@@ -36,6 +37,7 @@
 // Defined by the SDK's Vulkan texture cache and texture cache (in rexgpu-core).
 REXCVAR_DECLARE(bool, non_seamless_cube_map);
 REXCVAR_DECLARE(bool, gpu_3d_to_2d_texture);
+REXCVAR_DECLARE(bool, native_share_resolve_images);
 
 REXCVAR_DEFINE_BOOL(native_hoist_texture_loads, true, "GPU",
                     "Native renderer, with native_hoist_uploads: a texture load (or layout "
@@ -591,6 +593,8 @@ NativeTextureCache::NativeTexture::NativeTexture(NativeTextureCache& texture_cac
 }
 
 NativeTextureCache::NativeTexture::~NativeTexture() {
+  DropResolveImage(false);
+  CollectRetiredViews(true);
   const NativeTextureCache& native_texture_cache =
       static_cast<const NativeTextureCache&>(texture_cache());
   const ui::vulkan::VulkanDevice* vulkan_device = native_texture_cache.submitter_.vulkan_device();
@@ -669,7 +673,7 @@ VkImageView NativeTextureCache::NativeTexture::GetViewUncached(bool is_signed,
   }
   VkImageViewCreateInfo view_info = {};
   view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-  view_info.image = image_;
+  view_info.image = image();
   view_info.viewType = view_type;
   view_info.format = format;
   view_info.components.r = GuestComponentSwizzle(host_swizzle, 0);
@@ -734,6 +738,9 @@ NativeTextureCache::~NativeTextureCache() {
   samplers_.clear();
   // Textures before the allocator their memory is in.
   DestroyAllTextures(true);
+  if (share_resolve_images_) {
+    REXGPU_INFO("Native resolve sharing shutdown: live aliases {}", resolve_sharing_stats_.live);
+  }
   for (VkPipeline pipeline : load_pipelines_) {
     if (pipeline != VK_NULL_HANDLE) {
       dfn.vkDestroyPipeline(device, pipeline, nullptr);
@@ -752,6 +759,7 @@ NativeTextureCache::~NativeTextureCache() {
 }
 
 bool NativeTextureCache::Initialize() {
+  share_resolve_images_ = REXCVAR_GET(native_share_resolve_images);
   profile_transfers_ = REXCVAR_GET(native_profile_transfers);
   resident_load_stats_ = {};
   resident_detail_total_ = {};
@@ -1363,6 +1371,14 @@ std::unique_ptr<NativeTextureCache::NativeTexture> NativeTextureCache::CreateNat
 
 void NativeTextureCache::TransitionTexture(CommandRecorder* command_buffer, NativeTexture& texture,
                                            NativeTexture::Usage usage) {
+  if (texture.has_resolve_image() && usage == NativeTexture::Usage::kTransferDestination)
+    texture.DropResolveImage();
+  if (texture.has_resolve_image()) {
+    auto& image = *texture.resolve_image();
+    TransitionTrackedImage(submitter_.vulkan_device()->functions(), command_buffer, image.image,
+        VK_IMAGE_ASPECT_COLOR_BIT, image.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    return;
+  }
   auto layout = [](NativeTexture::Usage texture_usage) {
     switch (texture_usage) {
       case NativeTexture::Usage::kTransferDestination:
@@ -1483,6 +1499,7 @@ bool NativeTextureCache::InitializeTexture(CommandRecorder* command_buffer, Nati
 bool NativeTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, bool load_base,
                                                                bool load_mips) {
   NativeTexture& native_texture = static_cast<NativeTexture&>(texture);
+  native_texture.DropResolveImage();
   // Loaded as the guest memory has it (CopyResolveIntoTexture may have stored
   // red and blue the other way before).
   if (load_base && native_texture.red_blue_swapped()) {
@@ -2015,7 +2032,7 @@ void NativeTextureCache::RequestTexturesWithDeferredLoads(uint32_t used_texture_
 }
 
 bool NativeTextureCache::CanLoadBeforeDraws(const NativeTexture& texture) const {
-  return REXCVAR_GET(native_hoist_texture_loads) &&
+  return !texture.has_resolve_image() && REXCVAR_GET(native_hoist_texture_loads) &&
          texture.render_pass_sampled_serial != submitter_.render_pass_serial() &&
          native_shared_memory_.IsReadOnly() && submitter_.can_record_before_render_pass();
 }
@@ -2035,6 +2052,7 @@ void NativeTextureCache::MarkSampledInRenderPass(uint32_t used_texture_mask) {
       }
       auto* native_texture = static_cast<NativeTexture*>(texture);
       native_texture->render_pass_sampled_serial = serial;
+      if (native_texture->has_resolve_image()) ++resolve_sharing_stats_.sampled;
       if (NativeTexture* texture_2d = native_texture->texture_3d_as_2d()) {
         texture_2d->render_pass_sampled_serial = serial;
       }
@@ -2217,18 +2235,7 @@ NativeTextureCache::ResolveCopy NativeTextureCache::CopyResolveIntoTexture(
             (found_key.format == xenos::TextureFormat::k_24_8_FLOAT &&
              host_format.load_shader == kLoadShaderIndexDepthFloat);
   } else {
-    switch (host_format.load_shader) {
-      case kLoadShaderIndex8bpb:
-      case kLoadShaderIndex16bpb:
-      case kLoadShaderIndex32bpb:
-      case kLoadShaderIndex64bpb:
-      case kLoadShaderIndex128bpb:
-        plain = true;
-        break;
-      default:
-        plain = false;
-        break;
-    }
+    plain = IsPlainResolveColor(host_format);
   }
   if (!plain || host_format.block_compressed || host_format.format != source_format) {
     return ResolveCopy::kFormat;
@@ -2239,6 +2246,7 @@ NativeTextureCache::ResolveCopy NativeTextureCache::CopyResolveIntoTexture(
     return ResolveCopy::kSwap;
   }
   auto& texture = *static_cast<NativeTexture*>(found);
+  texture.DropResolveImage();
   // Referenced by this submission (not destroyed before the copy is done).
   texture.MarkAsUsed();
   // After its earlier uses (sampling, or a load into it).

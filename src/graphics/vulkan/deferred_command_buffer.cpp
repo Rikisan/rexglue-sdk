@@ -810,6 +810,33 @@ void DeferredCommandBuffer::ExecuteStream(VkCommandBuffer command_buffer, const 
                       args.user);
       } break;
 
+      case Command::kVkBeginDebugUtilsLabelEXT: {
+        const auto* device =
+            vulkan_device_ ? vulkan_device_ : command_processor_->GetVulkanDevice();
+        const auto& ifn = device->vulkan_instance()->functions();
+        // Only with the end (a pair, or neither).
+        const auto begin_label =
+            ifn.vkCmdEndDebugUtilsLabelEXT ? ifn.vkCmdBeginDebugUtilsLabelEXT : nullptr;
+        if (begin_label) {
+          auto& args = *reinterpret_cast<const ArgsVkBeginDebugUtilsLabelEXT*>(stream);
+          VkDebugUtilsLabelEXT label = {};
+          label.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
+          label.pLabelName =
+              reinterpret_cast<const char*>(stream) + sizeof(ArgsVkBeginDebugUtilsLabelEXT);
+          std::memcpy(label.color, args.color, sizeof(label.color));
+          begin_label(command_buffer, &label);
+        }
+      } break;
+
+      case Command::kVkEndDebugUtilsLabelEXT: {
+        const auto* device =
+            vulkan_device_ ? vulkan_device_ : command_processor_->GetVulkanDevice();
+        const auto& ifn = device->vulkan_instance()->functions();
+        if (ifn.vkCmdBeginDebugUtilsLabelEXT && ifn.vkCmdEndDebugUtilsLabelEXT) {
+          ifn.vkCmdEndDebugUtilsLabelEXT(command_buffer);
+        }
+      } break;
+
       case Command::kHoistedCommands: {
         auto& args = *reinterpret_cast<const ArgsHoistedCommands*>(stream);
         if (args.end > args.begin) {

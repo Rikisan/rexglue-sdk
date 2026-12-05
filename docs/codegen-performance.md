@@ -66,9 +66,40 @@ Revised 0839 retains these table reads: scalar extraction on baseline x86, gathe
 
 In Fuse, whose hottest vector job kernel runs four `vrsqrtefp` and four `vrefp` per record (~330,000 records a frame), the scalar estimates were ~44 ms of CPU a frame; with this path gameplay went from ~27 to ~40-45 FPS (x86-64-v2).
 
+### Host vector math in listed functions
+
 | Setting | Default | Effect |
 |---|---|---|
-| `vec_estimate_host` | `false` | `vrsqrtefp` = `1 / sqrt(x)`, `vrefp` = `1 / x` with SSE `sqrtps` / `divps`. Applies while running. **Not bit-exact**: a title that compares or accumulates estimates can diverge (xenia-canary saw spawning and collision differences in Red Dead Redemption). Fuse: another +15-20 % in its heaviest scenes. |
+| `host_vector_math_functions` (manifest) | `[]` | Entry addresses of the functions whose vector float math may be the host's (below). Such a function reads the flag once on entry (`vhost`) and calls the helpers' `_or_host` forms with it. Every other function is generated as before, with the console's math, the flag notwithstanding. A listed address that is not a function entry is warned about. The title regenerates. |
+| `vec_estimate_host` (cvar) | `true` | The switch for the listed functions; `false` gives them the console's math again (A/B runs). Applies while running. With no function listed it does nothing. The name dates from 0834, when it covered the estimates only. |
+
+In a listed function, with the flag on:
+- `vrsqrtefp` = `1 / sqrt(x)`, `vrefp` = `1 / x` (SSE `sqrtps` / `divps`); `vexptefp` and `vlogefp` stay the console's.
+- `vmaddfp` / `vnmsubfp` (and `vmaddcfp128`, the `128` forms) are the fused multiply-add alone, without the check for a NaN or +-FLT_MIN result that sends the console's form to its NaN and tiny-result handling.
+- `vaddfp` / `vsubfp` / `vmulfp128` keep x86's result, without the NaN fix of `vec_arith_result`.
+- `vmaxfp` / `vminfp` are `maxps` / `minps`, without the console's denormal, equal-zero and NaN handling.
+
+The arithmetic gives the console's bits except, per the AltiVec PEM (`docs/ppc/altivec_instructions.pdf`) and the upstream hardware samples:
+- which NaN comes out (x86 takes the first source and its default NaN is negative; `vnmsubfp`'s negation flips a NaN's sign, the console's "QNaN result is not negated"; `maxps` / `minps` give their second operand, NaN or not, where the console gives a QNaN);
+- a multiply-add whose exact result is below FLT_MIN but rounds to it: +-FLT_MIN, where the console flushes it to a zero (6 of the 367 `vmaddfp` and 7 of the 370 `vnmsubfp` hardware samples);
+- `vmaxfp` / `vminfp`: a denormal operand's bits (later operations read it as a zero), and between equal zeros the second operand (the console: maximum +0, minimum -0).
+
+For finite data the arithmetic is therefore bit-exact apart from those tiny multiply-add results and the max/min zero and denormal cases (unit test `Host forms of the vector float helpers differ only where documented`); the estimates are not. The estimates' difference:
+- The console's estimates are off by up to 2^-12.3 relative, and are biased: they are above the exact value for 74 % (`vrsqrtefp`) and 79 % (`vrefp`) of inputs, by +4-5e-5 on average. `vrefp(1.0)` is 0.99988.
+- The host's results are within 1 ulp; they match the console's in 0.03 % of inputs.
+- Special values agree except for the NaN sign of `vrsqrtefp` of a negative number (console `0x7FC00000`, host `0xFFC00000`) and `vrefp` of 2^126.
+- After a Newton step both forms agree to 1 ulp.
+- Where a raw estimate reaches a compare or a float-to-integer conversion, a discrete result can change at a boundary. Example: x * `vrefp`(y) truncated at an exact integer quotient gives one less on the console.
+
+A function belongs in the list when a profile shows its vector float math as a cost and reading it shows that its results only feed output that tolerates the difference, such as lighting or occlusion values.
+
+Measured cost per vector (clang `-O3 -march=x86-64-v2`):
+- `vrsqrtefp`: 4.5-6.9 ns for the console's estimate, 1.7-2.0 ns for the host form;
+- `vrefp`: 2.6-3.8 ns, against 0.8-1.0 ns.
+
+A byte-plane `pshufb` table lookup gives the console's bits exactly but is not faster than the lane-by-lane lookup (see above).
+
+Fuse: list `0x82816FC8`, its per-vertex occlusion kernel (52 `vmaddfp128`, 40 `vmulfp128`, 9 `vsubfp128`, 4 `vnmsubfp128`, 4 `vmaxfp128`, 4 `vrsqrtefp128` and 4 `vrefp128` per record). It holds 97-98 % of the title's estimate time (14-16 ms a frame on the render thread in the 2026-11-28 profiles), and its 16 results per call are truncated to integers (`vctuxs`), so they change by ±1 at most. Measured 2026-12-03 (RelWithDebInfo, native 2x on an RTX 4080, heavy scenes, game thread normalised to 3000 draws): console math 25.0 ms; host estimates only 22.6 ms; host estimates and arithmetic 18.3 ms (about 40 → 54 FPS at that load). The kernel itself went from 29.4 to 21.5 to 10.0 ms of CPU a frame over its three threads (`vec_madd` 7.4 → 1.4 ms, `vec_arith_result` 2.1 → 0.01, `vec_max` 1.5 → 0.07); frames over 33 ms from 1.25 % to 0.29 % to 0.05 %. The other titles measured (Army of Two, GoldenEye, Perfect Dark, Perfect Dark Zero, Red Dead Redemption, Wet) spend 0.01-0.7 ms a frame on estimates, summed over threads, and list none.
 
 ## Vector integer instructions without a lane loop
 

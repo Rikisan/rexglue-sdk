@@ -188,7 +188,8 @@ class SharedMemory {
                                                 uint32_t length_allocations);
 
   // Mark the memory range as updated and protect it.
-  void MakeRangeValid(uint32_t start, uint32_t length, bool written_by_gpu);
+  void MakeRangeValid(uint32_t start, uint32_t length, bool written_by_gpu,
+                      memory::MemoryWatchSource source = memory::MemoryWatchSource::kSharedMemory);
   // MakeRangeValid(start, length, false) before an upload's copy, except
   // where every page of the range is valid already and not written by the GPU:
   // FilterUnchangedUploads made those valid and protected for its comparison
@@ -196,7 +197,8 @@ class SharedMemory {
   // since, so they are protected still.
   void MakeUploadRangeValid(uint32_t start, uint32_t length);
 
-  // Hot pages (shared_memory_hot_pages): pages the CPU rewrites every frame,
+  // Hot pages (shared_memory_hot_pages, or shared_memory_hot_index_pages for
+  // index requests only): pages the CPU rewrites every frame,
   // such as dynamic vertex data, are not write-protected. Whenever they are
   // requested they are compared with a shadow copy of their last upload and
   // uploaded only if changed, which saves a protection change per upload and an
@@ -283,6 +285,7 @@ class SharedMemory {
   std::vector<std::pair<uint32_t, uint32_t>> unchanged_filter_ranges_;
   std::vector<uint8_t> unchanged_filter_flags_;
 
+  uint32_t invalidation_page_mask_ = 63;
   bool upload_stats_enabled_ = false;
   UploadStats upload_stats_;
   // The frame (hot_page_frame_) each page was last uploaded in, for the
@@ -313,6 +316,7 @@ class SharedMemory {
   // Memory for the shadow copies.
   static constexpr uint32_t kMaxHotPageBytes = 64 * 1024 * 1024;
   bool hot_pages_enabled_ = false;
+  bool hot_pages_indices_only_ = false;
   uint32_t hot_page_frame_ = 1;
   std::vector<uint64_t> hot_pages_;
   uint32_t hot_page_count_ = 0;
@@ -338,7 +342,8 @@ class SharedMemory {
   void DemoteHotPages(uint32_t page_first, uint32_t page_last);
   // Compares requested hot pages with their shadow copies, dropping unchanged
   // ones from upload_ranges_, and makes pages hot.
-  void FilterHotPageUploads(const std::unique_lock<std::recursive_mutex>& global_lock);
+  void FilterHotPageUploads(const std::unique_lock<std::recursive_mutex>& global_lock,
+                           RequestKind kind);
 
   // Pages whose contents in the buffer are in sync with guest memory.
   std::vector<uint64_t> system_page_flags_valid_;

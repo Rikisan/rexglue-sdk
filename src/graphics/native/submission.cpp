@@ -18,6 +18,7 @@
 #include <rex/assert.h>
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
+#include <rex/graphics/flags.h>
 #include <rex/logging.h>
 #include <rex/perf/counter.h>
 #include <rex/ui/vulkan/instance.h>
@@ -30,7 +31,44 @@ REXCVAR_DEFINE_BOOL(native_gpu_time_by_kind, false, "GPU",
                     "overlay and perf_log_csv. Off: only the total, with frame_stats_interval")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(native_gpu_time_by_pass, false, "GPU",
+                    "Native renderer: the graphics card's time of the draws also by pass (a draws' "
+                    "render pass by its targets: formats, EDRAM bases, pitch, MSAA, scale, size), "
+                    "logged every frame_stats_interval as a table, most time first, with each "
+                    "pass's render passes, draws and why they ended. Turns on "
+                    "native_gpu_time_by_kind's timestamps, plus one wherever the pass changes. For "
+                    "finding the passes worth optimising; costs a little GPU and CPU time")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_BOOL(native_gpu_time_by_operation, false, "GPU",
+                    "Diagnostic Native GPU time by EDRAM transfer and resolve source, destination, "
+                    "format, MSAA, rectangle and variant. Includes timing by kind; bounded tables, "
+                    "no additional waits. Adds timestamps, not a performance benchmark")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 namespace rex::graphics::native {
+static_assert(uint32_t(GpuKind::kCount) <= GpuOperationTable::kMaxKinds);
+
+namespace {
+
+// Debug labels' colours (gpu_debug_markers), by GpuSection.
+void LabelColor(GpuKind kind, float (&color)[4]) {
+  static constexpr float kColors[size_t(GpuSection::kCount)][4] = {
+      {0.25f, 0.70f, 0.25f, 1.0f},  // draws
+      {0.90f, 0.60f, 0.10f, 1.0f},  // EDRAM transfers
+      {0.85f, 0.20f, 0.20f, 1.0f},  // resolves
+      {0.25f, 0.45f, 0.90f, 1.0f},  // texture loads
+      {0.20f, 0.80f, 0.80f, 1.0f},  // uploads
+      {0.60f, 0.30f, 0.80f, 1.0f},  // swap
+      {0.50f, 0.50f, 0.50f, 1.0f},  // other
+  };
+  const float* source = kColors[size_t(GpuSectionOf(kind))];
+  for (size_t i = 0; i < 4; ++i) {
+    color[i] = source[i];
+  }
+}
+
+}  // namespace
 
 const char* RenderPassEndName(RenderPassEnd reason) {
   static const char* const kNames[] = {
@@ -39,6 +77,7 @@ const char* RenderPassEndName(RenderPassEnd reason) {
       "VIZ",       "memexport", "present",
   };
   static_assert(sizeof(kNames) / sizeof(kNames[0]) == size_t(RenderPassEnd::kCount));
+  static_assert(uint32_t(RenderPassEnd::kCount) <= GpuPassTable::kEndReasons);
   return uint32_t(reason) < uint32_t(RenderPassEnd::kCount) ? kNames[uint32_t(reason)] : "?";
 }
 
@@ -122,6 +161,22 @@ bool Submitter::Initialize(ui::vulkan::VulkanDevice* vulkan_device) {
   timeline_ = std::make_unique<ui::vulkan::VulkanGPUCompletionTimeline>(vulkan_device);
   recorder_ = std::make_unique<CommandRecorder>(vulkan_device);
   InitializeGpuTime();
+  {
+    const ui::vulkan::VulkanInstance::Functions& ifn =
+        vulkan_device->vulkan_instance()->functions();
+    // gpu_debug_markers, or RenderDoc attached (as the D3D12 backend).
+    const bool labels_wanted = IsGpuDebugMarkersEnabled();
+    debug_labels_ = labels_wanted && ifn.vkCmdBeginDebugUtilsLabelEXT != nullptr &&
+                    ifn.vkCmdEndDebugUtilsLabelEXT != nullptr;
+    if (debug_labels_) {
+      REXGPU_INFO("Native renderer: debug labels on (render passes by pass, other work by kind)");
+    } else if (labels_wanted) {
+      REXGPU_WARN(
+          "Native renderer: gpu_debug_markers without VK_EXT_debug_utils' label "
+          "functions on this Vulkan instance; no labels");
+    }
+    ForgetLabels();
+  }
   if (threaded_submission_requested_) {
     submission_shutdown_ = false;
     submission_failed_ = false;
@@ -143,6 +198,9 @@ bool Submitter::Initialize(ui::vulkan::VulkanDevice* vulkan_device) {
 
 void Submitter::InitializeGpuTime() {
   // As VulkanCommandProcessor::InitializeGpuTime.
+  gpu_time_by_kind_ = false;
+  gpu_time_by_pass_ = false;
+  gpu_time_by_operation_ = false;
   const ui::vulkan::VulkanInstance::Functions& ifn =
       vulkan_device_->vulkan_instance()->functions();
   const VkPhysicalDevice physical_device = vulkan_device_->physical_device();
@@ -166,7 +224,10 @@ void Submitter::InitializeGpuTime() {
   VkQueryPoolCreateInfo pool_info = {};
   pool_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
   pool_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
-  gpu_time_by_kind_ = REXCVAR_GET(native_gpu_time_by_kind);
+  // By pass needs the marks by kind (whose draws it splits).
+  gpu_time_by_pass_ = REXCVAR_GET(native_gpu_time_by_pass);
+  gpu_time_by_operation_ = REXCVAR_GET(native_gpu_time_by_operation);
+  gpu_time_by_kind_ = REXCVAR_GET(native_gpu_time_by_kind) || gpu_time_by_pass_ || gpu_time_by_operation_;
   gpu_time_slot_queries_ = gpu_time_by_kind_ ? 2 + kGpuKindMarks : 2;
   gpu_time_slot_count_ = gpu_time_by_kind_ ? kGpuTimeSlotsByKind : kGpuTimeSlots;
   pool_info.queryCount = gpu_time_slot_count_ * gpu_time_slot_queries_;
@@ -174,6 +235,8 @@ void Submitter::InitializeGpuTime() {
                                                     &gpu_time_pool_) != VK_SUCCESS) {
     gpu_time_pool_ = VK_NULL_HANDLE;
     gpu_time_by_kind_ = false;
+    gpu_time_by_pass_ = false;
+    gpu_time_by_operation_ = false;
     REXGPU_WARN("Native renderer: failed to create a timestamp query pool; no GPU time in "
                 "frame_stats_interval");
   }
@@ -196,30 +259,25 @@ void Submitter::ReadGpuTimes(uint64_t completed_submission) {
           ((gpu_time_stamps_[1] & gpu_time_valid_mask_) - start) & gpu_time_valid_mask_;
       gpu_time_ticks_ += total;
       if (gpu_time_by_kind_) {
-        // The marks in the order the graphics card wrote them (hoisted
-        // commands ran before commands recorded earlier), as offsets from the
-        // start; each begins its kind, up to the next one or the end.
+        // The marks as offsets from the start; each begins its kind (and
+        // pass), up to the next one or the end, in the order the graphics
+        // card wrote them (AttributeGpuTicks).
         gpu_time_sorted_marks_.clear();
         for (size_t i = 0; i < done.marks.size(); ++i) {
           const uint64_t offset =
               ((gpu_time_stamps_[2 + i] & gpu_time_valid_mask_) - start) & gpu_time_valid_mask_;
           gpu_time_sorted_marks_.emplace_back(std::min(offset, total), done.marks[i]);
         }
-        std::stable_sort(gpu_time_sorted_marks_.begin(), gpu_time_sorted_marks_.end(),
-                         [](const auto& a, const auto& b) { return a.first < b.first; });
-        GpuKind kind = done.start_kind;
-        uint64_t previous = 0;
-        auto add = [&](uint64_t until) {
-          const uint64_t ticks = until - previous;
-          gpu_kind_ticks_[size_t(kind)] += ticks;
-          gpu_kind_perf_ticks_[size_t(kind)] += ticks;
-          previous = until;
-        };
-        for (const auto& [offset, begun] : gpu_time_sorted_marks_) {
-          add(offset);
-          kind = begun;
-        }
-        add(total);
+        AttributeGpuTicks(done.start, gpu_time_sorted_marks_, total,
+                          [this](const GpuMark& mark, uint64_t ticks) {
+                            gpu_kind_ticks_[size_t(mark.kind)] += ticks;
+                            gpu_kind_perf_ticks_[size_t(mark.kind)] += ticks;
+                            if (mark.pass != kNoGpuPass) {
+                              gpu_passes_.AddNs(mark.pass, double(ticks) * gpu_time_ns_per_tick_);
+                            }
+                            gpu_operations_.AddNs(mark.operation, uint32_t(mark.kind),
+                                                  double(ticks) * gpu_time_ns_per_tick_);
+                          });
       }
     }
     gpu_time_submitted_.pop_front();
@@ -232,17 +290,27 @@ GpuKind Submitter::gpu_kind() const {
 }
 
 void Submitter::MarkGpuKind(GpuKind kind) {
+  MarkGpu(kind, kNoGpuPass);
+}
+
+void Submitter::MarkGpu(GpuKind kind, uint32_t pass) {
   if (!gpu_time_by_kind_) {
     return;
   }
   const bool hoisted = recorder_->is_writing_hoisted();
   GpuKind& last = hoisted ? gpu_kind_hoisted_ : gpu_kind_main_;
-  if (last == kind) {
+  uint32_t& last_pass = hoisted ? gpu_pass_hoisted_ : gpu_pass_main_;
+  uint32_t& last_operation = hoisted ? gpu_operation_hoisted_ : gpu_operation_main_;
+  const uint32_t operation = gpu_time_by_operation_ && kind != GpuKind::kDraws
+                                 ? active_gpu_operation_ : GpuOperationTable::kNone;
+  if (last == kind && last_pass == pass && last_operation == operation) {
     return;
   }
   if (open_gpu_time_slot_ == kNoGpuTimeSlot) {
     // Not timed (no slot free): still the kind a timed one starts with.
     last = kind;
+    last_pass = pass;
+    last_operation = operation;
     return;
   }
   if (open_gpu_marks_.size() >= kGpuKindMarks) {
@@ -251,13 +319,45 @@ void Submitter::MarkGpuKind(GpuKind kind) {
     return;
   }
   last = kind;
+  last_pass = pass;
+  last_operation = operation;
   recorder_->CmdVkWriteTimestamp(
       VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu_time_pool_,
       open_gpu_time_slot_ * gpu_time_slot_queries_ + 2 + uint32_t(open_gpu_marks_.size()));
-  open_gpu_marks_.push_back(kind);
+  open_gpu_marks_.push_back({kind, pass, operation});
   if (hoisted) {
     gpu_kind_hoisted_marked_ = true;
   }
+}
+
+void Submitter::BeginMainLabel(GpuKind kind, uint32_t pass) {
+  if (!debug_labels_ || recorder_->is_writing_hoisted()) {
+    return;
+  }
+  if (main_label_open_) {
+    if (main_label_kind_ == kind && main_label_pass_ == pass) {
+      return;
+    }
+    recorder_->CmdVkEndDebugUtilsLabelEXT();
+  }
+  float color[4];
+  LabelColor(kind, color);
+  const char* name = GpuKindName(kind);
+  if (kind == GpuKind::kDraws && pass < gpu_passes_.size()) {
+    name = gpu_passes_.label(pass).c_str();
+  }
+  recorder_->CmdVkBeginDebugUtilsLabelEXT(name, color);
+  main_label_open_ = true;
+  main_label_kind_ = kind;
+  main_label_pass_ = pass;
+}
+
+void Submitter::EndMainLabel() {
+  if (!main_label_open_ || recorder_->is_writing_hoisted()) {
+    return;
+  }
+  recorder_->CmdVkEndDebugUtilsLabelEXT();
+  main_label_open_ = false;
 }
 
 void Submitter::TakeGpuKindNs(uint64_t (&ns_out)[size_t(GpuKind::kCount)],
@@ -333,6 +433,7 @@ void Submitter::Shutdown() {
     // Recorded but never submitted: nothing on the GPU refers to it.
     EndRenderPass();
     recorder_->Reset();
+    ForgetLabels();
     after_replay_.clear();
     open_ = false;
     ReleaseOpenGpuTimeSlot();
@@ -461,8 +562,8 @@ CommandRecorder* Submitter::Open() {
                                    gpu_time_slot_queries_);
     recorder_->CmdVkWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu_time_pool_,
                                    open_gpu_time_slot_ * gpu_time_slot_queries_);
-    // The kind the last command buffer ended with goes on.
-    open_gpu_start_kind_ = gpu_kind_main_;
+    // The kind (and pass) the last command buffer ended with goes on.
+    open_gpu_start_ = {gpu_kind_main_, gpu_pass_main_, gpu_operation_main_};
     open_gpu_marks_.clear();
   }
   return recorder_.get();
@@ -477,18 +578,18 @@ CommandRecorder* Submitter::OpenOutsideRenderPass(RenderPassEnd reason, GpuKind 
   if (command_buffer) {
     EndRenderPass(reason);
     MarkGpuKind(kind);
+    BeginMainLabel(kind, kNoGpuPass);
   }
   return command_buffer;
 }
 
 CommandRecorder* Submitter::EnterRenderPass(VkRenderPass render_pass, VkFramebuffer framebuffer,
-                                            VkExtent2D extent) {
+                                            VkExtent2D extent, uint32_t gpu_pass) {
   CommandRecorder* command_buffer = Open();
   if (!command_buffer) {
     return nullptr;
   }
-  if (render_pass_ == render_pass && render_pass_framebuffer_ == framebuffer &&
-      render_pass_extent_.width == extent.width && render_pass_extent_.height == extent.height) {
+  if (IsRenderPassOpen(render_pass, framebuffer, extent)) {
     return command_buffer;
   }
   EndRenderPass(RenderPassEnd::kSwitch);
@@ -497,16 +598,29 @@ CommandRecorder* Submitter::EnterRenderPass(VkRenderPass render_pass, VkFramebuf
   render_pass_ = render_pass;
   render_pass_framebuffer_ = framebuffer;
   render_pass_extent_ = extent;
+  render_pass_gpu_pass_ = gpu_pass;
+  // The pass in the timestamps only when timed by pass (else by kind only, as
+  // before).
+  const uint32_t timed_pass = gpu_time_by_pass_ ? gpu_pass : kNoGpuPass;
+  if (gpu_time_by_pass_) {
+    gpu_passes_.CountInstance(gpu_pass);
+  }
   // Draws from here (their render pass begin with its loads and clears),
   // marked before the hoist point: the hoisted commands run after the mark,
   // then the draws again (EndRenderPass marks that).
-  MarkGpuKind(GpuKind::kDraws);
+  MarkGpu(GpuKind::kDraws, timed_pass);
   gpu_kind_hoisted_ = GpuKind::kDraws;
+  gpu_pass_hoisted_ = timed_pass;
+  gpu_operation_hoisted_ = GpuOperationTable::kNone;
   gpu_kind_hoisted_marked_ = false;
+  // The region of the work before it ends here, so the hoisted commands sit
+  // between the regions, in their own.
+  EndMainLabel();
   if (hoist_before_render_passes_) {
     // What BeginBeforeRenderPass records goes here, before the render pass.
     hoist_point_ = command_buffer->CmdHoistPoint();
   }
+  BeginMainLabel(GpuKind::kDraws, gpu_pass);
   VkRenderPassBeginInfo begin_info = {};
   begin_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
   begin_info.renderPass = render_pass;
@@ -528,16 +642,21 @@ void Submitter::EndRenderPass(RenderPassEnd reason) {
   if (gpu_kind_hoisted_marked_ && hoist_point_ != kNoHoistPoint &&
       gpu_kind_hoisted_ != GpuKind::kDraws) {
     recorder_->SetWritingHoisted(true);
-    MarkGpuKind(GpuKind::kDraws);
+    MarkGpu(GpuKind::kDraws, gpu_time_by_pass_ ? render_pass_gpu_pass_ : kNoGpuPass);
     recorder_->ExtendHoistPoint(hoist_point_);
     recorder_->SetWritingHoisted(false);
   }
   gpu_kind_hoisted_marked_ = false;
   ++counters_.render_pass_ends[std::min(uint32_t(reason), uint32_t(RenderPassEnd::kCount) - 1)];
+  if (gpu_time_by_pass_) {
+    gpu_passes_.CountEnd(render_pass_gpu_pass_, uint32_t(reason));
+  }
   if (before_end_render_pass_) {
     before_end_render_pass_();
   }
   recorder_->CmdVkEndRenderPass();
+  EndMainLabel();
+  render_pass_gpu_pass_ = kNoGpuPass;
   hoist_point_ = kNoHoistPoint;
   ++buffer_serial_;
   render_pass_ = VK_NULL_HANDLE;
@@ -556,12 +675,24 @@ CommandRecorder* Submitter::BeginBeforeRenderPass(GpuKind kind) {
   }
   recorder_->SetWritingHoisted(true);
   MarkGpuKind(kind);
+  if (debug_labels_) {
+    // A region of its own in the hoisted stream, ended by EndBeforeRenderPass
+    // (the hoist point's commands are replayed together).
+    float color[4];
+    LabelColor(kind, color);
+    recorder_->CmdVkBeginDebugUtilsLabelEXT(GpuKindName(kind), color);
+    hoisted_label_open_ = true;
+  }
   return recorder_.get();
 }
 
 void Submitter::EndBeforeRenderPass() {
   if (!recorder_ || !recorder_->is_writing_hoisted()) {
     return;
+  }
+  if (hoisted_label_open_) {
+    recorder_->CmdVkEndDebugUtilsLabelEXT();
+    hoisted_label_open_ = false;
   }
   recorder_->ExtendHoistPoint(hoist_point_);
   recorder_->SetWritingHoisted(false);
@@ -617,6 +748,8 @@ bool Submitter::Submit() {
   for (const std::function<void()>& fn : before_submit_) {
     fn();
   }
+  // Regions end with their command buffer.
+  EndMainLabel();
   open_ = false;
   ++buffer_serial_;
   const uint32_t gpu_time_slot = open_gpu_time_slot_;
@@ -689,7 +822,7 @@ bool Submitter::Submit() {
     GpuTimeSubmission& timed = gpu_time_submitted_.emplace_back();
     timed.submission = submission;
     timed.slot = gpu_time_slot;
-    timed.start_kind = open_gpu_start_kind_;
+    timed.start = open_gpu_start_;
     timed.marks.swap(open_gpu_marks_);
     open_gpu_marks_.clear();
     open_gpu_time_slot_ = kNoGpuTimeSlot;

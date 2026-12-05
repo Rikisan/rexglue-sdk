@@ -35,6 +35,11 @@
 // TODO(benvanik): move xbox.h out
 #include <rex/system/xtypes.h>
 
+REXCVAR_DEFINE_BOOL(memory_watch_stats, false, "Memory/Profiling",
+                    "Count physical write/read watch transitions by alias and source; "
+                    "report per frame with frame_stats_interval. Diagnostic overhead")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 REXCVAR_DEFINE_BOOL(protect_zero, true, "Memory", "Protect the zero page from reads and writes")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
@@ -263,6 +268,7 @@ Memory::~Memory() {
 }
 
 bool Memory::Initialize() {
+  watch_diagnostics_.Reset(REXCVAR_GET(memory_watch_stats), rex::memory::page_size());
 #if REX_PLATFORM_WIN32 && !REX_WIN32_ROUNDED_PHYSICAL_VIEW
   // Guest accesses at 0xE0000000 and up add nothing in this build
   // (detail::PhysicalHostOffset, REX_PHYS_HOST_OFFSET), so that view must start
@@ -918,13 +924,14 @@ void Memory::UnregisterPhysicalMemoryInvalidationCallback(void* callback_handle)
 
 void Memory::EnablePhysicalMemoryAccessCallbacks(uint32_t physical_address, uint32_t length,
                                                  bool enable_invalidation_notifications,
-                                                 bool enable_data_providers) {
+                                                 bool enable_data_providers,
+                                                 MemoryWatchSource source) {
   heaps_.vA0000000.EnableAccessCallbacks(physical_address, length,
-                                         enable_invalidation_notifications, enable_data_providers);
+                                         enable_invalidation_notifications, enable_data_providers, source);
   heaps_.vC0000000.EnableAccessCallbacks(physical_address, length,
-                                         enable_invalidation_notifications, enable_data_providers);
+                                         enable_invalidation_notifications, enable_data_providers, source);
   heaps_.vE0000000.EnableAccessCallbacks(physical_address, length,
-                                         enable_invalidation_notifications, enable_data_providers);
+                                         enable_invalidation_notifications, enable_data_providers, source);
 }
 
 uint32_t Memory::SystemHeapAlloc(uint32_t size, uint32_t alignment, uint32_t system_heap_flags) {
@@ -2506,9 +2513,22 @@ bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
   return true;
 }
 
+void PhysicalHeap::ProtectWatchRange(uint32_t first, uint32_t count, PageAccess access,
+                                     MemoryWatchOperation operation, MemoryWatchSource source) {
+  const bool measure = memory_->watch_diagnostics_.enabled();
+  const uint64_t start = measure ? rex::chrono::Clock::QueryHostTickCount() : 0;
+  const bool success = rex::memory::Protect(membase_ + heap_base_ + size_t(first) * system_page_size_,
+                                           size_t(count) * system_page_size_, access);
+  if (measure) {
+    memory_->watch_diagnostics_.Protect((heap_base_ - 0xA0000000) >> 29, source, operation,
+                                       count, rex::chrono::Clock::QueryHostTickCount() - start,
+                                       success);
+  }
+}
+
 void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t length,
                                          bool enable_invalidation_notifications,
-                                         bool enable_data_providers) {
+                                         bool enable_data_providers, MemoryWatchSource source) {
   // Data providers are the read watch (rex/system/xmemory_read_watch.h).
   if (!enable_invalidation_notifications && !enable_data_providers) {
     return;
@@ -2536,8 +2556,12 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
   system_page_last = std::min(system_page_last, system_page_count_ - 1);
   assert_true(system_page_first <= system_page_last);
 
-  uint8_t* protect_base = membase_ + heap_base_;
   auto global_lock = global_critical_region_.Acquire();
+  const bool measure = memory_->watch_diagnostics_.enabled();
+  const size_t alias = (heap_base_ - 0xA0000000) >> 29;
+  if (measure && enable_invalidation_notifications) {
+    memory_->watch_diagnostics_.Request(alias, source, system_page_last - system_page_first + 1);
+  }
 
   if (enable_data_providers) {
     // Read watch: make the pages the guest can access inaccessible until it
@@ -2551,9 +2575,8 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
     uint32_t run_first = UINT32_MAX;
     auto protect_run = [&](uint32_t run_end) {
       if (run_first != UINT32_MAX) {
-        rex::memory::Protect(protect_base + size_t(run_first) * system_page_size_,
-                             size_t(run_end - run_first) * system_page_size_,
-                             rex::memory::PageAccess::kNoAccess);
+        ProtectWatchRange(run_first, run_end - run_first, PageAccess::kNoAccess,
+                           MemoryWatchOperation::kReadProtect, source);
         run_first = UINT32_MAX;
       }
     };
@@ -2620,6 +2643,9 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
     // polled for the last time without releasing the lock.
     SystemPageFlagsBlock& page_flags_block = system_page_flags_[i >> 6];
     uint64_t page_flags_bit = uint64_t(1) << (i & 63);
+    if (measure && (page_flags_block.notify_on_invalidation & page_flags_bit)) {
+      memory_->watch_diagnostics_.AlreadyArmed(alias, source);
+    }
     uint32_t guest_page_number =
         rex::sat_sub(i * system_page_size_, host_address_offset()) >> page_size_shift_;
     if (guest_page_number >= page_table_.size()) {
@@ -2643,6 +2669,9 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
           // stricter than needed: only the flag is set then.
           protect_system_page = !IsReadWatchedPage(heap_base_, i);
           page_flags_block.notify_on_invalidation |= page_flags_bit;
+          if (measure) {
+            memory_->watch_diagnostics_.Arm(alias, source, i, system_page_count_);
+          }
         }
       }
     }
@@ -2652,16 +2681,15 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
       }
     } else {
       if (protect_system_page_first != UINT32_MAX) {
-        rex::memory::Protect(protect_base + protect_system_page_first * system_page_size_,
-                             (i - protect_system_page_first) * system_page_size_, protect_access);
+        ProtectWatchRange(protect_system_page_first, i - protect_system_page_first,
+                           protect_access, MemoryWatchOperation::kWriteProtect, source);
         protect_system_page_first = UINT32_MAX;
       }
     }
   }
   if (protect_system_page_first != UINT32_MAX) {
-    rex::memory::Protect(protect_base + protect_system_page_first * system_page_size_,
-                         (system_page_last + 1 - protect_system_page_first) * system_page_size_,
-                         protect_access);
+    ProtectWatchRange(protect_system_page_first, system_page_last + 1 - protect_system_page_first,
+                       protect_access, MemoryWatchOperation::kWriteProtect, source);
   }
 }
 
@@ -2690,6 +2718,9 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> globa
       (heap_relative_address + length - 1 + host_address_offset()) / system_page_size_;
   system_page_last = std::min(system_page_last, system_page_count_ - 1);
   assert_true(system_page_first <= system_page_last);
+  const uint32_t trigger_page_count = system_page_last - system_page_first + 1;
+  const size_t alias = (heap_base_ - 0xA0000000) >> 29;
+  const bool measure = memory_->watch_diagnostics_.enabled();
   uint32_t block_index_first = system_page_first >> 6;
   uint32_t block_index_last = system_page_last >> 6;
 
@@ -2738,13 +2769,12 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> globa
       const uint32_t page_last =
           std::min((relative + size - 1 + view->host_address_offset()) / page_size,
                    view->system_page_count_ - 1);
-      uint8_t* protect_base = view->membase_ + view->heap_base_;
       uint32_t run_first = UINT32_MAX;
       rex::memory::PageAccess run_access = rex::memory::PageAccess::kNoAccess;
       auto protect_run = [&](uint32_t run_end) {
         if (run_first != UINT32_MAX) {
-          rex::memory::Protect(protect_base + size_t(run_first) * page_size,
-                               size_t(run_end - run_first) * page_size, run_access);
+          view->ProtectWatchRange(run_first, run_end - run_first, run_access,
+                                  MemoryWatchOperation::kRestore);
           run_first = UINT32_MAX;
         }
       };
@@ -2839,6 +2869,9 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> globa
     }
   }
   if (!any_watched && !invalidate_unwatched) {
+    if (measure) {
+      memory_->watch_diagnostics_.Invalidate(alias, trigger_page_count, 0, unwatch_exact_range, true);
+    }
     return false;
   }
 
@@ -2887,9 +2920,14 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> globa
     block_index_last = system_page_last >> 6;
   }
 
+  if (measure) {
+    memory_->watch_diagnostics_.Invalidate(alias, trigger_page_count,
+                                          system_page_last - system_page_first + 1,
+                                          unwatch_exact_range, false);
+  }
+
   // Unprotect ranges that need unprotection.
   if (unprotect) {
-    uint8_t* protect_base = membase_ + heap_base_;
     uint32_t unprotect_system_page_first = UINT32_MAX;
     for (uint32_t i = system_page_first; i <= system_page_last; ++i) {
       // Check if need to allow writing to this page.
@@ -2914,17 +2952,16 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> globa
         }
       } else {
         if (unprotect_system_page_first != UINT32_MAX) {
-          rex::memory::Protect(protect_base + unprotect_system_page_first * system_page_size_,
-                               (i - unprotect_system_page_first) * system_page_size_,
-                               rex::memory::PageAccess::kReadWrite);
+          ProtectWatchRange(unprotect_system_page_first, i - unprotect_system_page_first,
+                             PageAccess::kReadWrite, MemoryWatchOperation::kRestore);
           unprotect_system_page_first = UINT32_MAX;
         }
       }
     }
     if (unprotect_system_page_first != UINT32_MAX) {
-      rex::memory::Protect(protect_base + unprotect_system_page_first * system_page_size_,
-                           (system_page_last + 1 - unprotect_system_page_first) * system_page_size_,
-                           rex::memory::PageAccess::kReadWrite);
+      ProtectWatchRange(unprotect_system_page_first,
+                         system_page_last + 1 - unprotect_system_page_first,
+                         PageAccess::kReadWrite, MemoryWatchOperation::kRestore);
     }
   }
 

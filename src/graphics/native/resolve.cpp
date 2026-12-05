@@ -21,6 +21,8 @@
 #include <fmt/format.h>
 
 #include <rex/graphics/native/edram_tiles.h>
+#include <rex/graphics/native/gpu_operation_scope.h>
+#include <rex/graphics/native/resolved_image_lifetime.h>
 #include <rex/graphics/native/image_barrier.h>
 #include <rex/graphics/native/render_targets.h>
 #include <rex/graphics/native/resolve_placement.h>
@@ -223,23 +225,10 @@ void Resolver::Shutdown() {
     cpu_writes_.clear();
     cpu_writes_pending_.store(false, std::memory_order_relaxed);
   }
-  // The caller has waited for the GPU.
-  const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
-  if (vulkan_device) {
-    const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
-    const VkDevice device = vulkan_device->device();
-    for (auto& [address, texture] : textures_) {
-      for (auto& [swizzle, view] : texture->swizzled_views) {
-        dfn.vkDestroyImageView(device, view, nullptr);
-      }
-      util::DestroyAndNullHandle(dfn.vkDestroyFramebuffer, device, texture->framebuffer);
-      util::DestroyAndNullHandle(dfn.vkDestroyImageView, device, texture->array_view);
-      util::DestroyAndNullHandle(dfn.vkDestroyImageView, device, texture->view);
-      util::DestroyAndNullHandle(dfn.vkDestroyImage, device, texture->image);
-      util::DestroyAndNullHandle(dfn.vkFreeMemory, device, texture->memory);
-    }
-  }
+  // Texture-cache aliases may outlive this map. The last lease retires the
+  // resource through Submitter, which outlives both caches.
   textures_.clear();
+  spare_images_.Clear();
   placeable_index_.clear();
   placeable_max_end_.clear();
   placeable_max_end_dirty_ = false;
@@ -385,7 +374,7 @@ ResolvedTexture* Resolver::Find(uint32_t address) {
   address &= 0x1FFFFFFF;
   ResolvedTexture* newest = nullptr;
   for (auto& [key, texture] : textures_) {
-    if (texture->address == address && (!newest || texture->serial > newest->serial)) {
+    if (texture->serial && texture->address == address && (!newest || texture->serial > newest->serial)) {
       newest = texture.get();
     }
   }
@@ -533,54 +522,61 @@ VkImageView Resolver::GetSampledView(ResolvedTexture& texture, uint32_t host_swi
   return view;
 }
 
-void Resolver::DestroyLater(std::unique_ptr<ResolvedTexture> texture) {
+void Resolver::DestroyLater(std::shared_ptr<ResolvedTexture> texture) {
   // Lookups in its memory change (the caller began the change).
   NoteChange(texture->written_start, texture->written_end);
   Unindex(texture.get());
-  const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
-  VkImageView view = texture->view;
-  VkImageView array_view = texture->array_view;
-  VkFramebuffer framebuffer = texture->framebuffer;
-  VkImage image = texture->image;
-  VkDeviceMemory memory = texture->memory;
-  std::vector<VkImageView> swizzled_views;
-  for (auto& [swizzle, swizzled_view] : texture->swizzled_views) {
-    swizzled_views.push_back(swizzled_view);
-  }
-  submitter_->DestroyAfter([vulkan_device, view, array_view, framebuffer, image, memory,
-                            swizzled_views = std::move(swizzled_views)]() {
-    const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
-    const VkDevice device = vulkan_device->device();
-    if (framebuffer != VK_NULL_HANDLE) {
-      dfn.vkDestroyFramebuffer(device, framebuffer, nullptr);
-    }
-    for (VkImageView swizzled_view : swizzled_views) {
-      dfn.vkDestroyImageView(device, swizzled_view, nullptr);
-    }
-    if (array_view != VK_NULL_HANDLE) {
-      dfn.vkDestroyImageView(device, array_view, nullptr);
-    }
-    dfn.vkDestroyImageView(device, view, nullptr);
-    dfn.vkDestroyImage(device, image, nullptr);
-    dfn.vkFreeMemory(device, memory, nullptr);
-  });
+  // Dropping the map's lease does not destroy an image sampled by the cache.
+  if (texture_cache_ && texture_cache_->resolve_image_sharing_enabled())
+    spare_images_.Keep(std::move(texture));
 }
 
 ResolvedTexture* Resolver::GetTexture(uint32_t address, xenos::ColorFormat guest_format,
                                       VkFormat vk_format, uint32_t width, uint32_t height,
-                                      uint32_t scale4) {
+                                      uint32_t scale4, bool complete_write) {
   const uint64_t key = ResolveImageKey(address, vk_format);
-  std::unique_ptr<ResolvedTexture>& slot = textures_[key];
-  if (slot && slot->vk_format == vk_format && slot->scale4 == scale4 && slot->width >= width &&
+  std::shared_ptr<ResolvedTexture>& slot = textures_[key];
+  // An image the texture cache leases (native_share_resolve_images) gets a new
+  // one for a complete write: copy-on-write, the lease keeps its texels. A
+  // partial write goes into it in place, as without sharing: a new image would
+  // hold only the rectangle, and CopyResolveIntoTexture copies the whole image,
+  // undefined texels around the rectangle included. In place, the lease sees
+  // the newest texels, which the guest memory holds too; barriers on the shared
+  // image's tracked layout order the earlier readers.
+  const bool leased = slot && slot.use_count() > 1;
+  if (slot && (!leased || !complete_write) && (slot->serial || complete_write) &&
+      slot->vk_format == vk_format && slot->scale4 == scale4 && slot->width >= width &&
       slot->height >= height) {
     slot->guest_format = guest_format;
     return slot.get();
   }
   if (slot) {
+    if (leased) ++stats_.sharing_cow;
     // Recorded commands (this frame's draws, the present) may still use it.
     DestroyLater(std::move(slot));
   }
-  auto texture = std::make_unique<ResolvedTexture>();
+  const bool sharing = texture_cache_ && texture_cache_->resolve_image_sharing_enabled();
+  auto texture = sharing ? spare_images_.Take(complete_write, [&](const ResolvedTexture& candidate) {
+    return candidate.vk_format == vk_format && candidate.scale4 == scale4 &&
+           candidate.width == width && candidate.height == height &&
+           candidate.attachment == (pass_ready_ && pass_.CanDrawInto(vk_format));
+  }) : std::shared_ptr<ResolvedTexture>{};
+  if (texture) {
+    texture->id = next_texture_id_++;
+    texture->address = address;
+    texture->guest_format = guest_format;
+    texture->shareable_exact_copy = false;
+    texture->serial = 0;
+    texture->last_frame = 0;
+    texture->placeable = false;
+    texture->written_start = texture->written_end = 0;
+    texture->written_rects.clear();
+    slot = std::move(texture);
+    ++stats_.sharing_reused;
+    return slot.get();
+  }
+  texture = MakeResolvedImage(*submitter_);
+  if (sharing) ++stats_.sharing_allocated;
   texture->id = next_texture_id_++;
   texture->address = address;
   texture->guest_format = guest_format;
@@ -747,6 +743,27 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
         uint32_t(log_dest_pitch.copy_dest_pitch), uint32_t(log_dest_pitch.copy_dest_height),
         uint32_t(log_dest_info.copy_dest_endian), int32_t(log_dest_info.copy_dest_exp_bias),
         uint32_t(copy_control.color_clear_enable), uint32_t(copy_control.depth_clear_enable));
+  }
+  GpuOperationScope operation(*submitter_);
+  if (operation) {
+    const auto dest = regs.Get<reg::RB_COPY_DEST_INFO>();
+    const auto pitch = regs.Get<reg::RB_COPY_DEST_PITCH>();
+    GpuOperationKey key;
+    key.kind = GpuOperationKind::kResolve;
+    key.source = DescribeGpuSurface(*source);
+    // Destination base is guest bytes (source/transfer bases are EDRAM tiles).
+    key.destination.depth = uint32_t(is_depth);
+    key.destination.format = uint32_t(dest.copy_dest_format);
+    key.destination.base = regs[XE_GPU_REG_RB_COPY_DEST_BASE] & 0x1FFFFFFF;
+    key.destination.pitch = uint32_t(pitch.copy_dest_pitch);
+    key.destination.width = uint32_t(pitch.copy_dest_pitch);
+    key.destination.height = uint32_t(pitch.copy_dest_height);
+    key.destination.samples = 1;
+    key.rect = {rect.left, rect.top, rect.right, rect.bottom};
+    key.variant = uint32_t(copy_control.copy_command) | (uint32_t(copy_control.copy_sample_select) << 8) |
+                  (uint32_t(uint8_t(int32_t(dest.copy_dest_exp_bias))) << 16);
+    operation.Begin(key);
+    operation.Count(1, 0);  // Resolve pixels vary by path; do not infer them from allocation size.
   }
   // What other surfaces left in the source's tiles there comes in first.
   render_targets_->Claim(*source, rect, 0, RenderTargets::ClaimCaller::kResolve);
@@ -949,7 +966,8 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
       ResolvedTexture* texture =
           drop ? nullptr
                : GetTexture(dest_base, dest_info.copy_dest_format, dest_format, width, height,
-                            source->scale4);
+                            source->scale4, !source_rect.left && !source_rect.top &&
+                            uint32_t(source_rect.right) == width && uint32_t(source_rect.bottom) == height);
       if (texture && use_pass && !texture->attachment) {
         // Created before the pass could draw into it: once more.
         texture = nullptr;
@@ -959,7 +977,8 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
           textures_.erase(it);
         }
         texture = GetTexture(dest_base, dest_info.copy_dest_format, dest_format, width, height,
-                             source->scale4);
+                             source->scale4, !source_rect.left && !source_rect.top &&
+                             uint32_t(source_rect.right) == width && uint32_t(source_rect.bottom) == height);
         if (texture && !texture->attachment) {
           texture = nullptr;
         }
@@ -1021,6 +1040,9 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
         NoteChange(texture->written_start, texture->written_end);
         texture->red_blue_swapped = !is_depth && dest_info.copy_dest_swap != 0;
         texture->from_depth = is_depth;
+        texture->shareable_exact_copy = !is_depth && !use_pass && same_format && !multisampled &&
+            source->scale4 == kScale4Min && host.left == 0 && host.top == 0 &&
+            uint32_t(host.right) == texture->host_width && uint32_t(host.bottom) == texture->host_height;
         texture->source_format = source->format;
         texture->source_fixed16 = !is_depth && source->fixed16;
         texture->dest_number = uint32_t(dest_info.copy_dest_number);
@@ -1035,7 +1057,15 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
         Reindex(texture);
         // After the memory was marked as written (which outdated the
         // texture): the texture gets the image's texels and is up to date.
-        if (destination_sampled) {
+        bool shared_image = false;
+        if (destination_sampled && texture_cache_->resolve_image_sharing_enabled()) {
+          auto found = textures_.find(ResolveImageKey(dest_base, dest_format));
+          if (found != textures_.end() && found->second.get() == texture) {
+            shared_image = texture_cache_->ShareResolveImage(destination, found->second);
+            if (shared_image) ++stats_.into_textures[size_t(NativeTextureCache::ResolveCopy::kShared)];
+          }
+        }
+        if (destination_sampled && !shared_image) {
           if (CommandRecorder* command_buffer =
                   submitter_->OpenOutsideRenderPass(RenderPassEnd::kResolve,
                                                     GpuKind::kResolveTexture)) {

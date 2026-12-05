@@ -53,6 +53,12 @@ class IGraphicsSystem {
 
   // --- Optional capabilities, default no-op -------------------------------
 
+  // Ordered register/draw batches. 0: unsupported; stats: consumed, completed, rejected.
+  virtual uint32_t GetRegisterDrawProtocolVersion() const { return 0; }
+  virtual bool QueryRegisterDrawStats(uint64_t* values, uint32_t count) const {
+    (void)values; (void)count; return false;
+  }
+
   // Title scene markers (rex/graphics/title_scene.h): 0 when unsupported.
   // Optional, so custom GPU plugins need not expose their CommandProcessor
   // across the DLL boundary. Stats: consumed, completed, failed (count >= 3),

@@ -26,6 +26,7 @@
 #include <rex/graphics/native/resolve_memory.h>
 #include <rex/graphics/native/resolve_pass.h>
 #include <rex/graphics/native/scale.h>
+#include <rex/graphics/native/resolve_image_pool.h>
 #include <rex/graphics/xenos.h>
 #include <rex/ui/vulkan/api.h>
 
@@ -64,6 +65,8 @@ struct ResolvedTexture {
   uint32_t host_height = 0;
   bool red_blue_swapped = false;
   bool from_depth = false;
+  // Latest write: whole image from an exact, single-sample, origin colour copy.
+  bool shareable_exact_copy = false;
   // The last resolve into it: its source's render target format (colour or
   // depth, by from_depth), whether that was a 16-bit fixed surface (the host
   // holds value / 32), and the copy's number format. For the log of a format
@@ -145,8 +148,8 @@ class Resolver {
   // frame_stats_interval: what resolves at 1x did with their images.
   struct Stats {
     // Of the resolves whose destination has a texture in the texture cache:
-    // copied into it, or why not (by NativeTextureCache::ResolveCopy).
-    static constexpr size_t kResultCount = 5;
+    // Copied or shared with it, or why not (by NativeTextureCache::ResolveCopy).
+    static constexpr size_t kResultCount = 6;
     uint64_t into_textures[kResultCount] = {};
     // Not resolved into an image: no texture of it exists, and it isn't one
     // the present could show.
@@ -154,6 +157,7 @@ class Resolver {
     // Copied from the render target into the texture without an image
     // (native_resolve_into_textures_direct; in into_textures too).
     uint64_t images_direct = 0;
+    uint64_t sharing_cow = 0, sharing_reused = 0, sharing_allocated = 0;
   };
   Stats TakeStats() {
     Stats stats = stats_;
@@ -201,9 +205,9 @@ class Resolver {
  private:
   ResolvedTexture* GetTexture(uint32_t address, xenos::ColorFormat guest_format,
                               VkFormat vk_format, uint32_t width, uint32_t height,
-                              uint32_t scale4);
+                              uint32_t scale4, bool complete_write);
   // Taken out of the placeable index too.
-  void DestroyLater(std::unique_ptr<ResolvedTexture> texture);
+  void DestroyLater(std::shared_ptr<ResolvedTexture> texture);
   // A new generation, and its entry in changes_ (no memory yet).
   void BeginChange();
   // The guest memory [start, end) is affected by the current generation's
@@ -249,7 +253,8 @@ class Resolver {
   std::vector<std::pair<uint32_t, uint32_t>> cpu_writes_;
   std::atomic<bool> cpu_writes_pending_{false};
   // By address and host format (ResolveImageKey in resolve.cpp).
-  std::unordered_map<uint64_t, std::unique_ptr<ResolvedTexture>> textures_;
+  std::unordered_map<uint64_t, std::shared_ptr<ResolvedTexture>> textures_;
+  ResolveImagePool<ResolvedTexture> spare_images_;
   uint32_t present_address_ = UINT32_MAX;
   uint32_t logged_ = 0;
   uint64_t next_texture_id_ = 1;

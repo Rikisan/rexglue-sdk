@@ -6,6 +6,7 @@ set(REXSYSTEM_SOURCES
     achievements.cpp
     kernel_state.cpp
     xmemory.cpp
+    memory_watch_stats.cpp
     kernel_module.cpp
     user_module.cpp
     xthread.cpp
