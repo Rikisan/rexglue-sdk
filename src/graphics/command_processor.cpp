@@ -267,7 +267,9 @@ void StoreCompletionRelease(void* host, uint32_t value) {
   std::atomic_ref<uint32_t>(*static_cast<uint32_t*>(host)).store(value, std::memory_order_release);
 }
 uint32_t LoadCompletionAcquire(const void* host) {
-  return std::atomic_ref<const uint32_t>(*static_cast<const uint32_t*>(host))
+  // macOS libc++ rejects atomic_ref<const T> (C++26); load through a
+  // non-const atomic_ref instead. This is a read-only load.
+  return std::atomic_ref<uint32_t>(*static_cast<uint32_t*>(const_cast<void*>(host)))
       .load(std::memory_order_acquire);
 }
 }  // namespace
