@@ -19,7 +19,10 @@ function(_rexglue_stage_macos_vulkan_runtime target_name)
     if(TARGET Vulkan::Loader AND TARGET MoltenVK::MoltenVK)
         set(_rexglue_vulkan_loader Vulkan::Loader)
         set(_rexglue_moltenvk MoltenVK::MoltenVK)
-        set(_rexglue_moltenvk_icd "${REXGLUE_ROOT}/cmake/MoltenVK_icd.json")
+        # REXGLUE_ROOT is unset in a source-tree build, which made this
+        # "/cmake/MoltenVK_icd.json". The file lives next to this helper.
+        get_property(_rexglue_helpers_dir GLOBAL PROPERTY REXGLUE_HELPERS_DIR)
+        set(_rexglue_moltenvk_icd "${_rexglue_helpers_dir}/MoltenVK_icd.json")
     elseif(TARGET rex::vulkan-loader AND TARGET rex::moltenvk)
         set(_rexglue_vulkan_loader rex::vulkan-loader)
         set(_rexglue_moltenvk rex::moltenvk)
