@@ -52,6 +52,26 @@ Steps:
 
 A profile goes stale as the generated code changes: regenerate it after codegen or SDK changes that touch the generated code (clang warns about functions it no longer matches; those warnings are silenced, so check the profile's age). The instrumented build is several times slower; it is for profiling only.
 
+## The SDK's own code: ThinLTO and PGO
+
+These apply to the SDK's libraries and tools (`rexruntime`, `rexgpu-native`, `rexgpu-xenos`, `rexgpu-core`, `rexcodegen`, `rexglue`), not to the vendored third-party libraries or the title's generated code (`REXGLUE_RECOMP_PGO` above is that one). A title builds the SDK as its subdirectory, so the options reach every title through the SDK submodule. Clang's GNU driver only (the presets); off with sanitizers and fuzzers. They speed up the CPU side (the command processor's per-draw path, the kernel), not GPU time.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `REXGLUE_LTO` | `ON` | ThinLTO in `Release` and `RelWithDebInfo`: each SDK DLL is optimized as a whole at link (calls between its source files inline). The ThinLTO cache is `<build dir>/lto-cache`, so a relink recompiles only what changed. `OFF`: as before. |
+| `REXGLUE_PGO` | `OFF` | `GENERATE`: the SDK is instrumented and each of its modules writes a raw profile to `REXGLUE_PGO_DIR/raw` when the game exits normally (through the menu or by closing the window; a killed process writes none). `USE`: the SDK is optimized with `REXGLUE_PGO_PROFILE`; a new profile file reconfigures and rebuilds the SDK. |
+| `REXGLUE_PGO_DIR` | `<title>/pgo` | Raw profiles (`raw/`) and the merged one. |
+| `REXGLUE_PGO_PROFILE` | `<title>/pgo/rexglue.profdata` | The merged profile `USE` reads. |
+
+Steps, from the title's root (the presets are in the title template's `CMakePresets.json`):
+
+1. `cmake --preset win-amd64-pgo-instrument` and `cmake --build --preset win-amd64-pgo-instrument` (Release, instrumented, without LTO).
+2. Run the game from `out/build/win-amd64-pgo-instrument` and play its usual and heavy scenes for several minutes; exit normally. Several runs add up (one raw file per module, merged across runs); delete `pgo/raw` to start over.
+3. `cmake --build --preset win-amd64-pgo-merge` (llvm-profdata from the compiler's folder; `pgo/raw/*.profraw` -> `pgo/rexglue.profdata`).
+4. `cmake --preset win-amd64-pgo-release` and `cmake --build --preset win-amd64-pgo-release`.
+
+The profile goes stale as the SDK changes: functions changed since it was taken are optimized as without a profile (the mismatch warnings are silenced). Take a new one after larger SDK updates. Profiles of several titles can be merged into one (`llvm-profdata merge` of their raw folders) for an SDK profile shared by the titles.
+
 ## Unaligned vector stores (stvlx / stvrx)
 
 `stvlx` and `stvrx` (and their `l` / `128` forms) write their part of the register with at most two overlapping stores (`rex::ppc::StoreVectorLeft` / `StoreVectorRight`), not a loop of up to 16 volatile byte stores. Like `stvx`, the stores are plain (not volatile). Always on; titles regenerate to get it. From upstream ReXGlue `55dd9b0b` (the store pair it also fuses into one 16-byte store is not taken: two plain stores each are close).

@@ -40,6 +40,13 @@ REXCVAR_DEFINE_BOOL(native_pass_area_bounds, true, "GPU",
                     "Native renderer: the render passes of EDRAM transfers and clears cover only "
                     "the bounds of their rectangles (render area); off: the whole surface")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_log_transfer_use, false, "GPU",
+                    "Native renderer, diagnostics: with the frame statistics, what first happens "
+                    "to the contents each pair of surfaces' EDRAM transfers bring in (a draw "
+                    "testing depth or stencil there, a draw writing without a test, blending, a "
+                    "resolve, a clear, passed on to another surface, replaced by another "
+                    "transfer), weighted by guest pixels")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::native {
 
@@ -468,7 +475,10 @@ VkFramebuffer RenderTargets::GetDrawFramebuffer(
 
 bool RenderTargets::BeginClear(RenderTarget& target, CommandRecorder*& command_buffer_out,
                                const std::vector<VkClearRect>& clear_rects) {
-  CommandRecorder* command_buffer = submitter_->OpenOutsideRenderPass(RenderPassEnd::kEdram);
+  // Timed apart (native_gpu_time_by_kind "EDRAM clears"), still in the
+  // EDRAM transfers' section.
+  CommandRecorder* command_buffer =
+      submitter_->OpenOutsideRenderPass(RenderPassEnd::kEdram, GpuKind::kEdramClear);
   if (command_buffer == nullptr) {
     return false;
   }
@@ -612,6 +622,27 @@ const char* RenderTargets::ClaimCallerName(ClaimCaller caller) {
 
 void RenderTargets::Claim(RenderTarget& target, const Rect& rect, uint32_t overwrite,
                           ClaimCaller caller) {
+  // native_log_transfer_use: contents a resolve reads or a clear replaces;
+  // after the claim, which may bring some in for this very caller.
+  transfer_use_on_ = REXCVAR_GET(native_log_transfer_use);
+  if (!transfer_use_on_ && !transfer_pending_.empty()) {
+    transfer_pending_.clear();
+    transfer_use_index_.clear();
+    transfer_use_pairs_.clear();
+  }
+  ++claim_serial_;
+  ClaimTiles(target, rect, overwrite, caller);
+  if (transfer_use_on_) {
+    if (caller == ClaimCaller::kResolve) {
+      NoteTransferUse(target, TransferUse::kResolved);
+    } else if (caller == ClaimCaller::kResolveClear || caller == ClaimCaller::kDrawClearRect) {
+      NoteTransferUse(target, TransferUse::kCleared, true);
+    }
+  }
+}
+
+void RenderTargets::ClaimTiles(RenderTarget& target, const Rect& rect, uint32_t overwrite,
+                               ClaimCaller caller) {
   // Most claims (99.5 % of ~12,000 a frame in RDR) find the target still
   // owning the rectangle: nothing to set up, record or log.
   if (edram_.ClaimIsKept(target, rect)) {
@@ -712,6 +743,16 @@ void RenderTargets::Claim(RenderTarget& target, const Rect& rect, uint32_t overw
     // Every EdramTarget is a RenderTarget, living until shutdown.
     auto& dst = static_cast<RenderTarget&>(*op.dst);
     auto& src = const_cast<RenderTarget&>(static_cast<const RenderTarget&>(*op.src));
+    if (transfer_use_on_) {
+      // What dst held from an earlier claim's transfer is replaced, what src
+      // held goes on.
+      NoteTransferUse(dst, op.kind == EdramOp::Kind::kClear ? TransferUse::kCleared
+                                                             : TransferUse::kSuperseded,
+                      true);
+      if (op.kind == EdramOp::Kind::kTransfer) {
+        NoteTransferUse(src, TransferUse::kPassedOn);
+      }
+    }
     if (op.kind == EdramOp::Kind::kClear) {
       // The source's raw cell read in the destination's format.
       if (!dst.depth) {
@@ -735,7 +776,92 @@ void RenderTargets::Claim(RenderTarget& target, const Rect& rect, uint32_t overw
       }
       transfers_->Transfer(dst, src, op.parts, op.rects);
       NoteGraphicsStateChange();
+      if (transfer_use_on_) {
+        uint64_t pixels = 0;
+        for (const Rect& r : op.rects) {
+          pixels += uint64_t(std::max(r.right - r.left, 0)) * uint64_t(std::max(r.bottom - r.top, 0));
+        }
+        const uint64_t key = uint64_t(reinterpret_cast<uintptr_t>(&src)) * 0x9E3779B97F4A7C15ull ^
+                             uint64_t(reinterpret_cast<uintptr_t>(&dst));
+        auto [it, added] = transfer_use_index_.try_emplace(key, uint32_t(transfer_use_pairs_.size()));
+        if (added) {
+          auto describe = [](const RenderTarget& t) {
+            return fmt::format("{} f{} @{} p{} {}x", t.depth ? "D" : "C", t.format,
+                               t.surface.base_tiles, t.surface.pitch_pixels,
+                               1u << uint32_t(t.surface.msaa));
+          };
+          transfer_use_pairs_.emplace_back().label = describe(src) + " -> " + describe(dst);
+        }
+        TransferUsePair& pair = transfer_use_pairs_[it->second];
+        ++pair.transfers;
+        pair.pixels += pixels;
+        transfer_pending_[&dst].push_back({it->second, pixels, claim_serial_});
+      }
     }
+  }
+}
+
+void RenderTargets::NoteTransferUse(const RenderTarget& target, TransferUse use,
+                                    bool earlier_only) {
+  auto it = transfer_pending_.find(&target);
+  if (it == transfer_pending_.end()) {
+    return;
+  }
+  std::vector<PendingTransfer>& pending = it->second;
+  size_t kept = 0;
+  for (const PendingTransfer& transfer : pending) {
+    if (earlier_only && transfer.claim_serial == claim_serial_) {
+      pending[kept++] = transfer;
+      continue;
+    }
+    transfer_use_pairs_[transfer.pair].use_pixels[size_t(use)] += transfer.pixels;
+  }
+  pending.resize(kept);
+  if (pending.empty()) {
+    transfer_pending_.erase(it);
+  }
+}
+
+void RenderTargets::LogTransferUse(uint64_t frames) {
+  if (!transfer_use_on_ || !frames || transfer_use_pairs_.empty()) {
+    return;
+  }
+  std::vector<const TransferUsePair*> pairs;
+  for (const TransferUsePair& pair : transfer_use_pairs_) {
+    if (pair.pixels) {
+      pairs.push_back(&pair);
+    }
+  }
+  std::sort(pairs.begin(), pairs.end(),
+            [](const TransferUsePair* a, const TransferUsePair* b) { return a->pixels > b->pixels; });
+  static const char* const kUseNames[size_t(TransferUse::kCount)] = {
+      "tested", "untested write", "blend or partial", "overwritten", "resolved", "cleared",
+      "passed on", "superseded"};
+  for (size_t i = 0; i < std::min(pairs.size(), size_t(12)); ++i) {
+    const TransferUsePair& pair = *pairs[i];
+    std::string uses;
+    uint64_t used = 0;
+    for (size_t u = 0; u < size_t(TransferUse::kCount); ++u) {
+      used += pair.use_pixels[u];
+      if (pair.use_pixels[u]) {
+        uses += fmt::format(", {} {:.0f} %", kUseNames[u],
+                            100.0 * double(pair.use_pixels[u]) / double(pair.pixels));
+      }
+    }
+    REXGPU_INFO(
+        "Native transfer use a frame: {}: {:.1f} transfers, {:.2f} guest Mpx; first use of the "
+        "pixels{}{}",
+        pair.label, double(pair.transfers) / double(frames),
+        double(pair.pixels) / double(frames) * 1.0e-6, uses,
+        used < pair.pixels
+            ? fmt::format(", not yet {:.0f} %", 100.0 * double(pair.pixels - used) / double(pair.pixels))
+            : std::string());
+  }
+  // The next interval counts afresh (contents still pending keep their pair).
+  for (TransferUsePair& pair : transfer_use_pairs_) {
+    const std::string label = std::move(pair.label);
+    pair = {};
+    pair.label = label;
   }
 }
 

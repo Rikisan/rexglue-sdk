@@ -80,6 +80,9 @@ endif()
 
 # Xenos data-format layer (stateless; headers under include/rex/graphics/).
 # The GPU emulation consuming it lives in the rexgpu-xenos plugin.
+# REXGLUE_PGO=GENERATE: the instrumented modules' profile writers.
+target_sources(rexcore PRIVATE pgo.cpp)
+
 target_sources(rexcore PRIVATE
     ${PROJECT_SOURCE_DIR}/src/graphics/xenos.cpp
     ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/replacements.cpp

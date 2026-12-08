@@ -617,6 +617,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       features_KHR_portability_subset;
   VkPhysicalDeviceDriverPropertiesKHR properties_1_2_KHR_driver_properties = {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+  VkPhysicalDeviceSubgroupProperties properties_1_1_subgroup = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
   VkPhysicalDeviceSampleLocationsPropertiesEXT properties_EXT_sample_locations = {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT};
   VkPhysicalDeviceFloatControlsProperties properties_1_2_KHR_shader_float_controls = {
@@ -683,6 +685,10 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     if (ext_1_2_KHR_driver_properties) {
       properties_1_2_KHR_driver_properties.pNext = properties_2.pNext;
       properties_2.pNext = &properties_1_2_KHR_driver_properties;
+    }
+    if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 1, 0)) {
+      properties_1_1_subgroup.pNext = properties_2.pNext;
+      properties_2.pNext = &properties_1_1_subgroup;
     }
     if (ext_1_2_KHR_shader_float_controls) {
       properties_1_2_KHR_shader_float_controls.pNext = properties_2.pNext;
@@ -1095,6 +1101,17 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
                             shaderDenormFlushToZeroFloat32);
     XE_UI_VULKAN_PROPERTY_2(properties_1_2_KHR_shader_float_controls, shaderRoundingModeRTEFloat32);
     XE_UI_VULKAN_PROPERTY_2(properties_1_2_KHR_shader_float_controls, shaderRoundingModeRTZFloat32);
+  }
+
+  // Core in Vulkan 1.1, nothing to enable; zero (unsupported) without
+  // VK_KHR_get_physical_device_properties2 or below 1.1.
+  {
+    constexpr VkShaderStageFlags kSubgroupVoteStages =
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
+        VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+    device->properties_.subgroupVote =
+        (properties_1_1_subgroup.supportedOperations & VK_SUBGROUP_FEATURE_VOTE_BIT) &&
+        (properties_1_1_subgroup.supportedStages & kSubgroupVoteStages) == kSubgroupVoteStages;
   }
 
   if (ext_EXT_fragment_shader_interlock) {

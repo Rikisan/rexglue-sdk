@@ -85,7 +85,8 @@ class EdramTransfers {
   // stencil_sample_mask: a kStencilBit pass into a multisampled destination
   // once per pixel, its samples by the sample mask (no sample shading).
   VkPipeline GetPipeline(const RenderTarget& src, const RenderTarget& dst, PassKind kind,
-                         bool sample_shading, bool stencil_sample_mask = false);
+                         bool sample_shading, bool stencil_sample_mask = false,
+                         bool same_layout = false);
   void LogOnce(uint32_t reason_bit, const char* message);
 
   // Stencil bit masks: 8 words a slot (one a bit, nonzero where the bit is set
@@ -108,15 +109,15 @@ class EdramTransfers {
   Submitter* submitter_ = nullptr;
   RenderTargets* render_targets_ = nullptr;
   VkShaderModule vertex_shader_ = VK_NULL_HANDLE;
-  std::array<VkShaderModule, 128> pixel_shaders_{};
-  std::array<bool, 128> pixel_shaders_tried_{};
+  std::array<VkShaderModule, 256> pixel_shaders_{};
+  std::array<bool, 256> pixel_shaders_tried_{};
   VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
   VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
   std::vector<VkDescriptorPool> pools_;
   uint32_t pool_sets_left_ = 0;
   std::unordered_map<const RenderTarget*, Source> sources_;
-  // By the destination VkFormat | pixel shader variant << 32 | PassKind << 39
-  // | destination samples << 41; VK_NULL_HANDLE for a failed one.
+  // By the destination VkFormat | pixel shader variant << 32 | PassKind << 40
+  // | destination samples << 42; VK_NULL_HANDLE for a failed one.
   std::unordered_map<uint64_t, VkPipeline> pipelines_;
   uint32_t logged_ = 0;
 

@@ -27,9 +27,11 @@
 #include <rex/cvar.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/graphics_system.h>
+#include <rex/graphics/native/edram_tiles.h>
 #include <rex/graphics/native/resolve_placement.h>
 #include <rex/graphics/native/resolve_rect.h>
 #include <rex/graphics/native/system_constants.h>
+#include <rex/graphics/pipeline/shader/interpreter.h>
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/util/draw.h>
@@ -42,6 +44,7 @@
 #include <rex/math.h>
 #include <rex/memory/utils.h>
 #include <rex/system/xvideo.h>
+#include <rex/ui/graphics_util.h>
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/provider.h>
 #include <rex/ui/vulkan/util.h>
@@ -91,10 +94,11 @@ REXCVAR_DEFINE_BOOL(native_scaled_render_textures, true, "GPU",
                     "sampled at the scale where the resolves into them can be placed (the rest "
                     "at 1x); off: all at 1x")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
-REXCVAR_DEFINE_BOOL(native_defer_full_resolve_loads, false, "GPU",
-                    "Experimental Native texture loading: omit ordinary texture loads only "
-                    "after a compatible single scaled resolve wholly covers the view. "
-                    "Keeps dirty data and eager fallback; disabled for the context after memexport")
+REXCVAR_DEFINE_BOOL(native_defer_full_resolve_loads, true, "GPU",
+                    "Native texture loading at a resolution scale: omit ordinary texture loads "
+                    "only after a compatible single scaled resolve wholly covers the view. "
+                    "Keeps dirty data and eager fallback; disabled for the context after "
+                    "memexport. Off: every such texture loaded from memory")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(native_batch_vertex_ranges, false, "GPU",
                     "Experimental Native vertex uploads: request all vertex and pixel shader "
@@ -112,6 +116,13 @@ REXCVAR_DEFINE_BOOL(native_scene_upscale, false, "GPU",
                     "surfaces) is drawn at 1x and the upscaler outputs it at the scale (faster); "
                     "post-processing and the HUD stay at the scale. Off (default): native-resolution "
                     "AA (scene drawn at the scale, the upscaler only antialiases).")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_fast_clear_redirect, true, "GPU",
+                    "Native renderer: the Direct3D library's fast clear (a rectangle on a 4x "
+                    "MSAA surface at half the pitch; depth / stencil, and colour when the pixel "
+                    "shader's colour is constant) is done as native clears on the surfaces at "
+                    "the full pitch that share its EDRAM tiles, so the 4x surfaces take no "
+                    "tiles and no copies go back and forth (COGBox)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(native_keep_render_pass, true, "GPU",
                     "Native renderer: a draw writing some of the render targets of the open "
@@ -540,6 +551,8 @@ void NativeCommandProcessor::CollectRendererFrameCounters(RendererFrameCounters&
       REXGPU_INFO("Native {}", line);
     }
   }
+  // native_log_transfer_use, over the same frames.
+  render_targets_.LogTransferUse(counters.frames);
   if (submitter_.gpu_time_by_pass()) {
     // native_gpu_time_by_pass, of the same submissions: its own lines, before
     // the "Renderer:" line (taken in the first window too, which is dropped).
@@ -1657,6 +1670,13 @@ bool NativeCommandProcessor::RequestVertexBuffers(
       vfetch_bits_remaining &= ~(uint32_t(1) << j);
       uint32_t vfetch_index = i * 32 + j;
       xenos::xe_gpu_vertex_fetch_t vfetch_constant = regs.GetVertexFetch(vfetch_index);
+      // The pixel shader (no host vertex shader type): a fetch constant it
+      // uses may be left stale for a fetch it never reaches, so it doesn't
+      // fail the draw (xenia-edge fd3d33545). One the vertex shader uses too
+      // was checked in its call.
+      if (!host_vertex_shader_type && vfetch_constant.type != xenos::FetchConstantType::kVertex) {
+        continue;
+      }
       if (vfetch_constant.type != xenos::FetchConstantType::kVertex &&
           !REXCVAR_GET(gpu_allow_invalid_fetch_constants)) {
         LogDrawOnce(kDrawLogFetchConstant,
@@ -1670,6 +1690,10 @@ bool NativeCommandProcessor::RequestVertexBuffers(
       if (host_vertex_shader_type) {
         draw_util::GetVertexFetchReadRange(regs, shader, *host_vertex_shader_type, vfetch_index,
                                            vfetch_start, vfetch_length);
+      } else {
+        // The pixel shader computes its indices: the whole buffer, within the
+        // shared memory.
+        vfetch_length = std::min(vfetch_length, SharedMemory::kBufferSize - vfetch_start);
       }
       if (!defer_uploads && !shared_memory_->RequestRange(vfetch_start, vfetch_length,
                                         SharedMemory::RequestKind::kVertex)) {
@@ -1695,6 +1719,8 @@ namespace {
 // 1152: a 32-pixel strip at the right edge, fixed by 0811). False when the
 // draw isn't one.
 struct ClearRectangle {
+  float left = 0.0f;
+  float top = 0.0f;
   float right = 0.0f;
   float bottom = 0.0f;
 };
@@ -1735,12 +1761,586 @@ bool GetClearRectangle(const RegisterFile& regs, const memory::Memory& memory,
   if (min_x > 0.5f || min_y > 0.5f || max_x < 0.5f || max_y < 0.5f) {
     return false;
   }
+  rectangle_out.left = min_x;
+  rectangle_out.top = min_y;
   rectangle_out.right = max_x;
   rectangle_out.bottom = max_y;
   return true;
 }
 
+// The position a vertex shader exports, and whether it killed the vertex.
+class PositionExportSink : public ShaderInterpreter::ExportSink {
+ public:
+  void Export(ucode::ExportRegister export_register, const float* value,
+              uint32_t value_mask) override {
+    if (export_register == ucode::ExportRegister::kVSPosition) {
+      for (uint32_t i = 0; i < 4; ++i) {
+        if (value_mask & (uint32_t(1) << i)) {
+          position[i] = value[i];
+          written |= uint32_t(1) << i;
+        }
+      }
+    } else if (export_register == ucode::ExportRegister::kVSPointSizeEdgeFlagKillVertex) {
+      if ((value_mask & 0b0100) &&
+          (rex::memory::Reinterpret<uint32_t>(value[2]) & ~(UINT32_C(1) << 31))) {
+        killed = true;
+      }
+    }
+  }
+  void Reset() {
+    written = 0;
+    killed = false;
+  }
+  float position[4] = {};
+  uint32_t written = 0;
+  bool killed = false;
+};
+
+// The guest depth (0...1) all three vertices of a clear rectangle put out:
+// the vertex shader run on the CPU (as DrawExtentEstimator does), then the
+// viewport's Z transform. False when it can't be known exactly or the
+// vertices differ.
+bool GetClearRectangleDepth(const RegisterFile& regs, const memory::Memory& memory,
+                            const Shader& vertex_shader, float& depth_out) {
+  if (!vertex_shader.is_ucode_analyzed() || !ShaderInterpreter::CanInterpretShader(vertex_shader)) {
+    return false;
+  }
+  const auto vte = regs.Get<reg::PA_CL_VTE_CNTL>();
+  const float z_scale =
+      vte.vport_z_scale_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_ZSCALE) : 1.0f;
+  const float z_offset =
+      vte.vport_z_offset_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_ZOFFSET) : 0.0f;
+  const uint32_t index_offset = regs.Get<reg::VGT_INDX_OFFSET>().indx_offset;
+  const uint32_t min_index = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
+  const uint32_t max_index = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
+  ShaderInterpreter interpreter(regs, memory);
+  interpreter.SetShader(vertex_shader);
+  PositionExportSink sink;
+  interpreter.SetExportSink(&sink);
+  bool have_depth = false;
+  float depth = 0.0f;
+  bool exact = true;
+  for (uint32_t i = 0; i < 3 && exact; ++i) {
+    sink.Reset();
+    const uint32_t vertex_index =
+        std::min(max_index, std::max(min_index, (i + index_offset) & 0xFFFFFF));
+    interpreter.temp_registers()[0] = float(vertex_index);
+    interpreter.Execute();
+    if (sink.killed || !(sink.written & 0b0100)) {
+      exact = false;
+      break;
+    }
+    float z = sink.position[2];
+    if (!vte.vtx_z_fmt) {
+      if (!(sink.written & 0b1000) || sink.position[3] == 0.0f) {
+        exact = false;
+        break;
+      }
+      z /= sink.position[3];
+    }
+    z = z * z_scale + z_offset;
+    if (!std::isfinite(z) || (have_depth && z != depth)) {
+      exact = false;
+      break;
+    }
+    depth = z;
+    have_depth = true;
+  }
+  interpreter.SetExportSink(nullptr);
+  if (!exact || !have_depth) {
+    return false;
+  }
+  depth_out = std::clamp(depth, 0.0f, 1.0f);
+  return true;
+}
+
+// The interpolators a vertex shader exports.
+class InterpolatorExportSink : public ShaderInterpreter::ExportSink {
+ public:
+  void Export(ucode::ExportRegister export_register, const float* value,
+              uint32_t value_mask) override {
+    const uint32_t index =
+        uint32_t(export_register) - uint32_t(ucode::ExportRegister::kVSInterpolator0);
+    if (index >= xenos::kMaxInterpolators) {
+      return;
+    }
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (value_mask & (uint32_t(1) << i)) {
+        value_[index][i] = value[i];
+      }
+    }
+    written[index] |= value_mask & 0b1111;
+  }
+  float value_[xenos::kMaxInterpolators][4] = {};
+  uint32_t written[xenos::kMaxInterpolators] = {};
+};
+
+// The interpolators of a clear rectangle that are the same at its three
+// vertices (all four components exported, the same bits): the pixel shader
+// gets them as they are wherever it runs. The vertex shader run on the CPU as
+// for the depth. `constant_out`: a bit per interpolator known.
+void GetClearRectangleInterpolators(const RegisterFile& regs, const memory::Memory& memory,
+                                    const Shader& vertex_shader,
+                                    float interpolators_out[xenos::kMaxInterpolators][4],
+                                    uint32_t& constant_out) {
+  constant_out = 0;
+  if (!vertex_shader.is_ucode_analyzed() || !ShaderInterpreter::CanInterpretShader(vertex_shader)) {
+    return;
+  }
+  const uint32_t index_offset = regs.Get<reg::VGT_INDX_OFFSET>().indx_offset;
+  const uint32_t min_index = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
+  const uint32_t max_index = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
+  ShaderInterpreter interpreter(regs, memory);
+  interpreter.SetShader(vertex_shader);
+  uint32_t constant = (uint32_t(1) << xenos::kMaxInterpolators) - 1;
+  for (uint32_t i = 0; i < 3 && constant; ++i) {
+    InterpolatorExportSink sink;
+    interpreter.SetExportSink(&sink);
+    const uint32_t vertex_index =
+        std::min(max_index, std::max(min_index, (i + index_offset) & 0xFFFFFF));
+    interpreter.temp_registers()[0] = float(vertex_index);
+    interpreter.Execute();
+    interpreter.SetExportSink(nullptr);
+    for (uint32_t j = 0; j < xenos::kMaxInterpolators; ++j) {
+      if (!(constant & (uint32_t(1) << j))) {
+        continue;
+      }
+      bool same = sink.written[j] == 0b1111;
+      for (uint32_t c = 0; c < 4 && same; ++c) {
+        same = std::isfinite(sink.value_[j][c]) &&
+               (!i || std::bit_cast<uint32_t>(sink.value_[j][c]) ==
+                          std::bit_cast<uint32_t>(interpolators_out[j][c]));
+      }
+      if (!same) {
+        constant &= ~(uint32_t(1) << j);
+        continue;
+      }
+      std::memcpy(interpolators_out[j], sink.value_[j], sizeof(interpolators_out[j]));
+    }
+  }
+  constant_out = constant;
+}
+
+// The colours a pixel shader exports to oC0...3.
+class ColorExportSink : public ShaderInterpreter::ExportSink {
+ public:
+  void Export(ucode::ExportRegister export_register, const float* value,
+              uint32_t value_mask) override {
+    const uint32_t target =
+        uint32_t(export_register) - uint32_t(ucode::ExportRegister::kPSColor0);
+    if (target >= xenos::kMaxColorRenderTargets) {
+      return;
+    }
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (value_mask & (uint32_t(1) << i)) {
+        color[target][i] = value[i];
+      }
+    }
+    written[target] |= value_mask & 0b1111;
+  }
+  float color[xenos::kMaxColorRenderTargets][4] = {};
+  uint32_t written[xenos::kMaxColorRenderTargets] = {};
+};
+
+// The colours a clear rectangle's pixel shader exports to the render targets
+// in `needed` (4 bits each: the components to know), when they don't depend
+// on what varies over the rectangle: run on the CPU three times, its
+// temporary registers zero and two different fills, except the interpolators
+// known to be the same at every vertex (`interpolators`, bits in
+// `constant_interpolators`; not the ps_param_gen register, the pixel
+// position), every needed component exported, finite and the same bits each
+// time. False otherwise.
+bool GetConstantPixelShaderColors(const RegisterFile& regs, const memory::Memory& memory,
+                                  const Shader& pixel_shader, uint32_t needed,
+                                  const float interpolators[xenos::kMaxInterpolators][4],
+                                  uint32_t constant_interpolators,
+                                  float colors_out[xenos::kMaxColorRenderTargets][4]) {
+  if (!pixel_shader.is_ucode_analyzed() || !ShaderInterpreter::CanInterpretShader(pixel_shader)) {
+    return false;
+  }
+  ShaderInterpreter interpreter(regs, memory);
+  interpreter.SetShader(pixel_shader);
+  constexpr size_t kTempFloats = size_t(xenos::kMaxShaderTempRegisters) * 4;
+  bool exact = true;
+  for (uint32_t run = 0; run < 3 && exact; ++run) {
+    float* temps = interpreter.temp_registers();
+    for (size_t i = 0; i < kTempFloats; ++i) {
+      temps[i] = run == 0   ? 0.0f
+                 : run == 1 ? float(i) * 0.375f + 0.5f
+                            : -float(i) * 1.625f - 3.0f;
+    }
+    for (uint32_t j = 0; j < xenos::kMaxInterpolators; ++j) {
+      if (constant_interpolators & (uint32_t(1) << j)) {
+        std::memcpy(temps + j * 4, interpolators[j], sizeof(float) * 4);
+      }
+    }
+    ColorExportSink sink;
+    interpreter.SetExportSink(&sink);
+    interpreter.Execute();
+    interpreter.SetExportSink(nullptr);
+    for (uint32_t target = 0; target < xenos::kMaxColorRenderTargets && exact; ++target) {
+      const uint32_t components = (needed >> (target * 4)) & 0b1111;
+      if ((sink.written[target] & components) != components) {
+        exact = false;
+        break;
+      }
+      for (uint32_t i = 0; i < 4; ++i) {
+        if (!(components & (uint32_t(1) << i))) {
+          continue;
+        }
+        const float value = sink.color[target][i];
+        if (!std::isfinite(value) ||
+            (run && std::bit_cast<uint32_t>(value) !=
+                        std::bit_cast<uint32_t>(colors_out[target][i]))) {
+          exact = false;
+          break;
+        }
+        colors_out[target][i] = value;
+      }
+    }
+  }
+  return exact;
+}
+
 }  // namespace
+
+bool NativeCommandProcessor::RedirectFastClear(
+    const RegisterFile& regs, const Shader& vertex_shader, const Shader* pixel_shader,
+    RenderTarget* const color_targets[xenos::kMaxColorRenderTargets],
+    const Rect color_claims[xenos::kMaxColorRenderTargets], uint32_t color_mask,
+    RenderTarget* depth_target, const Rect& depth_claim, reg::RB_DEPTHCONTROL depth_control,
+    uint32_t draw_scale4) {
+  ClearRectangle clear_rectangle;
+  if (!GetClearRectangle(regs, *memory_, vertex_shader, clear_rectangle)) {
+    return false;
+  }
+  if (active_query_index_ != UINT32_MAX) {
+    // The query counts the clear's samples.
+    ++fast_clear_stats_.other;
+    return false;
+  }
+  if (pixel_shader && (pixel_shader->kills_pixels() || pixel_shader->writes_depth())) {
+    ++fast_clear_stats_.other;
+    return false;
+  }
+  const auto color_control = regs.Get<reg::RB_COLORCONTROL>();
+  const auto mode_control = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+  if ((color_control.alpha_test_enable &&
+       color_control.alpha_func != xenos::CompareFunction::kAlways) ||
+      color_control.alpha_to_mask_enable || (regs[XE_GPU_REG_PA_SC_AA_MASK] & 0xF) != 0xF ||
+      mode_control.poly_offset_front_enable || mode_control.poly_offset_back_enable) {
+    ++fast_clear_stats_.other;
+    return false;
+  }
+
+  // Depth and stencil: every sample passes both tests (so the colour is
+  // written everywhere too) and gets one known value.
+  uint32_t depth_parts = 0;
+  uint32_t stencil = 0;
+  float guest_depth = 0.0f;
+  if (depth_target) {
+    const reg::RB_DEPTHCONTROL& dc = depth_control;
+    if (dc.z_enable && dc.zfunc != xenos::CompareFunction::kAlways) {
+      ++fast_clear_stats_.other;
+      return false;
+    }
+    if (dc.z_enable && dc.z_write_enable) {
+      depth_parts |= kEdramPartMain;
+    }
+    if (dc.stencil_enable) {
+      const auto ref_mask = regs.Get<reg::RB_STENCILREFMASK>();
+      if (dc.stencilfunc != xenos::CompareFunction::kAlways) {
+        ++fast_clear_stats_.other;
+        return false;
+      }
+      if (dc.backface_enable) {
+        // Either register may be the front one (draw_state.cpp): both alike.
+        const auto ref_mask_bf =
+            regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF);
+        if (dc.stencilfunc_bf != dc.stencilfunc || dc.stencilzpass_bf != dc.stencilzpass ||
+            ref_mask_bf.stencilref != ref_mask.stencilref ||
+            ref_mask_bf.stencilwritemask != ref_mask.stencilwritemask) {
+          ++fast_clear_stats_.other;
+          return false;
+        }
+      }
+      if (dc.stencilzpass != xenos::StencilOp::kKeep && ref_mask.stencilwritemask) {
+        if ((ref_mask.stencilwritemask & 0xFF) != 0xFF ||
+            (dc.stencilzpass != xenos::StencilOp::kReplace &&
+             dc.stencilzpass != xenos::StencilOp::kZero)) {
+          ++fast_clear_stats_.other;
+          return false;
+        }
+        depth_parts |= kEdramPartStencil;
+        stencil = dc.stencilzpass == xenos::StencilOp::kReplace ? (ref_mask.stencilref & 0xFF) : 0;
+      }
+    }
+    if ((depth_parts & kEdramPartMain) &&
+        !GetClearRectangleDepth(regs, *memory_, vertex_shader, guest_depth)) {
+      ++fast_clear_stats_.other;
+      return false;
+    }
+  }
+
+  // Colour: every written render target replaced whole (all its components,
+  // not blended) by one colour the pixel shader exports whatever its inputs,
+  // in a format whose clears the EDRAM model carries as raw cells.
+  struct ColorClear {
+    RenderTarget* twin = nullptr;
+    uint32_t raw = 0;
+    float host[4] = {};
+  };
+  ColorClear color_clears[xenos::kMaxColorRenderTargets];
+  uint32_t color_written = 0;
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    const uint32_t components = (color_mask >> (i * 4)) & 0b1111;
+    if (color_targets[i] && components) {
+      color_written |= uint32_t(1) << i;
+    }
+  }
+  float shader_colors[xenos::kMaxColorRenderTargets][4] = {};
+  if (color_written) {
+    uint32_t needed = 0;
+    for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+      if (!(color_written & (uint32_t(1) << i))) {
+        continue;
+      }
+      const auto color_info =
+          regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[i]);
+      const uint32_t format_components =
+          (uint32_t(1) << xenos::GetColorRenderTargetFormatComponentCount(
+               color_info.color_format)) -
+          1;
+      const auto blend =
+          regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[i]);
+      uint64_t* reason = nullptr;
+      if (!IsUniformColorFormat(color_info.color_format)) {
+        reason = &fast_clear_stats_.colour_format;
+      } else if (((color_mask >> (i * 4)) & 0b1111) != format_components) {
+        reason = &fast_clear_stats_.colour_mask;
+      } else if (blend.color_srcblend != xenos::BlendFactor::kOne ||
+                 blend.color_destblend != xenos::BlendFactor::kZero ||
+                 blend.color_comb_fcn != xenos::BlendOp::kAdd ||
+                 blend.alpha_srcblend != xenos::BlendFactor::kOne ||
+                 blend.alpha_destblend != xenos::BlendFactor::kZero ||
+                 blend.alpha_comb_fcn != xenos::BlendOp::kAdd) {
+        reason = &fast_clear_stats_.colour_blend;
+      }
+      if (reason) {
+        ++*reason;
+        ++fast_clear_stats_.colour;
+        if (!(fast_clear_logged_ & kFastClearLogColourState)) {
+          fast_clear_logged_ |= kFastClearLogColourState;
+          REXGPU_INFO(
+              "Native renderer: fast clear not redirected for its colour: render target {} "
+              "format {}, write mask {:X} of {:X}, blend control {:08X}",
+              i, uint32_t(color_info.color_format), (color_mask >> (i * 4)) & 0b1111,
+              format_components, blend.value);
+        }
+        return false;
+      }
+      needed |= format_components << (i * 4);
+    }
+    // The pixel shader's inputs that are the same over the rectangle: the
+    // interpolators every vertex exports alike (a colour in the vertices),
+    // not the pixel position ps_param_gen writes over one of them.
+    float interpolators[xenos::kMaxInterpolators][4] = {};
+    uint32_t constant_interpolators = 0;
+    GetClearRectangleInterpolators(regs, *memory_, vertex_shader, interpolators,
+                                   constant_interpolators);
+    const auto program_cntl = regs.Get<reg::SQ_PROGRAM_CNTL>();
+    if (program_cntl.param_gen) {
+      const uint32_t param_gen_pos = regs.Get<reg::SQ_CONTEXT_MISC>().param_gen_pos;
+      if (param_gen_pos < xenos::kMaxInterpolators) {
+        constant_interpolators &= ~(uint32_t(1) << param_gen_pos);
+      }
+    }
+    const bool interpretable = pixel_shader && pixel_shader->is_ucode_analyzed() &&
+                               ShaderInterpreter::CanInterpretShader(*pixel_shader);
+    if (!interpretable ||
+        !GetConstantPixelShaderColors(regs, *memory_, *pixel_shader, needed, interpolators,
+                                      constant_interpolators, shader_colors)) {
+      ++(interpretable ? fast_clear_stats_.colour_varying : fast_clear_stats_.colour_shader);
+      ++fast_clear_stats_.colour;
+      if (!(fast_clear_logged_ & kFastClearLogColourShader)) {
+        fast_clear_logged_ |= kFastClearLogColourShader;
+        REXGPU_INFO(
+            "Native renderer: fast clear not redirected, its colour {} (constant "
+            "interpolators {:04X}, param_gen {}); vertex shader {:016X}:\n{}\npixel shader "
+            "{:016X}:\n{}",
+            interpretable ? "differs over the rectangle" : "can't be run on the CPU",
+            constant_interpolators, uint32_t(program_cntl.param_gen),
+            vertex_shader.ucode_data_hash(), vertex_shader.ucode_disassembly(),
+            pixel_shader ? pixel_shader->ucode_data_hash() : 0,
+            pixel_shader ? pixel_shader->ucode_disassembly() : std::string());
+      }
+      return false;
+    }
+  }
+  if (!depth_parts && !color_written) {
+    return false;
+  }
+
+  // What the rectangle writes in a claim, from the top left: exactly the
+  // pixels the draw covers, as the resolve rectangle is rasterized (16.8
+  // fixed point, top-left rule, kD3DZero's half pixel), since the draw is
+  // skipped. The floor native_clear_rect_overwrite takes is short by a column
+  // and a row for a kD3DZero rectangle ending at .5 (the twin's last two
+  // columns and rows would keep their old contents), and with kD3DZero a left
+  // edge at .5 leaves the first column.
+  const float half_pixel =
+      regs.Get<reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero ? 0.5f : 0.0f;
+  auto covered_edge = [half_pixel](float edge) {
+    return int32_t((ui::FloatToD3D11Fixed16p8(edge + half_pixel) + 127) >> 8);
+  };
+  auto written_in = [&](const Rect& claim) {
+    Rect written = claim;
+    written.left = std::max({written.left, int32_t(0), covered_edge(clear_rectangle.left)});
+    written.top = std::max({written.top, int32_t(0), covered_edge(clear_rectangle.top)});
+    written.right = std::min(written.right, covered_edge(clear_rectangle.right));
+    written.bottom = std::min(written.bottom, covered_edge(clear_rectangle.bottom));
+    return written;
+  };
+  // The surface on the same tiles: 4x doubles both sample axes, 1x at twice
+  // the pitch has them as pixels, 2x at twice the pitch as columns. Every
+  // written target needs its twin (the draw is skipped for all of them).
+  auto find_twin = [&](const RenderTarget& target, uint32_t& row_scale_out) -> RenderTarget* {
+    const uint32_t twin_pitch = target.surface.pitch_pixels * 2;
+    RenderTarget* twin = render_targets_.Find(target.surface.base_tiles, target.format,
+                                              target.depth, twin_pitch,
+                                              xenos::MsaaSamples::k1X, draw_scale4);
+    row_scale_out = 2;
+    if (!twin || !twin->image) {
+      twin = render_targets_.Find(target.surface.base_tiles, target.format, target.depth,
+                                  twin_pitch, xenos::MsaaSamples::k2X, draw_scale4);
+      row_scale_out = 1;
+    }
+    return twin && twin->image ? twin : nullptr;
+  };
+  auto twin_rect_of = [](const Rect& written, uint32_t row_scale) {
+    return Rect{written.left * 2, written.top * int32_t(row_scale), written.right * 2,
+                written.bottom * int32_t(row_scale)};
+  };
+  RenderTarget* depth_twin = nullptr;
+  uint32_t depth_row_scale = 2;
+  if (depth_parts) {
+    depth_twin = find_twin(*depth_target, depth_row_scale);
+    if (!depth_twin) {
+      ++fast_clear_stats_.no_twin;
+      return false;
+    }
+  }
+  uint32_t color_row_scale[xenos::kMaxColorRenderTargets] = {};
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    if (!(color_written & (uint32_t(1) << i))) {
+      continue;
+    }
+    color_clears[i].twin = find_twin(*color_targets[i], color_row_scale[i]);
+    if (!color_clears[i].twin) {
+      ++fast_clear_stats_.no_twin;
+      return false;
+    }
+    // As the render target stores it: the exponent bias, the format's
+    // conversion (unorm clamped and rounded, 7e3), then the host value of
+    // those bits (resolve clears do the same).
+    const auto color_info =
+        regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[i]);
+    const float scale = std::ldexp(1.0f, int32_t(color_info.color_exp_bias));
+    float value[4];
+    for (uint32_t c = 0; c < 4; ++c) {
+      value[c] = shader_colors[i][c] * scale;
+    }
+    color_clears[i].raw = PackColorRaw(value, color_info.color_format);
+    UnpackColorRaw(color_clears[i].raw, color_info.color_format, color_clears[i].host);
+  }
+
+  // Done: the twins cleared natively and their tiles marked as holding the
+  // raw values, as a resolve's clears.
+  uint32_t targets_cleared = 0;
+  Rect logged_rect = {};
+  uint32_t logged_pitch = 0, logged_row_scale = 2;
+  if (depth_parts) {
+    const Rect written = written_in(depth_claim);
+    if (!written.empty()) {
+      const Rect twin_rect = twin_rect_of(written, depth_row_scale);
+      const auto format = xenos::DepthRenderTargetFormat(depth_target->format);
+      // As the guest stores it: the 24 bits, then the host value they decode
+      // to.
+      const float host_value =
+          format == xenos::DepthRenderTargetFormat::kD24FS8 ? guest_depth * 0.5f : guest_depth;
+      const uint32_t depth24 = EncodeDepth24(host_value, format);
+      const float host_depth = DecodeDepth24(depth24, format);
+      render_targets_.Claim(*depth_twin, twin_rect, depth_parts,
+                            RenderTargets::ClaimCaller::kDrawClearRect);
+      VkImageAspectFlags aspects = 0;
+      if (depth_parts & kEdramPartMain) {
+        aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+      }
+      if (depth_parts & kEdramPartStencil) {
+        aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        depth_twin->stencil_used = true;
+      }
+      render_targets_.ClearDepthStencil(*depth_twin, std::vector<Rect>{twin_rect}, host_depth,
+                                        stencil, aspects);
+      render_targets_.edram().Cleared(*depth_twin, twin_rect, depth_parts,
+                                      (depth24 << 8) | stencil);
+      ++targets_cleared;
+      logged_rect = twin_rect;
+      logged_pitch = depth_target->surface.pitch_pixels;
+      logged_row_scale = depth_row_scale;
+    }
+  }
+  uint32_t first_color_raw = 0, colors_cleared = 0;
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    if (!(color_written & (uint32_t(1) << i))) {
+      continue;
+    }
+    const Rect written = written_in(color_claims[i]);
+    if (written.empty()) {
+      continue;
+    }
+    const ColorClear& clear = color_clears[i];
+    const Rect twin_rect = twin_rect_of(written, color_row_scale[i]);
+    render_targets_.Claim(*clear.twin, twin_rect, kEdramPartMain,
+                          RenderTargets::ClaimCaller::kDrawClearRect);
+    render_targets_.ClearColor(*clear.twin, std::vector<Rect>{twin_rect}, clear.host);
+    render_targets_.edram().Cleared(*clear.twin, twin_rect, kEdramPartMain, clear.raw);
+    if (!targets_cleared) {
+      logged_rect = twin_rect;
+      logged_pitch = color_targets[i]->surface.pitch_pixels;
+      logged_row_scale = color_row_scale[i];
+    }
+    if (!colors_cleared++) {
+      first_color_raw = clear.raw;
+    }
+    ++targets_cleared;
+  }
+  if (colors_cleared) {
+    ++fast_clear_stats_.colour_redirected;
+  }
+  if (!targets_cleared) {
+    // Nothing of the rectangle in the claims: the draw itself is harmless.
+    return false;
+  }
+  ++fast_clear_stats_.redirected;
+  if (fast_clear_stats_.redirected <= 4 || !(fast_clear_stats_.redirected % 1000)) {
+    REXGPU_INFO(
+        "Native renderer: fast clear redirected ({} so far, {} with colour; no twin {}, colour "
+        "{} (format {}, mask {}, blend {}, shader {}, varying {}), other {}): pitch {} 4x -> "
+        "pitch {} {}x, rect "
+        "{},{}-{},{} (guest {},{}-{},{}), depth parts {} depth {} stencil {:02X}, colour "
+        "targets {:X} first raw {:08X}",
+        fast_clear_stats_.redirected, fast_clear_stats_.colour_redirected,
+        fast_clear_stats_.no_twin, fast_clear_stats_.colour, fast_clear_stats_.colour_format,
+        fast_clear_stats_.colour_mask, fast_clear_stats_.colour_blend,
+        fast_clear_stats_.colour_shader, fast_clear_stats_.colour_varying, fast_clear_stats_.other,
+        logged_pitch, logged_pitch * 2, logged_row_scale == 2 ? 1 : 2, logged_rect.left,
+        logged_rect.top, logged_rect.right, logged_rect.bottom, clear_rectangle.left,
+        clear_rectangle.top, clear_rectangle.right, clear_rectangle.bottom, depth_parts,
+        guest_depth, stencil, color_written, first_color_raw);
+  }
+  return true;
+}
 
 bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
                                        IndexBufferInfo* index_buffer_info,
@@ -2333,6 +2933,25 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     end_at(depth_target);
     return rect;
   };
+  // The Direct3D library's fast clear (native_fast_clear_redirect): a clear
+  // rectangle on a 4x MSAA surface at half the pitch, on the tiles of the
+  // surface the game then draws to. Cleared there natively instead, so the
+  // 4x surface never takes the tiles and nothing is copied either way.
+  if (REXCVAR_GET(native_fast_clear_redirect) && (depth_target || color_attachments) &&
+      vertex_shader && surface_info.msaa_samples == xenos::MsaaSamples::k4X && !viz_survey) {
+    Rect color_claims[xenos::kMaxColorRenderTargets] = {};
+    for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+      if (color_targets[i]) {
+        color_claims[i] = claim_rect(*color_targets[i]);
+      }
+    }
+    if (RedirectFastClear(regs, *vertex_shader, pixel_shader, color_targets, color_claims,
+                          color_mask, depth_target,
+                          depth_target ? claim_rect(*depth_target) : Rect{},
+                          normalized_depth_control, draw_scale4)) {
+      return true;
+    }
+  }
   phase_timer.Next(DrawPhase::kClaims);
   // A clear rectangle (native_clear_rect_overwrite): what it replaces whole
   // in the tiles it covers isn't brought in. Every pixel reached is written:
@@ -2463,6 +3082,53 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     }
     claim_with_clear(*depth_target, depth_rect, depth_overwrite);
     render_targets_.edram().Written(*depth_target, depth_rect, depth_written);
+  }
+  if (render_targets_.transfer_use_on()) {
+    // native_log_transfer_use: how this draw uses what transfers brought into
+    // its targets.
+    using Use = RenderTargets::TransferUse;
+    for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+      if (!color_targets[i]) {
+        continue;
+      }
+      const uint32_t components =
+          (uint32_t(1) << xenos::GetColorRenderTargetFormatComponentCount(
+               regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[i])
+                   .color_format)) -
+          1;
+      const auto blend =
+          regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[i]);
+      auto reads_destination = [](xenos::BlendFactor factor) {
+        return factor == xenos::BlendFactor::kDstColor ||
+               factor == xenos::BlendFactor::kOneMinusDstColor ||
+               factor == xenos::BlendFactor::kDstAlpha ||
+               factor == xenos::BlendFactor::kOneMinusDstAlpha ||
+               factor == xenos::BlendFactor::kSrcAlphaSaturate;
+      };
+      const bool blends = blend.color_destblend != xenos::BlendFactor::kZero ||
+                          blend.alpha_destblend != xenos::BlendFactor::kZero ||
+                          reads_destination(blend.color_srcblend) ||
+                          reads_destination(blend.alpha_srcblend);
+      render_targets_.NoteTransferUse(
+          *color_targets[i], blends || ((color_mask >> (i * 4)) & 0b1111) != components
+                                 ? Use::kBlendOrPartial
+                                 : Use::kOverwritten);
+    }
+    if (depth_target) {
+      const reg::RB_DEPTHCONTROL& dc = normalized_depth_control;
+      auto stencil_tests = [](xenos::CompareFunction func) {
+        return func != xenos::CompareFunction::kAlways;
+      };
+      const bool tested =
+          (dc.z_enable && dc.zfunc != xenos::CompareFunction::kAlways) ||
+          (dc.stencil_enable &&
+           (stencil_tests(dc.stencilfunc) || (dc.backface_enable && stencil_tests(dc.stencilfunc_bf))));
+      const bool writes = (dc.z_enable && dc.z_write_enable) || dc.stencil_enable;
+      if (tested || writes) {
+        render_targets_.NoteTransferUse(*depth_target,
+                                        tested ? Use::kTested : Use::kUntestedWrite);
+      }
+    }
   }
   phase_timer.Next(DrawPhase::kTargets);
 

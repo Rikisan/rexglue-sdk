@@ -107,6 +107,11 @@ class ResolveMemory {
   VkPipelineLayout dump_layout_ = VK_NULL_HANDLE;
   // By src depth << 1 | src multisampled.
   std::array<VkPipeline, 4> dump_pipelines_{};
+  // native_resolve_direct: set 0 the source, set 1 the destination; by src
+  // depth << 1 | src multisampled (null if its shader failed to compile).
+  VkPipelineLayout direct_layout_ = VK_NULL_HANDLE;
+  std::array<VkPipeline, 4> direct_pipelines_{};
+  uint64_t direct_resolves_ = 0;
   // The SDK's copy shaders: set 0 the EDRAM buffer, set 1 the destination.
   VkPipelineLayout copy_layout_ = VK_NULL_HANDLE;
   std::array<VkPipeline, size_t(draw_util::ResolveCopyShaderIndex::kCount)> copy_pipelines_{};

@@ -163,6 +163,30 @@ class RenderTargets {
     return stats;
   }
   EdramOwnership& edram() { return edram_; }
+
+  // native_log_transfer_use (diagnostics): what first happens to the contents
+  // an EDRAM transfer brought into a target, by surface pair, weighted by the
+  // transfer's guest pixels: a draw testing depth / stencil there (needed), a
+  // draw writing without a test, a draw blending with it or writing part of
+  // its components, a draw replacing it where it draws, a resolve, a clear, a
+  // transfer taking it on to another surface, another transfer into the
+  // target first. Logged with the frame statistics.
+  enum class TransferUse : uint32_t {
+    kTested,
+    kUntestedWrite,
+    kBlendOrPartial,
+    kOverwritten,
+    kResolved,
+    kCleared,
+    kPassedOn,
+    kSuperseded,
+    kCount,
+  };
+  bool transfer_use_on() const { return transfer_use_on_; }
+  // `earlier_only`: only contents brought in by an earlier claim.
+  void NoteTransferUse(const RenderTarget& target, TransferUse use, bool earlier_only = false);
+  void LogTransferUse(uint64_t frames);
+
   // Passes outside the draws (EDRAM transfers, resolve passes) so far: each
   // binds its own graphics pipeline and dynamic state in the open command
   // buffer, which the draws then bind again.
@@ -202,6 +226,8 @@ class RenderTargets {
                     xenos::MsaaSamples msaa, uint32_t scale4);
   bool CreateImage(RenderTarget& target);
   void DestroyTarget(RenderTarget& target);
+  // Claim without native_log_transfer_use's notes.
+  void ClaimTiles(RenderTarget& target, const Rect& rect, uint32_t overwrite, ClaimCaller caller);
   // The render pass over the clear rectangles' bounds
   // (native_pass_area_bounds), else the whole target.
   bool BeginClear(RenderTarget& target, CommandRecorder*& command_buffer_out,
@@ -231,6 +257,23 @@ class RenderTargets {
   std::string drop_transfers_text_;
   TransferFilter drop_transfers_;
   uint64_t dropped_transfers_ = 0;
+  // native_log_transfer_use.
+  struct TransferUsePair {
+    std::string label;
+    uint64_t transfers = 0;
+    uint64_t pixels = 0;
+    uint64_t use_pixels[size_t(TransferUse::kCount)] = {};
+  };
+  struct PendingTransfer {
+    uint32_t pair;
+    uint64_t pixels;
+    uint64_t claim_serial;
+  };
+  bool transfer_use_on_ = false;
+  uint64_t claim_serial_ = 0;
+  std::unordered_map<uint64_t, uint32_t> transfer_use_index_;
+  std::vector<TransferUsePair> transfer_use_pairs_;
+  std::unordered_map<const RenderTarget*, std::vector<PendingTransfer>> transfer_pending_;
   // By VkFormat | samples << 32 | depth << 40.
   std::unordered_map<uint64_t, VkRenderPass> clear_render_passes_;
 

@@ -370,6 +370,93 @@ endif()
 
 include_directories(${REXGLUE_ROOT}/include)
 
+# Whole-library optimization of the SDK's own code (src/: rexruntime, the GPU
+# plugins, rexcodegen, the tools), set here after thirdparty so the vendored
+# libraries keep their flags. A title links only the SDK's DLLs, so its
+# generated code is never part of it. Clang's GNU driver only (the presets);
+# off with sanitizers and fuzzers.
+option(REXGLUE_LTO "ThinLTO for the SDK's own code in Release and RelWithDebInfo builds" ON)
+# One docstring argument: CMake reads set() as a cache entry only when the
+# docstring is a single argument, so adjacent string literals would turn this
+# into a normal list variable.
+set(REXGLUE_PGO "OFF" CACHE STRING
+    "Profile-guided optimization of the SDK's own code: OFF, GENERATE (an instrumented build that writes .profraw files to REXGLUE_PGO_DIR/raw when the game exits) or USE (optimized with REXGLUE_PGO_PROFILE)")
+set_property(CACHE REXGLUE_PGO PROPERTY STRINGS OFF GENERATE USE)
+# CMAKE_SOURCE_DIR: the title's root when the SDK is its subdirectory.
+set(REXGLUE_PGO_DIR "${CMAKE_SOURCE_DIR}/pgo" CACHE PATH
+    "REXGLUE_PGO: where GENERATE writes raw profiles (raw/) and the merged profile goes")
+set(REXGLUE_PGO_PROFILE "${REXGLUE_PGO_DIR}/rexglue.profdata" CACHE FILEPATH
+    "REXGLUE_PGO=USE: the merged profile (llvm-profdata merge, target pgo-merge)")
+set(_rex_gnu_clang OFF)
+if(CMAKE_CXX_COMPILER_ID MATCHES "^(Apple)?Clang$" AND
+   NOT CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    set(_rex_gnu_clang ON)
+endif()
+set(_rex_instrumented_build OFF)
+if(REXGLUE_SANITIZERS OR REXGLUE_BUILD_FUZZERS)
+    set(_rex_instrumented_build ON)
+endif()
+set(REXGLUE_LTO_ACTIVE OFF)
+if(REXGLUE_LTO AND _rex_gnu_clang AND NOT _rex_instrumented_build)
+    set(REXGLUE_LTO_ACTIVE ON)
+    set(_rex_opt_config "$<CONFIG:Release,RelWithDebInfo>")
+    add_compile_options("$<$<AND:${_rex_opt_config},$<COMPILE_LANGUAGE:C,CXX>>:-flto=thin>")
+    add_link_options("$<${_rex_opt_config}:-flto=thin>")
+    # The ThinLTO cache: a relink recompiles only the modules that changed.
+    set(_rex_lto_cache "${CMAKE_BINARY_DIR}/lto-cache")
+    if(WIN32)
+        add_link_options("$<${_rex_opt_config}:-Wl,/lldltocache:${_rex_lto_cache}>")
+    elseif(APPLE)
+        add_link_options("$<${_rex_opt_config}:-Wl,-cache_path_lto,${_rex_lto_cache}>")
+    else()
+        add_link_options("$<${_rex_opt_config}:-Wl,--thinlto-cache-dir=${_rex_lto_cache}>")
+    endif()
+endif()
+if(NOT REXGLUE_PGO STREQUAL "OFF")
+    if(NOT _rex_gnu_clang OR _rex_instrumented_build)
+        message(FATAL_ERROR "REXGLUE_PGO needs clang's GNU driver and no sanitizers or fuzzers")
+    endif()
+    get_filename_component(_rex_clang_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    find_program(REXGLUE_LLVM_PROFDATA llvm-profdata HINTS "${_rex_clang_dir}")
+    if(REXGLUE_PGO STREQUAL "GENERATE")
+        # One raw file per module (%m in the runtime's default name), merged
+        # across runs; written when the process exits normally.
+        add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-generate=${REXGLUE_PGO_DIR}/raw>")
+        add_link_options("-fprofile-generate=${REXGLUE_PGO_DIR}/raw")
+        # REX_PGO_REGISTER_MODULE (rex/pgo.h): each module's writer for the app's hard exit.
+        add_compile_definitions(REXGLUE_PGO_GENERATE)
+    elseif(REXGLUE_PGO STREQUAL "USE")
+        if(NOT EXISTS "${REXGLUE_PGO_PROFILE}")
+            message(FATAL_ERROR
+                "REXGLUE_PGO=USE: no profile at ${REXGLUE_PGO_PROFILE}. Build the GENERATE preset, "
+                "play, exit the game normally, then build the pgo-merge target of that build")
+        endif()
+        # Functions changed since the profile was taken are optimized as without one.
+        add_compile_options(
+            "$<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-use=${REXGLUE_PGO_PROFILE}>"
+            "$<$<COMPILE_LANGUAGE:C,CXX>:-Wno-profile-instr-out-of-date>"
+            "$<$<COMPILE_LANGUAGE:C,CXX>:-Wno-profile-instr-unprofiled>"
+            "$<$<COMPILE_LANGUAGE:C,CXX>:-Wno-profile-instr-missing>")
+        # A new profile reconfigures, and its hash in the flags rebuilds the SDK with it.
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${REXGLUE_PGO_PROFILE}")
+        file(MD5 "${REXGLUE_PGO_PROFILE}" _rex_pgo_profile_md5)
+        add_compile_definitions(REXGLUE_PGO_PROFILE_ID=${_rex_pgo_profile_md5})
+    else()
+        message(FATAL_ERROR "REXGLUE_PGO: '${REXGLUE_PGO}' (use OFF, GENERATE or USE)")
+    endif()
+    if(REXGLUE_LLVM_PROFDATA)
+        add_custom_target(pgo-merge
+            COMMAND "${CMAKE_COMMAND}" "-DPROFDATA=${REXGLUE_LLVM_PROFDATA}"
+                    "-DRAW_DIR=${REXGLUE_PGO_DIR}/raw" "-DOUTPUT=${REXGLUE_PGO_PROFILE}"
+                    -P "${REXGLUE_ROOT}/cmake/rexglue_pgo_merge.cmake"
+            COMMENT "Merging the raw profiles in ${REXGLUE_PGO_DIR}/raw into ${REXGLUE_PGO_PROFILE}"
+            VERBATIM)
+    else()
+        message(WARNING "REXGLUE_PGO: llvm-profdata not found next to ${CMAKE_CXX_COMPILER}; "
+                        "merge the profiles by hand")
+    endif()
+endif()
+
 # Floating-point model, per directory (a subdirectory copies the options set
 # here when it is added):
 # - core, system and kernel (rexruntime: the kernel's sources join the target

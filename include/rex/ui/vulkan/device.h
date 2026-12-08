@@ -179,6 +179,12 @@ class VulkanDevice {
     VkSampleCountFlags sampleLocationSampleCounts = 0;
     bool variableSampleLocations = false;
 
+    // Vulkan 1.1 subgroups: vote operations (OpGroupNonUniformAll / Any) in
+    // the vertex, tessellation evaluation, fragment and compute stages, which
+    // Xenos shaders are translated to.
+
+    bool subgroupVote = false;
+
     // VK_EXT_shader_demote_to_helper_invocation (#277, promoted to 1.3)
 
     bool shaderDemoteToHelperInvocation = false;

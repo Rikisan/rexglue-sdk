@@ -87,6 +87,7 @@ GpuSection GpuSectionOf(GpuKind kind) {
       return GpuSection::kDraws;
     case GpuKind::kEdram:
     case GpuKind::kEdramLayout:
+    case GpuKind::kEdramClear:
       return GpuSection::kTransfers;
     case GpuKind::kResolveDump:
     case GpuKind::kResolveDumpMsaa:
@@ -110,10 +111,11 @@ GpuSection GpuSectionOf(GpuKind kind) {
 
 const char* GpuKindName(GpuKind kind) {
   static const char* const kNames[] = {
-      "draws",           "EDRAM",           "EDRAM layouts",      "resolve dump",
-      "resolve dump MSAA", "resolve dump depth", "resolve memory", "resolve image",
-      "resolve texture", "readback",        "resolve layouts",    "texture loads",
-      "uploads",         "swap",            "composite",          "other",
+      "draws",          "EDRAM",          "EDRAM layouts",      "EDRAM clears",
+      "resolve dump",   "resolve dump MSAA", "resolve dump depth", "resolve memory",
+      "resolve image",  "resolve texture",  "readback",           "resolve layouts",
+      "texture loads",  "uploads",          "swap",               "composite",
+      "other",
   };
   static_assert(sizeof(kNames) / sizeof(kNames[0]) == size_t(GpuKind::kCount));
   return uint32_t(kind) < uint32_t(GpuKind::kCount) ? kNames[uint32_t(kind)] : "?";

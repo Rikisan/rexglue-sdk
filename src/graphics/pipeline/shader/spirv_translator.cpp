@@ -45,6 +45,15 @@ REXCVAR_DEFINE_BOOL(
     "as straight code. false: the loop and switch for these too (for A/B)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(
+    spirv_subgroup_vote_control_flow, true, "GPU/Vulkan",
+    "Decide predicated control flow for the whole subgroup, as the console does for its vector: "
+    "a predicated exec runs if the predicate passes in any lane, a predicated jump or loop break "
+    "is taken only if it passes in all, and a predicated texture fetch with computed gradients "
+    "runs for the whole quad (xenia-edge eb6c4d45d). Needs Vulkan 1.1 subgroup votes in all "
+    "shader stages. false: per lane, as before (for A/B)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 REXCVAR_DEFINE_STRING(shader_bisect_ps_hash, "", "GPU/Debug",
                       "Ucode hash (hex) of the pixel shader to bisect (Vulkan). Empty disables the "
                       "bisect entirely. Read when a shader is translated")
@@ -92,7 +101,8 @@ SpirvShaderTranslator::Features::Features(bool all)
       fragment_shader_sample_interlock(all),
       demote_to_helper_invocation(all),
       sample_rate_shading(all),
-      fragment_shader_barycentric(all) {}
+      fragment_shader_barycentric(all),
+      subgroup_vote(all) {}
 
 SpirvShaderTranslator::Features::Features(const ui::vulkan::VulkanDevice* const vulkan_device)
     : max_storage_buffer_range(vulkan_device->properties().maxStorageBufferRange),
@@ -122,6 +132,9 @@ SpirvShaderTranslator::Features::Features(const ui::vulkan::VulkanDevice* const 
   } else {
     spirv_version = spv::Spv_1_0;
   }
+  // OpGroupNonUniformAll / Any are SPIR-V 1.3.
+  subgroup_vote = REXCVAR_GET(spirv_subgroup_vote_control_flow) &&
+                  vulkan_device->properties().subgroupVote && spirv_version >= spv::Spv_1_3;
 }
 
 uint64_t SpirvShaderTranslator::GetDefaultVertexShaderModification(
@@ -686,8 +699,13 @@ void SpirvShaderTranslator::StartTranslation() {
         builder_->createVariable(spv::NoPrecision, spv::StorageClassFunction, type_float3_,
                                  "xe_var_tfetch_gradients_v", const_float3_0_);
     if (register_count()) {
+      // With relative register addressing, one spare element past the
+      // registers takes the writes to an index out of range (upstream rexglue
+      // f504ff6d; reads of one give 0, see LoadOperandStorage).
+      uint32_t register_array_size =
+          register_count() + uint32_t(current_shader().uses_register_dynamic_addressing());
       spv::Id type_register_array =
-          builder_->makeArrayType(type_float4_, builder_->makeUintConstant(register_count()), 1);
+          builder_->makeArrayType(type_float4_, builder_->makeUintConstant(register_array_size), 1);
       var_main_registers_ = builder_->createVariable(spv::NoPrecision, spv::StorageClassFunction,
                                                      type_register_array, "xe_var_registers");
       if (is_pixel_shader() && BisectTargetsCurrentShader() &&
@@ -1252,10 +1270,19 @@ std::vector<uint8_t> SpirvShaderTranslator::CompleteTranslation() {
         auto select_rectangle_vertex_component =
             [this, rectangle_host_vertex_is_0, rectangle_host_vertex_is_1](
                 spv::Id value_0, spv::Id value_1, spv::Id value_2, spv::Id type) {
+              // A vector OpSelect needs a vector condition before SPIR-V 1.4
+              // (upstream rexglue f504ff6d).
+              spv::Id is_0 = rectangle_host_vertex_is_0;
+              spv::Id is_1 = rectangle_host_vertex_is_1;
+              int component_count = builder_->getNumTypeComponents(type);
+              if (component_count > 1) {
+                spv::Id type_condition = builder_->makeVectorType(type_bool_, component_count);
+                is_0 = builder_->smearScalar(spv::NoPrecision, is_0, type_condition);
+                is_1 = builder_->smearScalar(spv::NoPrecision, is_1, type_condition);
+              }
               return builder_->createTriOp(
-                  spv::OpSelect, type, rectangle_host_vertex_is_0, value_0,
-                  builder_->createTriOp(spv::OpSelect, type, rectangle_host_vertex_is_1, value_1,
-                                        value_2));
+                  spv::OpSelect, type, is_0, value_0,
+                  builder_->createTriOp(spv::OpSelect, type, is_1, value_1, value_2));
             };
 
         interpolators_remaining = GetModificationInterpolatorMask();
@@ -1288,8 +1315,11 @@ std::vector<uint8_t> SpirvShaderTranslator::CompleteTranslation() {
                                                  interpolator_0),
               interpolator_2);
           builder_->createStore(
-              builder_->createTriOp(spv::OpSelect, type_float4_, rectangle_host_vertex_is_synthetic,
-                                    interpolator_synthetic, interpolator_original),
+              builder_->createTriOp(
+                  spv::OpSelect, type_float4_,
+                  builder_->smearScalar(spv::NoPrecision, rectangle_host_vertex_is_synthetic,
+                                        type_bool4_),
+                  interpolator_synthetic, interpolator_original),
               input_output_interpolators_[interpolator_index]);
         }
 
@@ -1318,8 +1348,11 @@ std::vector<uint8_t> SpirvShaderTranslator::CompleteTranslation() {
             builder_->createNoContractionBinOp(spv::OpFSub, type_float4_, position_1, position_0),
             position_2);
         builder_->createStore(
-            builder_->createTriOp(spv::OpSelect, type_float4_, rectangle_host_vertex_is_synthetic,
-                                  position_synthetic, position_original),
+            builder_->createTriOp(
+                spv::OpSelect, type_float4_,
+                builder_->smearScalar(spv::NoPrecision, rectangle_host_vertex_is_synthetic,
+                                      type_bool4_),
+                position_synthetic, position_original),
             rectangle_position_ptr);
 
         auto write_rectangle_distance_member =
@@ -1685,8 +1718,10 @@ void SpirvShaderTranslator::ProcessLoopStartInstruction(const ParsedLoopStartIns
     id_vector_temp_.push_back(
         builder_->createCompositeExtract(loop_count_stack_old, type_uint_, i));
   }
-  builder_->createStore(builder_->createCompositeConstruct(type_uint4_, id_vector_temp_),
-                        var_main_loop_count_);
+  // Stored in the body block below: a loop with a count of 0 is skipped
+  // without pushing, like in DXBC, or the outer loop's count and aL would be
+  // left shifted down the stacks (upstream rexglue 02f0093e).
+  spv::Id loop_count_stack_new = builder_->createCompositeConstruct(type_uint4_, id_vector_temp_);
 
   // Push aL - keep the same value as in the previous loop if repeating, or the
   // new one otherwise.
@@ -1708,8 +1743,8 @@ void SpirvShaderTranslator::ProcessLoopStartInstruction(const ParsedLoopStartIns
   if (instr.is_repeat) {
     id_vector_temp_[0] = id_vector_temp_[1];
   }
-  builder_->createStore(builder_->createCompositeConstruct(type_int4_, id_vector_temp_),
-                        var_main_loop_address_);
+  spv::Id address_relative_stack_new =
+      builder_->createCompositeConstruct(type_int4_, id_vector_temp_);
 
   // Break (jump to the skip label) if the loop counter is 0 (since the
   // condition is checked in the end).
@@ -1738,6 +1773,8 @@ void SpirvShaderTranslator::ProcessLoopStartInstruction(const ParsedLoopStartIns
   main_switch_next_pc_phi_operands_.push_back(builder_->getBuildPoint()->getId());
   builder_->createBranch(main_loop_continue_);
   builder_->setBuildPoint(&body_block);
+  builder_->createStore(loop_count_stack_new, var_main_loop_count_);
+  builder_->createStore(address_relative_stack_new, var_main_loop_address_);
 }
 
 void SpirvShaderTranslator::ProcessLoopEndInstruction(const ParsedLoopEndInstruction& instr) {
@@ -1767,9 +1804,12 @@ void SpirvShaderTranslator::ProcessLoopEndInstruction(const ParsedLoopEndInstruc
   spv::Id condition = builder_->createBinOp(break_is_true ? spv::OpIEqual : spv::OpINotEqual,
                                             type_bool_, loop_count, const_uint_0_);
   if (instr.is_predicated_break) {
+    // With subgroup votes, the break needs all lanes to match, so breaking on
+    // !p0 continues if p0 is set in any lane (xenia-edge eb6c4d45d).
     condition = builder_->createBinOp(
         instr.predicate_condition ? spv::OpLogicalOr : spv::OpLogicalAnd, type_bool_, condition,
-        builder_->createLoad(var_main_predicate_, spv::NoPrecision));
+        UsesSubgroupVotes() ? SubgroupVotePredicate(true, instr.predicate_condition)
+                            : builder_->createLoad(var_main_predicate_, spv::NoPrecision));
   }
 
   spv::Block& body_block = *builder_->getBuildPoint();
@@ -1867,7 +1907,7 @@ void SpirvShaderTranslator::ProcessJumpInstruction(const ParsedJumpInstruction& 
   } else {
     type = ParsedExecInstruction::Type::kUnconditional;
   }
-  UpdateExecConditionals(type, instr.bool_constant_index, instr.condition);
+  UpdateExecConditionals(type, instr.bool_constant_index, instr.condition, true);
 
   // UpdateExecConditionals may not necessarily close the instruction-level
   // predicate check (it's not necessary if the execs are merged), but here the
@@ -3989,8 +4029,25 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
   }
 }
 
+spv::Id SpirvShaderTranslator::SubgroupVotePredicate(bool condition, bool all) {
+  builder_->addCapability(spv::CapabilityGroupNonUniformVote);
+  spv::Id predicate = builder_->createLoad(var_main_predicate_, spv::NoPrecision);
+  if (!condition) {
+    predicate = builder_->createUnaryOp(spv::OpLogicalNot, type_bool_, predicate);
+  }
+  return builder_->createBinOp(all ? spv::OpGroupNonUniformAll : spv::OpGroupNonUniformAny,
+                               type_bool_, builder_->makeUintConstant(uint32_t(spv::ScopeSubgroup)),
+                               predicate);
+}
+
 void SpirvShaderTranslator::UpdateExecConditionals(ParsedExecInstruction::Type type,
-                                                   uint32_t bool_constant_index, bool condition) {
+                                                   uint32_t bool_constant_index, bool condition,
+                                                   bool is_jump) {
+  PredicateVote predicate_vote = PredicateVote::kPerLane;
+  if (type == ParsedExecInstruction::Type::kPredicated && UsesSubgroupVotes()) {
+    predicate_vote = is_jump ? PredicateVote::kAll : PredicateVote::kAny;
+  }
+
   // Check if we can merge the new exec with the previous one, or the jump with
   // the previous exec. The instruction-level predicate check is also merged in
   // this case.
@@ -4002,11 +4059,11 @@ void SpirvShaderTranslator::UpdateExecConditionals(ParsedExecInstruction::Type t
       return;
     }
   } else if (type == ParsedExecInstruction::Type::kPredicated) {
-    // Can merge predicated with predicated if the conditions are the same and
-    // the previous exec hasn't modified the predicate register.
+    // Can merge predicated with predicated if the conditions and the votes are
+    // the same and the previous exec hasn't modified the predicate register.
     if (!cf_exec_predicate_written_ && cf_exec_conditional_merge_ &&
         cf_exec_bool_constant_or_predicate_ == kCfExecBoolConstantPredicate &&
-        cf_exec_condition_ == condition) {
+        cf_exec_condition_ == condition && cf_exec_predicate_vote_ == predicate_vote) {
       return;
     }
   } else {
@@ -4025,6 +4082,7 @@ void SpirvShaderTranslator::UpdateExecConditionals(ParsedExecInstruction::Type t
 
   EnsureBuildPointAvailable();
   spv::Id condition_id;
+  bool branch_condition = condition;
   if (type == ParsedExecInstruction::Type::kConditional) {
     id_vector_temp_.clear();
     // Bool constants (member 0).
@@ -4045,8 +4103,14 @@ void SpirvShaderTranslator::UpdateExecConditionals(ParsedExecInstruction::Type t
         const_uint_0_);
     cf_exec_bool_constant_or_predicate_ = bool_constant_index;
   } else if (type == ParsedExecInstruction::Type::kPredicated) {
-    condition_id = builder_->createLoad(var_main_predicate_, spv::NoPrecision);
+    if (predicate_vote == PredicateVote::kPerLane) {
+      condition_id = builder_->createLoad(var_main_predicate_, spv::NoPrecision);
+    } else {
+      condition_id = SubgroupVotePredicate(condition, predicate_vote == PredicateVote::kAll);
+      branch_condition = true;
+    }
     cf_exec_bool_constant_or_predicate_ = kCfExecBoolConstantPredicate;
+    cf_exec_predicate_vote_ = predicate_vote;
   } else {
     assert_unhandled_case(type);
     return;
@@ -4057,19 +4121,21 @@ void SpirvShaderTranslator::UpdateExecConditionals(ParsedExecInstruction::Type t
   builder_->createSelectionMerge(cf_exec_conditional_merge_, spv::SelectionControlDontFlattenMask);
   spv::Block& inner_block = builder_->makeNewBlock();
   builder_->createConditionalBranch(condition_id,
-                                    condition ? &inner_block : cf_exec_conditional_merge_,
-                                    condition ? cf_exec_conditional_merge_ : &inner_block);
+                                    branch_condition ? &inner_block : cf_exec_conditional_merge_,
+                                    branch_condition ? cf_exec_conditional_merge_ : &inner_block);
   builder_->setBuildPoint(&inner_block);
 }
 
-void SpirvShaderTranslator::UpdateInstructionPredication(bool predicated, bool condition) {
+void SpirvShaderTranslator::UpdateInstructionPredication(bool predicated, bool condition,
+                                                         PredicateVote vote) {
   if (!predicated) {
     CloseInstructionPredication();
     return;
   }
 
   if (cf_instruction_predicate_merge_) {
-    if (cf_instruction_predicate_condition_ == condition) {
+    if (cf_instruction_predicate_condition_ == condition &&
+        cf_instruction_predicate_vote_ == vote) {
       // Already in the needed instruction-level conditional.
       return;
     }
@@ -4079,23 +4145,33 @@ void SpirvShaderTranslator::UpdateInstructionPredication(bool predicated, bool c
   // If the instruction predicate condition is the same as the exec predicate
   // condition, no need to open a check. However, if there was a `setp` prior
   // to this instruction, the predicate value now may be different than it was
-  // in the beginning of the exec.
+  // in the beginning of the exec. An exec run by the whole subgroup if any lane
+  // passes still needs the check per lane.
   if (!cf_exec_predicate_written_ && cf_exec_conditional_merge_ &&
       cf_exec_bool_constant_or_predicate_ == kCfExecBoolConstantPredicate &&
-      cf_exec_condition_ == condition) {
+      cf_exec_condition_ == condition &&
+      (cf_exec_predicate_vote_ != PredicateVote::kAny || vote == PredicateVote::kAny)) {
     return;
   }
 
   cf_instruction_predicate_condition_ = condition;
+  cf_instruction_predicate_vote_ = vote;
   EnsureBuildPointAvailable();
-  spv::Id predicate_id = builder_->createLoad(var_main_predicate_, spv::NoPrecision);
+  spv::Id predicate_id;
+  bool branch_condition = condition;
+  if (vote == PredicateVote::kPerLane) {
+    predicate_id = builder_->createLoad(var_main_predicate_, spv::NoPrecision);
+  } else {
+    predicate_id = SubgroupVotePredicate(condition, vote == PredicateVote::kAll);
+    branch_condition = true;
+  }
   spv::Block& predicated_block = builder_->makeNewBlock();
   cf_instruction_predicate_merge_ =
       new spv::Block(builder_->getUniqueId(), builder_->getBuildPoint()->getParent());
   builder_->createSelectionMerge(cf_instruction_predicate_merge_, spv::SelectionControlMaskNone);
   builder_->createConditionalBranch(
-      predicate_id, condition ? &predicated_block : cf_instruction_predicate_merge_,
-      condition ? cf_instruction_predicate_merge_ : &predicated_block);
+      predicate_id, branch_condition ? &predicated_block : cf_instruction_predicate_merge_,
+      branch_condition ? cf_instruction_predicate_merge_ : &predicated_block);
   builder_->setBuildPoint(&predicated_block);
 }
 
@@ -4182,6 +4258,15 @@ spv::Id SpirvShaderTranslator::LoadOperandStorage(const InstructionOperand& oper
       GetStorageAddressingIndex(operand.storage_addressing_mode, operand.storage_index,
                                 operand.storage_source == InstructionStorageSource::kConstantFloat);
   EnsureBuildPointAvailable();
+  // A relative register index out of range reads 0 rather than past the
+  // function's register array, which is undefined in SPIR-V (upstream rexglue
+  // f504ff6d). Float constants are clamped in GetStorageAddressingIndex
+  // (clamp_relative_float_constants), as in the DXBC translator.
+  spv::Id register_index_in_range = spv::NoResult;
+  if (operand.storage_source == InstructionStorageSource::kRegister &&
+      operand.storage_addressing_mode != InstructionStorageAddressingMode::kAbsolute) {
+    index = ClampRelativeRegisterIndex(index, &register_index_in_range);
+  }
   spv::Id vec4_pointer = spv::NoResult;
   switch (operand.storage_source) {
     case InstructionStorageSource::kRegister:
@@ -4206,7 +4291,31 @@ spv::Id SpirvShaderTranslator::LoadOperandStorage(const InstructionOperand& oper
       assert_unhandled_case(operand.storage_source);
   }
   assert_true(vec4_pointer != spv::NoResult);
-  return builder_->createLoad(vec4_pointer, spv::NoPrecision);
+  spv::Id value = builder_->createLoad(vec4_pointer, spv::NoPrecision);
+  if (register_index_in_range != spv::NoResult) {
+    value = builder_->createTriOp(
+        spv::OpSelect, type_float4_,
+        builder_->smearScalar(spv::NoPrecision, register_index_in_range, type_bool4_), value,
+        const_float4_0_);
+  }
+  return value;
+}
+
+spv::Id SpirvShaderTranslator::ClampRelativeRegisterIndex(spv::Id index, spv::Id* in_range_out) {
+  // The register index field holds kMaxShaderTempRegisters registers.
+  index = builder_->createBinOp(spv::OpBitwiseAnd, type_int_, index,
+                                builder_->makeIntConstant(int(xenos::kMaxShaderTempRegisters - 1)));
+  spv::Id in_range = builder_->createBinOp(
+      spv::OpULessThan, type_bool_, builder_->createUnaryOp(spv::OpBitcast, type_uint_, index),
+      builder_->makeUintConstant(register_count()));
+  if (in_range_out) {
+    // Loads: element 0 is loaded and replaced by 0.
+    *in_range_out = in_range;
+    return builder_->createTriOp(spv::OpSelect, type_int_, in_range, index, const_int_0_);
+  }
+  // Stores: the spare element past the registers.
+  return builder_->createTriOp(spv::OpSelect, type_int_, in_range, index,
+                               builder_->makeIntConstant(int(register_count())));
 }
 
 spv::Id SpirvShaderTranslator::ApplyOperandModifiers(spv::Id operand_value,
@@ -4305,6 +4414,9 @@ void SpirvShaderTranslator::StoreResult(const InstructionResult& result, spv::Id
       // id_vector_temp_util_ usage in it.
       spv::Id register_index =
           GetStorageAddressingIndex(result.storage_addressing_mode, result.storage_index);
+      if (result.storage_addressing_mode != InstructionStorageAddressingMode::kAbsolute) {
+        register_index = ClampRelativeRegisterIndex(register_index, nullptr);
+      }
       id_vector_temp_util_.clear();
       // Array element.
       id_vector_temp_util_.push_back(register_index);

@@ -12,6 +12,7 @@
 #include <string_view>
 
 #include <rex/logging.h>
+#include <rex/pgo.h>
 #include <rex/system/gpu_plugin.h>
 
 #if REX_HAS_D3D12
@@ -75,3 +76,6 @@ extern "C" REX_GPU_PLUGIN_EXPORT rex::system::IGraphicsSystem* rex_gpu_create(
   REXLOG_ERROR("rexgpu-xenos: requested backend '{}' is not compiled into this plugin", backend);
   return nullptr;
 }
+
+// REXGLUE_PGO=GENERATE: this plugin's own profile, written at the app's exit.
+REX_PGO_REGISTER_MODULE()

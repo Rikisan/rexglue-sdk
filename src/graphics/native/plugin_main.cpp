@@ -11,6 +11,7 @@
 #include <string_view>
 
 #include <rex/graphics/native/graphics_system.h>
+#include <rex/pgo.h>
 #include <rex/logging.h>
 #include <rex/system/gpu_plugin.h>
 
@@ -37,3 +38,6 @@ extern "C" REX_GPU_PLUGIN_EXPORT rex::system::IGraphicsSystem* rex_gpu_create(
   }
   return new rex::graphics::native::NativeGraphicsSystem();
 }
+
+// REXGLUE_PGO=GENERATE: this plugin's own profile, written at the app's exit.
+REX_PGO_REGISTER_MODULE()

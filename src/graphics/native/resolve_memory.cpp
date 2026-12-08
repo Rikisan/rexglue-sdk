@@ -34,6 +34,13 @@ REXCVAR_DEFINE_BOOL(native_resolve_dump_samples, true, "GPU",
                     "sample of a multisampled surface, or the pair it averages); off: all "
                     "samples, as before")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_resolve_direct, true, "GPU",
+                    "Native renderer: a resolve copied bit for bit (32bpp colour into a format "
+                    "taking it as it is, one sample; depth) from a render target that is the "
+                    "resolve's surface (base, pitch, MSAA, format) is written into memory "
+                    "straight from the render target, without its dump into the EDRAM buffer "
+                    "first (COGBox direct raw resolve); off: dump, then the SDK's copy shader")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::native {
 
@@ -60,6 +67,7 @@ enum LogReason : uint32_t {
   kLogDescriptors = 1u << 1,
   kLogShader = 1u << 2,
   kLogDestMemory = 1u << 3,
+  kLogDirect = 1u << 4,
 };
 
 struct CopyShaderCode {
@@ -99,7 +107,7 @@ constexpr uint32_t kTransientSets = 256;
 // the resolve's MSAA) are skipped. At a resolution scale, from the host pixel
 // holding the guest pixel's centre (CenterPixel, the SDK's readback downscale
 // picks one sample too).
-constexpr char kDumpShaderBody[] = R"glsl(
+constexpr char kDumpShaderHead[] = R"glsl(
 layout(local_size_x = 16, local_size_y = 4, local_size_z = 1) in;
 
 layout(push_constant) uniform Constants {
@@ -131,6 +139,12 @@ layout(push_constant) uniform Constants {
   uint host_max_y;
 } c;
 
+)glsl";
+
+// The source target's bindings (set 0), and its raw EDRAM cells from its host
+// values (the push constants' `format`): shared by the dump and the direct
+// resolve (native_resolve_direct).
+constexpr char kSourceShaderPart[] = R"glsl(
 #if SRC_MS
 #define SOURCE_TEXTURE texture2DMS
 #define SOURCE_UTEXTURE utexture2DMS
@@ -147,10 +161,6 @@ layout(set = 0, binding = 1) uniform SOURCE_UTEXTURE src_stencil;
 #else
 layout(set = 0, binding = 0) uniform SOURCE_TEXTURE src_color;
 #endif
-
-layout(set = 1, binding = 0, std430) buffer Edram {
-  uint edram[];
-};
 
 uint Encode7e3(float f) {
   uint b = floatBitsToUint(clamp(f, 0.0, 31.875));
@@ -211,6 +221,13 @@ uvec2 PackColor64(vec4 color) {
       return uvec2(floatBitsToUint(color.r), floatBitsToUint(color.g));
   }
 }
+
+)glsl";
+
+constexpr char kDumpShaderMain[] = R"glsl(
+layout(set = 1, binding = 0, std430) buffer Edram {
+  uint edram[];
+};
 
 void main() {
   // The cell: a tile of the span, and its sample column and row there (80x16
@@ -307,6 +324,157 @@ struct DumpConstants {
   uint32_t tile_count;
   uint32_t view_msaa_samples;
   uint32_t sample_mask;
+  uint32_t scale4;
+  uint32_t host_max_x;
+  uint32_t host_max_y;
+};
+
+// native_resolve_direct: the SDK's fast 32bpp copy (resolve_fast_32bpp_*:
+// 32bpp colour bit for bit in a format the destination takes as it is, one
+// sample; depth) reading the source render target itself instead of the EDRAM
+// buffer, when the target is the resolve's surface (its base, pitch, MSAA and
+// format): the copy's pixel is the target's pixel, so no dump. After the
+// source part. One invocation a pixel, 8x8 pixels a group (as the dump reads
+// the target: neighbouring invocations read neighbouring pixels; 8 pixels an
+// invocation, as the SDK's shader reads its buffer, read the image 8 pixels
+// apart and cost about what the dump saved, UHD 770 2026-12-08), written as
+// the SDK's shader writes them: the cell packed as the dump packs it
+// (kSourceShaderPart), its red / blue swap, tiled destination address
+// (XenosTextureTiledAddress2D / 3D, unscaled) and 32-bit endian swap.
+constexpr char kDirectShaderHead[] = R"glsl(
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform Constants {
+  // The SDK's copy constants (draw_util::ResolveCopyShaderConstants).
+  uint edram_info;
+  uint coordinate_info;
+  uint dest_info;
+  uint dest_coordinate_info;
+  uint dest_base;
+  // The copy's first pixel in the target (guest pixels).
+  uint origin_x;
+  uint origin_y;
+  // Key xenos::ColorRenderTargetFormat, or DepthRenderTargetFormat.
+  uint format;
+  // The host sample read (the copy's first sample).
+  uint host_sample;
+  // The target's scale in quarters, and its host size (the last pixel).
+  uint scale4;
+  uint host_max_x;
+  uint host_max_y;
+} c;
+)glsl";
+
+constexpr char kDirectShaderMain[] = R"glsl(
+layout(set = 1, binding = 0, std430) buffer Dest {
+  uint dest[];
+};
+
+uint SourceCell(uvec2 pixel) {
+  ivec2 coord = ivec2(min(((pixel * 2u + 1u) * c.scale4 - 1u) >> 3u,
+                          uvec2(c.host_max_x, c.host_max_y)));
+#if SRC_DEPTH
+  float depth = FETCH(src_depth, coord, c.host_sample).r;
+  uint depth24 =
+      c.format == 1u ? Encode20e4(depth * 2.0) : uint(round(clamp(depth, 0.0, 1.0) * 16777215.0));
+  return (depth24 << 8) | (FETCH(src_stencil, coord, c.host_sample).r & 0xFFu);
+#else
+  return PackColor32(FETCH(src_color, coord, c.host_sample));
+#endif
+}
+
+int TiledAddressCombine(int outer_inner_bytes, int bank, int pipe, int y_lsb) {
+  return (y_lsb << 4) | (pipe << 6) | (bank << 11) | (outer_inner_bytes & 0xF) |
+         (((outer_inner_bytes >> 4) & 0x1) << 5) | (((outer_inner_bytes >> 5) & 0x7) << 8) |
+         (outer_inner_bytes >> 8 << 12);
+}
+
+// 4 bytes per block.
+int TiledAddress2D(ivec2 p, uint pitch_macro_tiles) {
+  int outer_blocks = ((p.y >> 5) * int(pitch_macro_tiles) + (p.x >> 5)) << 6;
+  int inner_blocks = (((p.y >> 1) & 0x7) << 3) | (p.x & 0x7);
+  int outer_inner_bytes = (outer_blocks | inner_blocks) << 2;
+  int bank = (p.y >> 4) & 0x1;
+  int pipe = ((p.x >> 3) & 0x3) ^ (((p.y >> 3) & 0x1) << 1);
+  return TiledAddressCombine(outer_inner_bytes, bank, pipe, p.y & 1);
+}
+
+int TiledAddress3D(ivec3 p, uint pitch_macro_tiles, uint height_macro_tiles) {
+  int outer_blocks = ((((p.z >> 2) * int(height_macro_tiles) + (p.y >> 4)) *
+                       int(pitch_macro_tiles)) +
+                      (p.x >> 5))
+                     << 7;
+  int inner_blocks = ((p.z & 0x3) << 5) | (((p.y >> 1) & 0x3) << 3) | (p.x & 0x7);
+  int outer_inner_bytes = (outer_blocks | inner_blocks) << 2;
+  int bank = ((p.y >> 3) ^ (p.z >> 2)) & 0x1;
+  int pipe = ((p.x >> 3) & 0x3) ^ (bank << 1);
+  return TiledAddressCombine(outer_inner_bytes, bank, pipe, p.y & 1);
+}
+
+uint EndianSwap32(uint value, uint endian) {
+  // kXenosEndian_8in16 1, 8in32 2, 16in32 3.
+  if (endian == 1u || endian == 2u) {
+    value = ((value & 0x00FF00FFu) << 8u) | ((value & 0xFF00FF00u) >> 8u);
+  }
+  if (endian == 2u || endian == 3u) {
+    value = (value << 16u) | (value >> 16u);
+  }
+  return value;
+}
+
+uint SwapRedBlue(uint pixels, uint edram_format) {
+  switch (edram_format) {
+    case 0u:  // 8_8_8_8
+    case 1u:  // 8_8_8_8_GAMMA
+      return (pixels & ~0xFF00FFu) | ((pixels & 0xFFu) << 16u) | ((pixels >> 16u) & 0xFFu);
+    case 2u:   // 2_10_10_10
+    case 3u:   // 2_10_10_10_FLOAT
+    case 10u:  // 2_10_10_10_AS_10_10_10_10
+    case 12u:  // 2_10_10_10_FLOAT_AS_16_16_16_16
+      return (pixels & ~0x3FF003FFu) | ((pixels & 0x3FFu) << 20u) | ((pixels >> 20u) & 0x3FFu);
+    default:
+      return pixels;
+  }
+}
+
+void main() {
+  uint width = ((c.coordinate_info >> 5u) & ((1u << 11u) - 1u)) << 3u;
+  uvec2 pixel_index = gl_GlobalInvocationID.xy;
+  if (pixel_index.x >= width) {
+    return;
+  }
+  uint cell = SourceCell(uvec2(c.origin_x, c.origin_y) + pixel_index);
+  if ((c.dest_info & (1u << 24u)) != 0u) {
+    cell = SwapRedBlue(cell, (c.edram_info >> 26u) & 15u);
+  }
+  // XeResolveDestPixelAddress, unscaled.
+  uvec2 dest_position =
+      pixel_index + (((uvec2(c.dest_coordinate_info) >> uvec2(20u, 24u)) & 15u) << 3u);
+  uint pitch_macro_tiles = c.dest_coordinate_info & ((1u << 10u) - 1u);
+  uint dest_address;
+  if ((c.dest_info & (1u << 3u)) != 0u) {
+    uint slice = (c.dest_info >> 4u) & 7u;
+    uint height_macro_tiles = ((c.dest_coordinate_info >> 10u) & ((1u << 10u) - 1u)) << 1u;
+    dest_address = uint(TiledAddress3D(ivec3(uvec3(dest_position, slice)), pitch_macro_tiles,
+                                       height_macro_tiles));
+  } else {
+    dest_address = uint(TiledAddress2D(ivec2(dest_position), pitch_macro_tiles));
+  }
+  dest_address += c.dest_base;
+  dest[dest_address >> 2u] = EndianSwap32(cell, c.dest_info & 7u);
+}
+)glsl";
+
+struct DirectConstants {
+  uint32_t edram_info;
+  uint32_t coordinate_info;
+  uint32_t dest_info;
+  uint32_t dest_coordinate_info;
+  uint32_t dest_base;
+  uint32_t origin_x;
+  uint32_t origin_y;
+  uint32_t format;
+  uint32_t host_sample;
   uint32_t scale4;
   uint32_t host_max_x;
   uint32_t host_max_y;
@@ -452,7 +620,9 @@ bool ResolveMemory::Initialize(Submitter& submitter, RenderTargets& render_targe
     std::string source = "#version 460\n#extension GL_EXT_samplerless_texture_functions : require\n";
     source += "#define SRC_DEPTH " + std::to_string(variant >> 1) + "\n";
     source += "#define SRC_MS " + std::to_string(variant & 1) + "\n";
-    source += kDumpShaderBody;
+    source += kDumpShaderHead;
+    source += kSourceShaderPart;
+    source += kDumpShaderMain;
     std::vector<uint32_t> spirv;
     std::string error;
     if (!vulkan::CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, source, spirv, error)) {
@@ -464,6 +634,33 @@ bool ResolveMemory::Initialize(Submitter& submitter, RenderTargets& render_targe
     if (dump_pipelines_[variant] == VK_NULL_HANDLE) {
       return false;
     }
+  }
+
+  // The direct resolve pipelines: set 0 the source, set 1 the destination.
+  VkPushConstantRange direct_push_constants = {};
+  direct_push_constants.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+  direct_push_constants.size = sizeof(DirectConstants);
+  layout_info.pPushConstantRanges = &direct_push_constants;
+  if (dfn.vkCreatePipelineLayout(device, &layout_info, nullptr, &direct_layout_) != VK_SUCCESS) {
+    return false;
+  }
+  for (uint32_t variant = 0; variant < 4; ++variant) {
+    std::string source = "#version 460\n#extension GL_EXT_samplerless_texture_functions : require\n";
+    source += "#define SRC_DEPTH " + std::to_string(variant >> 1) + "\n";
+    source += "#define SRC_MS " + std::to_string(variant & 1) + "\n";
+    source += kDirectShaderHead;
+    source += kSourceShaderPart;
+    source += kDirectShaderMain;
+    std::vector<uint32_t> spirv;
+    std::string error;
+    if (!vulkan::CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, source, spirv, error)) {
+      // Not fatal: the dump and the copy remain.
+      REXGPU_ERROR("Native renderer: direct resolve shader {} failed to compile: {}", variant,
+                   error);
+      continue;
+    }
+    direct_pipelines_[variant] = util::CreateComputePipeline(
+        vulkan_device, direct_layout_, spirv.data(), spirv.size() * sizeof(uint32_t));
   }
 
   // The SDK's copy pipelines, with the full constants (the destination base
@@ -503,6 +700,10 @@ void ResolveMemory::Shutdown() {
     for (VkPipeline& pipeline : dump_pipelines_) {
       util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, pipeline);
     }
+    for (VkPipeline& pipeline : direct_pipelines_) {
+      util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, pipeline);
+    }
+    util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device, direct_layout_);
     util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device, copy_layout_);
     util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device, dump_layout_);
     for (auto& [target, source] : sources_) {
@@ -717,21 +918,76 @@ bool ResolveMemory::Resolve(const RegisterFile& regs, const memory::Memory& memo
     return false;
   }
 
-  // The source's samples over the copied tiles (the source owns them): those
-  // the copy reads (native_resolve_dump_samples).
-  uint32_t dump_base, dump_row_length_used, dump_rows, dump_pitch;
-  resolve_info.GetCopyEdramTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
-  const xenos::MsaaSamples view_msaa =
-      (resolve_info.IsCopyingDepth() ? resolve_info.depth_edram_info
-                                     : resolve_info.color_edram_info)
-          .msaa_samples;
-  const uint32_t sample_mask =
-      REXCVAR_GET(native_resolve_dump_samples)
-          ? CopySampleMask(resolve_info.copy_dest_coordinate_info.copy_sample_select)
-          : 0b1111;
-  if (!Dump(source, dump_base, dump_pitch, dump_row_length_used, dump_rows, view_msaa,
-            sample_mask)) {
-    return false;
+  // native_resolve_direct: the fast 32bpp copy from the target itself when it
+  // is the resolve's surface (the copy's pixel is the target's pixel).
+  const bool is_depth = resolve_info.IsCopyingDepth();
+  const draw_util::ResolveEdramInfo edram_info =
+      is_depth ? resolve_info.depth_edram_info : resolve_info.color_edram_info;
+  const Source* direct_source = nullptr;
+  VkPipeline direct_pipeline = VK_NULL_HANDLE;
+  DirectConstants direct = {};
+  if (REXCVAR_GET(native_resolve_direct) &&
+      (copy_shader == draw_util::ResolveCopyShaderIndex::kFast32bpp1x2xMSAA ||
+       copy_shader == draw_util::ResolveCopyShaderIndex::kFast32bpp4xMSAA)) {
+    const uint32_t tile_count = render_targets_->tile_count();
+    const uint32_t original_base =
+        is_depth ? resolve_info.depth_original_base : resolve_info.color_original_base;
+    const uint32_t pitch_tiles = edram_info.pitch_tiles;
+    const bool multisampled = source.samples != VK_SAMPLE_COUNT_1_BIT;
+    const VkPipeline pipeline =
+        direct_pipelines_[(uint32_t(source.depth) << 1) | uint32_t(multisampled)];
+    if (pipeline != VK_NULL_HANDLE && bool(source.depth) == is_depth &&
+        !source.surface.is_64bpp && !edram_info.format_is_64bpp && pitch_tiles &&
+        source.surface.base_tiles % tile_count == original_base &&
+        PitchTiles(source.surface) == pitch_tiles && source.msaa == edram_info.msaa_samples &&
+        source.format == edram_info.format && source.host_width && source.host_height) {
+      direct_source = GetSource(source);
+    }
+    if (direct_source) {
+      direct_pipeline = pipeline;
+      // The copy's first pixel: the whole tiles GetResolveInfo moved the base
+      // by (rows of the pitch, then columns), and the offset within them.
+      const uint32_t moved = (edram_info.base_tiles + tile_count - original_base) % tile_count;
+      const uint32_t tile_width_pixels =
+          xenos::kEdramTileWidthSamples >>
+          uint32_t(edram_info.msaa_samples >= xenos::MsaaSamples::k4X);
+      const uint32_t tile_height_pixels =
+          xenos::kEdramTileHeightSamples >>
+          uint32_t(edram_info.msaa_samples >= xenos::MsaaSamples::k2X);
+      direct.origin_x = (moved % pitch_tiles) * tile_width_pixels +
+                        (uint32_t(resolve_info.coordinate_info.edram_offset_x_div_8) << 3);
+      direct.origin_y = (moved / pitch_tiles) * tile_height_pixels +
+                        (uint32_t(resolve_info.coordinate_info.edram_offset_y_div_8) << 3);
+      direct.format = source.format;
+      // XeResolveFirstSampleIndex; 2x has guest sample 0 at host sample 1 (as
+      // the dump reads it).
+      const uint32_t select = uint32_t(resolve_info.copy_dest_coordinate_info.copy_sample_select);
+      uint32_t first_sample = select <= uint32_t(xenos::CopySampleSelect::k3) ? select
+                              : select == uint32_t(xenos::CopySampleSelect::k23) ? 2u
+                                                                                  : 0u;
+      if (source.msaa == xenos::MsaaSamples::k2X) {
+        first_sample ^= 1u;
+      }
+      direct.host_sample = multisampled ? first_sample : 0u;
+      direct.scale4 = source.scale4;
+      direct.host_max_x = source.host_width - 1;
+      direct.host_max_y = source.host_height - 1;
+    }
+  }
+
+  if (!direct_source) {
+    // The source's samples over the copied tiles (the source owns them):
+    // those the copy reads (native_resolve_dump_samples).
+    uint32_t dump_base, dump_row_length_used, dump_rows, dump_pitch;
+    resolve_info.GetCopyEdramTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
+    const uint32_t sample_mask =
+        REXCVAR_GET(native_resolve_dump_samples)
+            ? CopySampleMask(resolve_info.copy_dest_coordinate_info.copy_sample_select)
+            : 0b1111;
+    if (!Dump(source, dump_base, dump_pitch, dump_row_length_used, dump_rows,
+              edram_info.msaa_samples, sample_mask)) {
+      return false;
+    }
   }
 
   // The destination: the guest's data around the copy first (partial tiles).
@@ -786,6 +1042,40 @@ bool ResolveMemory::Resolve(const RegisterFile& regs, const memory::Memory& memo
       submitter_->OpenOutsideRenderPass(RenderPassEnd::kResolve, GpuKind::kResolveMemory);
   if (command_buffer == nullptr) {
     return false;
+  }
+  if (direct_source) {
+    render_targets_->Transition(command_buffer, source,
+                                source.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                             : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    command_buffer->CmdVkBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, direct_pipeline);
+    VkDescriptorSet direct_sets[2] = {direct_source->set, dest_set};
+    command_buffer->CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, direct_layout_, 0, 2,
+                                            direct_sets, 0, nullptr);
+    direct.edram_info = constants.dest_relative.edram_info.packed;
+    direct.coordinate_info = constants.dest_relative.coordinate_info.packed;
+    direct.dest_info = constants.dest_relative.dest_info.value;
+    direct.dest_coordinate_info = constants.dest_relative.dest_coordinate_info.packed;
+    direct.dest_base = constants.dest_base;
+    command_buffer->CmdVkPushConstants(direct_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                       sizeof(direct), &direct);
+    // A pixel an invocation, 8x8 a group: the copy's width and height are
+    // multiples of 8.
+    command_buffer->CmdVkDispatch(resolve_info.coordinate_info.width_div_8,
+                                  resolve_info.height_div_8, 1);
+    ++direct_resolves_;
+    if (!(logged_ & kLogDirect)) {
+      logged_ |= kLogDirect;
+      REXGPU_INFO(
+          "Native renderer: first direct resolve (native_resolve_direct): {} format {} {}x "
+          "pitch {} tiles, from {},{} {}x{} pixels",
+          is_depth ? "depth" : "colour", source.format, 1u << uint32_t(source.msaa),
+          edram_info.pitch_tiles, direct.origin_x, direct.origin_y,
+          uint32_t(resolve_info.coordinate_info.width_div_8) << 3,
+          resolve_info.height_div_8 << 3);
+    }
+    written_start_out = resolve_info.copy_dest_extent_start;
+    written_length_out = resolve_info.copy_dest_extent_length;
+    return true;
   }
   command_buffer->CmdVkBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,
                                     copy_pipelines_[size_t(copy_shader)]);

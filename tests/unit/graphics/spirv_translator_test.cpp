@@ -17,6 +17,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <set>
+#include <string>
 #include <vector>
 
 #include <rex/cvar.h>
@@ -410,4 +412,148 @@ TEST_CASE("Memory export translates", "[graphics][shader][spirv]") {
   std::vector<uint8_t> pixel = TranslatePixelShader(ucode);
   REQUIRE_FALSE(pixel.empty());
   CHECK(PhiParentsAreLabels(pixel));
+}
+
+namespace {
+
+// Upstream rexglue 02f0093e (BSD 3-Clause): the block that branches on whether
+// a loop's count, extracted from its loop constant, is 0, and whether that
+// block stores to the loop count or aL stack before branching.
+struct LoopStartBranch {
+  bool found = false;
+  bool pushes_before_branch = false;
+  bool pushes_anywhere = false;
+};
+
+std::string SpirvString(const std::vector<uint32_t>& words, size_t first, size_t end) {
+  std::string name;
+  for (size_t i = first; i < end; ++i) {
+    for (uint32_t byte = 0; byte < 4; ++byte) {
+      const char c = char((words[i] >> (byte * 8)) & 0xFF);
+      if (!c) {
+        return name;
+      }
+      name.push_back(c);
+    }
+  }
+  return name;
+}
+
+LoopStartBranch FindLoopStartBranch(const std::vector<uint8_t>& binary) {
+  constexpr uint32_t kOpName = 5;
+  constexpr uint32_t kOpTypeInt = 21;
+  constexpr uint32_t kOpConstant = 43;
+  constexpr uint32_t kOpStore = 62;
+  constexpr uint32_t kOpIEqual = 170;
+  constexpr uint32_t kOpBitFieldUExtract = 203;
+  constexpr uint32_t kOpLabel = 248;
+  constexpr uint32_t kOpBranchConditional = 250;
+
+  std::vector<uint32_t> words(binary.size() / sizeof(uint32_t));
+  std::memcpy(words.data(), binary.data(), words.size() * sizeof(uint32_t));
+  std::set<uint32_t> loop_stacks;
+  std::set<uint32_t> uint_types;
+  std::set<uint32_t> uint_zeros;
+  std::set<uint32_t> extracts;
+  std::set<uint32_t> count_is_zero;
+  LoopStartBranch result;
+  bool block_pushes = false;
+  for (size_t i = 5; i < words.size();) {
+    const uint32_t opcode = words[i] & 0xFFFF;
+    const uint32_t count = words[i] >> 16;
+    if (!count) {
+      break;
+    }
+    if (opcode == kOpName) {
+      const std::string name = SpirvString(words, i + 2, i + count);
+      if (name == "xe_var_loop_count" || name == "xe_var_loop_address") {
+        loop_stacks.insert(words[i + 1]);
+      }
+    } else if (opcode == kOpTypeInt && words[i + 3] == 0) {
+      uint_types.insert(words[i + 1]);
+    } else if (opcode == kOpConstant && count == 4 && uint_types.count(words[i + 1]) &&
+               words[i + 3] == 0) {
+      uint_zeros.insert(words[i + 2]);
+    } else if (opcode == kOpBitFieldUExtract) {
+      extracts.insert(words[i + 2]);
+    } else if (opcode == kOpIEqual && extracts.count(words[i + 3]) &&
+               uint_zeros.count(words[i + 4])) {
+      count_is_zero.insert(words[i + 2]);
+    } else if (opcode == kOpLabel) {
+      block_pushes = false;
+    } else if (opcode == kOpStore && loop_stacks.count(words[i + 1])) {
+      block_pushes = true;
+      result.pushes_anywhere = true;
+    } else if (opcode == kOpBranchConditional && count_is_zero.count(words[i + 1])) {
+      result.found = true;
+      result.pushes_before_branch |= block_pushes;
+    }
+    i += count;
+  }
+  return result;
+}
+
+}  // namespace
+
+// Upstream rexglue 02f0093e: a loop with a count of 0 is skipped before its
+// count and aL are pushed (as in DXBC), or the outer loop would continue with
+// the stacks shifted.
+TEST_CASE("A loop start skips a loop with a count of 0 before it pushes the loop stacks",
+          "[graphics][shader][spirv]") {
+  // loop_start i0, L3 (cf 0); exec 2, 1 (cf 1); loop_end i0, L1 (cf 2);
+  // exece 2, 0 (cf 3). One ALU instruction: max r0, r0, r0.
+  Cf loop_start = {3, uint32_t(ucode::ControlFlowOpcode::kLoopStart) << 12};
+  Cf loop_end = {1, uint32_t(ucode::ControlFlowOpcode::kLoopEnd) << 12};
+  const std::vector<uint32_t> ucode =
+      Program({loop_start, Exec(2, 1, 0, false), loop_end, Exec(2, 0, 0, true)},
+              {0b1111u << 16, 0u, (uint32_t(ucode::AluVectorOpcode::kMax) << 24) | (0b111u << 29)});
+  std::vector<uint8_t> pixel = TranslatePixelShader(ucode);
+  REQUIRE_FALSE(pixel.empty());
+  const LoopStartBranch branch = FindLoopStartBranch(pixel);
+  REQUIRE(branch.found);
+  CHECK(branch.pushes_anywhere);
+  CHECK_FALSE(branch.pushes_before_branch);
+}
+
+namespace {
+
+std::vector<uint8_t> TranslatePixelShaderWithVotes(const std::vector<uint32_t>& ucode,
+                                                   bool subgroup_vote) {
+  SpirvShader shader(xenos::ShaderType::kPixel, 0, ucode.data(), ucode.size(), std::endian::native);
+  rex::string::StringBuffer ucode_disasm_buffer;
+  shader.AnalyzeUcode(ucode_disasm_buffer);
+  SpirvShaderTranslator::Features features(true);
+  features.subgroup_vote = subgroup_vote;
+  SpirvShaderTranslator translator(features, false, false, false);
+  Shader::Translation* translation = shader.GetOrCreateTranslation(
+      translator.GetDefaultPixelShaderModification(shader.GetDynamicAddressableRegisterCount(0)));
+  if (!translator.TranslateAnalyzedShader(*translation) || !translation->is_valid()) {
+    return {};
+  }
+  return translation->translated_binary();
+}
+
+constexpr uint32_t kOpGroupNonUniformAll = 334;
+constexpr uint32_t kOpGroupNonUniformAny = 335;
+
+}  // namespace
+
+// xenia-edge eb6c4d45d: with subgroup votes, a predicated exec runs for the
+// whole subgroup if the predicate passes in any lane; without, per lane.
+TEST_CASE("A predicated exec votes over the subgroup when votes are supported",
+          "[graphics][shader][spirv]") {
+  // (p0) exece of one ALU instruction (max r0, r0, r0).
+  const Cf exec_predicated_end = {
+      1u | (1u << 12), (1u << 10) | (uint32_t(ucode::ControlFlowOpcode::kCondExecPredEnd) << 12)};
+  const std::vector<uint32_t> ucode =
+      Program({exec_predicated_end},
+              {0b1111u << 16, 0u, (uint32_t(ucode::AluVectorOpcode::kMax) << 24) | (0b111u << 29)});
+  std::vector<uint8_t> voted = TranslatePixelShaderWithVotes(ucode, true);
+  REQUIRE_FALSE(voted.empty());
+  CHECK(CountSpirvOps(voted, kOpGroupNonUniformAny) == 1);
+  CHECK(CountSpirvOps(voted, kOpGroupNonUniformAll) == 0);
+  CHECK(PhiParentsAreLabels(voted));
+  std::vector<uint8_t> per_lane = TranslatePixelShaderWithVotes(ucode, false);
+  REQUIRE_FALSE(per_lane.empty());
+  CHECK(CountSpirvOps(per_lane, kOpGroupNonUniformAny) == 0);
 }

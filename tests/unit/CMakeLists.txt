@@ -111,6 +111,7 @@ add_executable(unit_tests
     codegen/codegen_writer_test.cpp
     codegen/output_partition_test.cpp
     codegen/output_stamp_test.cpp
+    codegen/manifest_stamp_test.cpp
     codegen/reservation_sections_test.cpp
     graphics/alu_parse_test.cpp
     graphics/fetch_parse_test.cpp

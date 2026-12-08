@@ -4986,13 +4986,28 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   uint32_t vfetch_sizes[96];
   uint32_t vfetch_current_queued = 0;
   {
+    // Pixel shaders fetch vertices too, at indices they compute, so their
+    // buffers are requested whole (xenia-canary fc87e0269, xenia-edge
+    // fd3d33545: a pixel shader read stale shared memory).
+    uint32_t vfetch_bitmap_pixel[rex::countof(constant_map_vertex.vertex_fetch_bitmap)] = {};
+    if (pixel_shader) {
+      std::memcpy(vfetch_bitmap_pixel, pixel_shader->constant_register_map().vertex_fetch_bitmap,
+                  sizeof(vfetch_bitmap_pixel));
+    }
     for (uint32_t i = 0; i < rex::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
-      uint32_t vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
+      uint32_t vfetch_bits_vertex = constant_map_vertex.vertex_fetch_bitmap[i];
+      uint32_t vfetch_bits_remaining = vfetch_bits_vertex | vfetch_bitmap_pixel[i];
       uint32_t j;
       while (rex::bit_scan_forward(vfetch_bits_remaining, &j)) {
         vfetch_bits_remaining &= ~(uint32_t(1) << j);
         uint32_t vfetch_index = i * 32 + j;
         xenos::xe_gpu_vertex_fetch_t vfetch_constant = regs.GetVertexFetch(vfetch_index);
+        bool vfetch_vertex = ((vfetch_bits_vertex >> j) & 1) != 0;
+        // A fetch constant only the pixel shader uses may be left stale for a
+        // fetch it never reaches, so it doesn't fail the draw.
+        if (!vfetch_vertex && vfetch_constant.type != xenos::FetchConstantType::kVertex) {
+          continue;
+        }
         switch (vfetch_constant.type) {
           case xenos::FetchConstantType::kVertex:
             break;
@@ -5032,9 +5047,13 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         // Only the elements the draw's indices can fetch.
         uint32_t vfetch_start = xenos::CpuToGpu(vfetch_constant.address << 2);
         uint32_t vfetch_length = vfetch_constant.size << 2;
-        draw_util::GetVertexFetchReadRange(regs, *vertex_shader,
-                                           primitive_processing_result.host_vertex_shader_type,
-                                           vfetch_index, vfetch_start, vfetch_length);
+        if (vfetch_vertex && !((vfetch_bitmap_pixel[i] >> j) & 1)) {
+          draw_util::GetVertexFetchReadRange(regs, *vertex_shader,
+                                             primitive_processing_result.host_vertex_shader_type,
+                                             vfetch_index, vfetch_start, vfetch_length);
+        } else {
+          vfetch_length = std::min(vfetch_length, SharedMemory::kBufferSize - vfetch_start);
+        }
         vfetch_addresses[vfetch_current_queued] = vfetch_start >> 2;
         vfetch_sizes[vfetch_current_queued++] = vfetch_length >> 2;
       }
@@ -5182,21 +5201,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // anything that may begin the render pass again (query segments), right
   // before the draw is recorded in it.
   if (hoist_render_pass_) {
+    // The pixel shader's vertex buffers are among these.
     for (uint32_t i = 0; i < vfetch_current_queued; ++i) {
       MarkSharedMemoryReadInRenderPass(vfetch_addresses[i] << 2, vfetch_sizes[i] << 2);
-    }
-    if (pixel_shader) {
-      const Shader::ConstantRegisterMap& constant_map_pixel = pixel_shader->constant_register_map();
-      for (uint32_t i = 0; i < rex::countof(constant_map_pixel.vertex_fetch_bitmap); ++i) {
-        uint32_t vfetch_bits_remaining = constant_map_pixel.vertex_fetch_bitmap[i];
-        uint32_t j;
-        while (rex::bit_scan_forward(vfetch_bits_remaining, &j)) {
-          vfetch_bits_remaining &= ~(uint32_t(1) << j);
-          xenos::xe_gpu_vertex_fetch_t vfetch_constant = regs.GetVertexFetch(i * 32 + j);
-          MarkSharedMemoryReadInRenderPass(xenos::CpuToGpu(vfetch_constant.address << 2),
-                                           vfetch_constant.size << 2);
-        }
-      }
     }
     const std::pair<uint32_t, uint32_t> guest_index_range =
         primitive_processor_->last_guest_index_range();

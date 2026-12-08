@@ -144,6 +144,45 @@ class NativeCommandProcessor : public NullCommandProcessor {
   };
   void LogDrawOnce(uint32_t reason_bit, const char* message);
 
+  // native_fast_clear_redirect: a clear rectangle on a 4x MSAA surface at half
+  // the pitch (depth / stencil, colour, or both) done as native clears on the
+  // 1x (or 2x) surfaces at the full pitch that share its tiles; true when done
+  // (the draw is then skipped). The claims: the draw's, of each target, in its
+  // pixels. Colour only when the pixel shader exports a constant colour
+  // replacing whole a render target of a raw-cell format.
+  bool RedirectFastClear(const RegisterFile& regs, const Shader& vertex_shader,
+                         const Shader* pixel_shader,
+                         RenderTarget* const color_targets[xenos::kMaxColorRenderTargets],
+                         const Rect color_claims[xenos::kMaxColorRenderTargets],
+                         uint32_t color_mask, RenderTarget* depth_target, const Rect& depth_claim,
+                         reg::RB_DEPTHCONTROL depth_control, uint32_t draw_scale4);
+  struct FastClearStats {
+    uint64_t redirected = 0;
+    // Of them, with colour.
+    uint64_t colour_redirected = 0;
+    // Not redirected: no surface at the full pitch yet; colour not constant,
+    // blended, partly written or of another format; anything else (state, an
+    // open query, depth not known exactly).
+    uint64_t no_twin = 0;
+    uint64_t colour = 0;
+    // Of `colour`: not a raw-cell format, not all components written, blended,
+    // no pixel shader the CPU can run, a colour that differs over the
+    // rectangle.
+    uint64_t colour_format = 0;
+    uint64_t colour_mask = 0;
+    uint64_t colour_blend = 0;
+    uint64_t colour_shader = 0;
+    uint64_t colour_varying = 0;
+    uint64_t other = 0;
+  };
+  // The first colour rejection of each kind is logged with its details.
+  enum : uint32_t {
+    kFastClearLogColourState = 1u << 0,
+    kFastClearLogColourShader = 1u << 1,
+  };
+  uint32_t fast_clear_logged_ = 0;
+  FastClearStats fast_clear_stats_;
+
   ui::vulkan::VulkanDevice* GetVulkanDevice() const;
   void ShutdownModules();
   bool ExportSceneTarget(RenderTarget& target, uint32_t width, uint32_t height,

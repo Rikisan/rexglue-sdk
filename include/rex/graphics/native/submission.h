@@ -71,6 +71,10 @@ enum class GpuKind : uint32_t {
   // transfers and in resolves, timed apart from the work around them (a
   // driver may decompress the whole target there), in their section.
   kEdramLayout,
+  // Native clears of render targets (RenderTargets::ClearColor /
+  // ClearDepthStencil: resolve clears, transfers from uniform tiles, redirected
+  // fast clears), each in its own render pass.
+  kEdramClear,
   // ResolveMemory: the render target into its dump buffer (single-sampled
   // colour, multisampled colour, depth), then that into the guest memory (the
   // SDK's resolve copy shaders).

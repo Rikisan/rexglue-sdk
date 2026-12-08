@@ -270,6 +270,16 @@ bool ManifestConfig::WriteSdkVersionStamp(const std::filesystem::path& path,
   }
 
   if (stamp_idx) {
+    // Already stamped with this version: leave the file alone. The manifest is
+    // an input of the codegen depfile, and a rewrite after the build stamp left
+    // the codegen step out of date at every build (wwe2k14-recomp full/124).
+    std::string_view current = lines[*stamp_idx];
+    if (!current.empty() && current.back() == '\r') {
+      current.remove_suffix(1);
+    }
+    if (current == stamp_line) {
+      return true;
+    }
     lines[*stamp_idx] = stamp_line;
   } else if (project_header_idx) {
     lines.insert(lines.begin() + *project_header_idx + 1, stamp_line);

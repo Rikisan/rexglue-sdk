@@ -37,6 +37,7 @@
 #include <rex/input/input_system.h>
 #include <rex/kernel/init.h>
 #include <rex/string/numeric.h>
+#include <rex/pgo.h>
 #include <rex/system.h>
 #include <rex/system/achievement_manager.h>
 #include <rex/system/flags.h>
@@ -624,6 +625,7 @@ void ReXApp::LaunchModule() {
         const int exit_code = graphics_system ? rex::ui::RunGpuTraceReplay(*graphics_system) : 2;
         // As OnClosing: no subsystem teardown.
         WriteRecompProfile();
+        rex::pgo::WriteProfiles();
         rex::FlushLogging();
         std::_Exit(exit_code);
       });
@@ -714,6 +716,7 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
   // reclaims the rest.
   REXLOG_INFO("Title terminated; hard-exiting process.");
   WriteRecompProfile();
+  rex::pgo::WriteProfiles();
   rex::FlushLogging();
   std::_Exit(0);
 }

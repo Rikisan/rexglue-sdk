@@ -513,7 +513,31 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
     return;
   }
   BisectInstructionScope bisect_scope(*this);
-  UpdateInstructionPredication(instr.is_predicated, instr.predicate_condition);
+  // With subgroup votes, a predicated fetch taking gradients from the
+  // coordinates runs for the whole subgroup if any lane passes, so the
+  // gradients come from the whole quad, and only the passing lanes store the
+  // result (xenia-edge eb6c4d45d). Gradients of lanes left out are undefined.
+  bool whole_quad_fetch = instr.is_predicated && is_pixel_shader() && UsesSubgroupVotes() &&
+                          (instr.opcode == ucode::FetchOpcode::kGetTextureGradients ||
+                           ((instr.opcode == ucode::FetchOpcode::kTextureFetch ||
+                             instr.opcode == ucode::FetchOpcode::kGetTextureComputedLod ||
+                             instr.opcode == ucode::FetchOpcode::kGetTextureBorderColorFrac) &&
+                            instr.attributes.use_computed_lod));
+  UpdateInstructionPredication(instr.is_predicated, instr.predicate_condition,
+                               whole_quad_fetch ? PredicateVote::kAny : PredicateVote::kPerLane);
+  auto store_fetch_result = [&](spv::Id value) {
+    if (!whole_quad_fetch) {
+      StoreResult(instr.result, value);
+      return;
+    }
+    spv::Id predicate = builder_->createLoad(var_main_predicate_, spv::NoPrecision);
+    if (!instr.predicate_condition) {
+      predicate = builder_->createUnaryOp(spv::OpLogicalNot, type_bool_, predicate);
+    }
+    SpirvBuilder::IfBuilder predicate_if(predicate, spv::SelectionControlMaskNone, *builder_);
+    StoreResult(instr.result, value);
+    predicate_if.makeEndIf();
+  };
 
   EnsureBuildPointAvailable();
 
@@ -578,12 +602,12 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
     // Nothing to fetch, only constant 0/1 writes - simplify the rest of the
     // function so it doesn't have to handle this case.
     if (used_result_components) {
-      StoreResult(instr.result, const_float_vectors_0_[used_result_component_count - 1]);
+      store_fetch_result(const_float_vectors_0_[used_result_component_count - 1]);
     } else if (instr.result.GetUsedWriteMask()) {
       // Only constant 0 / 1 components, stored as the DXBC translator does:
       // else the register kept what it held (ReIGlue 0439: FM4 tracks'
       // shadow fetches made constant 1 drew in shadow on Vulkan).
-      StoreResult(instr.result, spv::NoResult);
+      store_fetch_result(spv::NoResult);
     }
     return;
   }
@@ -607,7 +631,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
       rex::bit_scan_forward(used_result_components, &result_component_index);
       result_vector = result[result_component_index];
     }
-    StoreResult(instr.result, result_vector);
+    store_fetch_result(result_vector);
   };
 
   if (instr.opcode == ucode::FetchOpcode::kGetTextureGradients) {
@@ -658,7 +682,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
           "getCompTexLOD used with explicit LOD or gradients - contradicts "
           "MSDN",
           false);
-      StoreResult(instr.result, const_float_vectors_0_[used_result_component_count - 1]);
+      store_fetch_result(const_float_vectors_0_[used_result_component_count - 1]);
       return;
     }
 
@@ -762,7 +786,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
       }
       if (!bindings_set_up) {
         // Too many image or sampler bindings used.
-        StoreResult(instr.result, const_float_vectors_0_[used_result_component_count - 1]);
+        store_fetch_result(const_float_vectors_0_[used_result_component_count - 1]);
         return;
       }
       sampler = builder_->createLoad(sampler_bindings_[sampler_index].variable, spv::NoPrecision);

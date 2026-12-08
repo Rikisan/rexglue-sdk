@@ -53,6 +53,14 @@ REXCVAR_DEFINE_BOOL(native_transfer_stencil_export, true, "GPU",
                     "pass per stencil bit")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(native_transfer_same_layout, true, "GPU",
+                    "Native renderer: EDRAM transfers between colour surfaces of one layout (the "
+                    "same base, pitch, MSAA and scale: a surface read in another format) skip the "
+                    "EDRAM address arithmetic, and between formats whose host images hold the "
+                    "EDRAM's 32-bit cell as it is (8_8_8_8, 2_10_10_10, 16_16_FLOAT, 32_FLOAT) "
+                    "are a plain image copy instead of a draw (COGBox same-layout transfers)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 namespace rex::graphics::native {
 
 // The SDK's clockwise fullscreen triangle (`xb buildshaders`).
@@ -80,8 +88,10 @@ namespace {
 //
 // Vulkan GLSL after a prefix (EdramTransfers::GetPixelShader): #version, the
 // samplerless texture functions extension (and the stencil export one),
-// SRC_DEPTH, DST_DEPTH, SRC_MS, DST_MS, SAMPLE_SHADING, STENCIL_EXPORT and
-// STENCIL_SAMPLE_MASK (0 or 1).
+// SRC_DEPTH, DST_DEPTH, SRC_MS, DST_MS, SAMPLE_SHADING, STENCIL_EXPORT,
+// STENCIL_SAMPLE_MASK and SAME_LAYOUT (0 or 1; native_transfer_same_layout:
+// source and destination colour surfaces of one layout, so the source's host
+// pixel and sample are the destination's).
 // Compiled with the linked glslang (vulkan::CompileGlslToSpirv), so building
 // needs no shader tools.
 constexpr char kEdramTransferShaderBody[] = R"glsl(
@@ -254,6 +264,11 @@ uint HostSample(uint sample_index, uint msaa) {
 // Where the source holds what the EDRAM has for this host pixel's guest
 // sample dst_sample of the destination: its host pixel and host sample.
 void SourceTexel(uint dst_sample, out ivec2 src_pixel, out uint src_sample) {
+#if SAME_LAYOUT
+  src_pixel = ivec2(gl_FragCoord.xy);
+  src_sample = HostSample(dst_sample, c.msaa & 3u);
+  return;
+#endif
   uint dst_scale4 = c.scales & 0xFFu;
   uint src_scale4 = c.scales >> 8;
   uint dst_msaa = c.msaa & 3u;
@@ -380,6 +395,8 @@ enum LogReason : uint32_t {
   kLogShader = 1u << 0,
   kLogPipeline = 1u << 1,
   kLogDescriptors = 1u << 2,
+  kLogSameLayoutCopy = 1u << 3,
+  kLogSameLayoutDraw = 1u << 4,
 };
 
 // As kEdramTransferShaderBody's push constants.
@@ -399,6 +416,25 @@ struct TransferConstants {
   uint32_t tile_count;
 };
 static_assert(sizeof(TransferConstants) == 13 * sizeof(uint32_t));
+
+// native_transfer_same_layout: whether a colour target's host image holds the
+// EDRAM's 32-bit cell bit for bit (the transfer shader's PackColor /
+// UnpackColor of its format are a plain reinterpretation), so a transfer
+// between two such targets of one layout is an image copy.
+bool HoldsRawCell(const RenderTarget& target) {
+  switch (KeyColorFormat(xenos::ColorRenderTargetFormat(target.format))) {
+    case xenos::ColorRenderTargetFormat::k_8_8_8_8:
+      return target.vk_format == VK_FORMAT_R8G8B8A8_UNORM;
+    case xenos::ColorRenderTargetFormat::k_2_10_10_10:
+      return target.vk_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    case xenos::ColorRenderTargetFormat::k_16_16_FLOAT:
+      return target.vk_format == VK_FORMAT_R16G16_SFLOAT;
+    case xenos::ColorRenderTargetFormat::k_32_FLOAT:
+      return target.vk_format == VK_FORMAT_R32_SFLOAT;
+    default:
+      return false;
+  }
+}
 
 constexpr uint32_t kSetsPerPool = 64;
 
@@ -768,6 +804,7 @@ VkShaderModule EdramTransfers::GetPixelShader(uint32_t variant) {
   source += "#define SAMPLE_SHADING " + std::to_string((variant >> 4) & 1) + "\n";
   source += "#define STENCIL_EXPORT " + std::to_string(stencil_export) + "\n";
   source += "#define STENCIL_SAMPLE_MASK " + std::to_string((variant >> 6) & 1) + "\n";
+  source += "#define SAME_LAYOUT " + std::to_string((variant >> 7) & 1) + "\n";
   source += kEdramTransferShaderBody;
   std::vector<uint32_t> spirv;
   std::string error;
@@ -917,7 +954,7 @@ const EdramTransfers::Source* EdramTransfers::GetSource(RenderTarget& src) {
 
 VkPipeline EdramTransfers::GetPipeline(const RenderTarget& src, const RenderTarget& dst,
                                        PassKind kind, bool sample_shading,
-                                       bool stencil_sample_mask) {
+                                       bool stencil_sample_mask, bool same_layout) {
   const bool stencil_pass = kind == PassKind::kStencilBit;
   const bool stencil_export = kind == PassKind::kDepthStencilExport ||
                               kind == PassKind::kStencilExport;
@@ -927,13 +964,14 @@ VkPipeline EdramTransfers::GetPipeline(const RenderTarget& src, const RenderTarg
   if (stencil_sample_mask) {
     sample_shading = false;
   }
-  uint32_t variant = (uint32_t(stencil_sample_mask) << 6) | (uint32_t(stencil_export) << 5) |
+  uint32_t variant = (uint32_t(same_layout) << 7) | (uint32_t(stencil_sample_mask) << 6) |
+                     (uint32_t(stencil_export) << 5) |
                      (uint32_t(sample_shading) << 4) | (uint32_t(src.depth) << 3) |
                      (uint32_t(dst.depth) << 2) |
                      (uint32_t(src.samples != VK_SAMPLE_COUNT_1_BIT) << 1) |
                      uint32_t(dst.samples != VK_SAMPLE_COUNT_1_BIT);
   uint64_t key = uint64_t(uint32_t(dst.vk_format)) | (uint64_t(variant) << 32) |
-                 (uint64_t(kind) << 39) | (uint64_t(dst.samples) << 41);
+                 (uint64_t(kind) << 40) | (uint64_t(dst.samples) << 42);
   auto it = pipelines_.find(key);
   if (it != pipelines_.end()) {
     return it->second;
@@ -1076,6 +1114,16 @@ void EdramTransfers::Transfer(RenderTarget& dst, RenderTarget& src, uint32_t par
   // sample (sample shading, or a pass per sample).
   const bool stencil_sample_mask = dst.samples != VK_SAMPLE_COUNT_1_BIT &&
                                    REXCVAR_GET(native_transfer_stencil_sample_mask);
+  // native_transfer_same_layout: colour surfaces of one layout (one surface
+  // read in another format): the same samples at the same host pixels.
+  const uint32_t tile_count = render_targets_->tile_count();
+  const bool same_layout =
+      REXCVAR_GET(native_transfer_same_layout) && !src.depth && !dst.depth &&
+      !src.surface.is_64bpp && !dst.surface.is_64bpp &&
+      src.surface.base_tiles % tile_count == dst.surface.base_tiles % tile_count &&
+      PitchTiles(src.surface) == PitchTiles(dst.surface) && src.msaa == dst.msaa &&
+      src.samples == dst.samples && src.scale4 == dst.scale4;
+  const bool raw_copy = same_layout && HoldsRawCell(src) && HoldsRawCell(dst);
   VkPipeline main_pipeline = VK_NULL_HANDLE;
   VkPipeline stencil_pipeline = VK_NULL_HANDLE;
   if (stencil_export) {
@@ -1083,19 +1131,19 @@ void EdramTransfers::Transfer(RenderTarget& dst, RenderTarget& src, uint32_t par
         src, dst, main_pass ? PassKind::kDepthStencilExport : PassKind::kStencilExport,
         sample_shading);
   } else {
-    if (main_pass) {
-      main_pipeline = GetPipeline(src, dst, PassKind::kMain, sample_shading);
+    if (main_pass && !raw_copy) {
+      main_pipeline = GetPipeline(src, dst, PassKind::kMain, sample_shading, false, same_layout);
     }
     if (stencil_pass) {
       stencil_pipeline = GetPipeline(src, dst, PassKind::kStencilBit, sample_shading,
                                      stencil_sample_mask);
     }
   }
-  if (main_pipeline == VK_NULL_HANDLE && stencil_pipeline == VK_NULL_HANDLE) {
+  if (!raw_copy && main_pipeline == VK_NULL_HANDLE && stencil_pipeline == VK_NULL_HANDLE) {
     return;
   }
-  const Source* source = GetSource(src);
-  if (!source) {
+  const Source* source = raw_copy ? nullptr : GetSource(src);
+  if (!raw_copy && !source) {
     return;
   }
 
@@ -1146,9 +1194,54 @@ void EdramTransfers::Transfer(RenderTarget& dst, RenderTarget& src, uint32_t par
     key.destination = DescribeGpuSurface(dst);
     key.rect = operation_bounds;
     key.variant = parts | (uint32_t(sample_shading) << 8) | (uint32_t(stencil_export) << 9) |
-                  (uint32_t(stencil_sample_mask) << 10);
+                  (uint32_t(stencil_sample_mask) << 10) | (uint32_t(same_layout) << 11) |
+                  (uint32_t(raw_copy) << 12);
     operation.Begin(key);
     operation.Count(scissors.size(), operation_pixels);
+  }
+  if (raw_copy) {
+    // The cells as they are: an image copy over the same host rectangles.
+    render_targets_->Transition(command_buffer, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    render_targets_->Transition(command_buffer, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    std::vector<VkImageCopy> regions;
+    regions.reserve(scissors.size());
+    for (const VkRect2D& scissor : scissors) {
+      VkImageCopy region = {};
+      region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      region.srcOffset = {scissor.offset.x, scissor.offset.y, 0};
+      region.dstSubresource = region.srcSubresource;
+      region.dstOffset = region.srcOffset;
+      // The source has the same host size (same layout and scale).
+      region.extent = {
+          std::min(scissor.extent.width, src.host_width - uint32_t(scissor.offset.x)),
+          std::min(scissor.extent.height, src.host_height - uint32_t(scissor.offset.y)), 1};
+      if (region.extent.width && region.extent.height) {
+        regions.push_back(region);
+      }
+    }
+    if (!regions.empty()) {
+      command_buffer->CmdVkCopyImage(src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
+                                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                     uint32_t(regions.size()), regions.data());
+      operation.Count(0, 0, 1);
+    }
+    if (!(logged_ & kLogSameLayoutCopy)) {
+      logged_ |= kLogSameLayoutCopy;
+      REXGPU_INFO(
+          "Native renderer: first same-layout EDRAM transfer as an image copy "
+          "(native_transfer_same_layout): base {} pitch {} {}x, format {} -> {}",
+          dst.surface.base_tiles, dst.surface.pitch_pixels, 1u << uint32_t(dst.msaa), src.format,
+          dst.format);
+    }
+    return;
+  }
+  if (same_layout && !(logged_ & kLogSameLayoutDraw)) {
+    logged_ |= kLogSameLayoutDraw;
+    REXGPU_INFO(
+        "Native renderer: first same-layout EDRAM transfer drawn without the address arithmetic "
+        "(native_transfer_same_layout): base {} pitch {} {}x, format {} -> {}",
+        dst.surface.base_tiles, dst.surface.pitch_pixels, 1u << uint32_t(dst.msaa), src.format,
+        dst.format);
   }
   render_targets_->Transition(command_buffer, src,
                               src.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
