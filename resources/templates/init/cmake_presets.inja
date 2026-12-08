@@ -90,15 +90,15 @@
         },
         {
             "name": "win-amd64-pgo-instrument",
-            "displayName": "Windows AMD64 PGO, step 1: instrumented SDK (play, exit normally, then build target pgo-merge)",
+            "displayName": "Windows AMD64 PGO, step 1: instrumented SDK and generated code (play, exit normally, then build target pgo-merge)",
             "inherits": "windows-base",
-            "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "REXGLUE_PGO": "GENERATE", "REXGLUE_LTO": "OFF" }
+            "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "REXGLUE_PGO": "GENERATE", "REXGLUE_LTO": "OFF", "REXGLUE_RECOMP_PGO": "generate" }
         },
         {
             "name": "win-amd64-pgo-release",
-            "displayName": "Windows AMD64 PGO, step 2: Release with the SDK optimized by pgo/rexglue.profdata",
+            "displayName": "Windows AMD64 PGO, step 2: Release optimized by pgo/rexglue.profdata (SDK) and pgo/recomp.profdata (generated code)",
             "inherits": "windows-base",
-            "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "REXGLUE_PGO": "USE" }
+            "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "REXGLUE_PGO": "USE", "REXGLUE_RECOMP_PGO": "${sourceDir}/pgo/recomp.profdata" }
         },
         {
             "name": "linux-amd64-debug",

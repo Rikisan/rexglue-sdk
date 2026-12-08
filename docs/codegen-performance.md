@@ -41,16 +41,11 @@ CMake cache variable of the title's build (from `generated/rexglue.cmake`; a tit
 
 | Variable | Default | Effect |
 |---|---|---|
-| `REXGLUE_RECOMP_PGO` | empty | `generate`: the generated code is instrumented and the executable writes a profile when it exits (also on the hard exit when the window closes). A path to a `.profdata` file: the generated code is optimized with it (block layout, inlining, hot / cold splitting). |
+| `REXGLUE_RECOMP_PGO` | empty | `generate`: the generated code is instrumented, and when the game exits normally (through the menu or by closing the window; a killed process writes none) the executable writes one raw profile per module to `<title>/pgo/recomp-raw` (`REXGLUE_PGO_DIR/recomp-raw` below), merged across runs. A path to a `.profdata` file: the generated code is optimized with it (block layout, inlining, hot / cold splitting); a new profile file reconfigures and rebuilds the generated code. |
 
-Steps:
+The title template's PGO presets turn this on together with the SDK's `REXGLUE_PGO` (steps in the next section): one play session profiles both, `win-amd64-pgo-merge` writes `pgo/recomp.profdata` beside the SDK's profile (the two are instrumented differently and cannot share a file), and `win-amd64-pgo-release` builds with both. By hand: configure a separate build directory with `-DREXGLUE_RECOMP_PGO=generate`, play, `llvm-profdata merge -output=recomp.profdata pgo/recomp-raw/*.profraw` (the compiler's LLVM version), then configure the release build with `-DREXGLUE_RECOMP_PGO=<path>/recomp.profdata`. `LLVM_PROFILE_FILE` overrides where every instrumented module writes, the SDK's included: leave it unset with the presets.
 
-1. Configure a separate build directory with `-DREXGLUE_RECOMP_PGO=generate` and build it.
-2. Play the title through its usual and heavy scenes. Set `LLVM_PROFILE_FILE=<dir>/title-%p.profraw` to keep one file per run (default: `default.profraw` in the working directory).
-3. `llvm-profdata merge -output=title.profdata <dir>/*.profraw` (same LLVM version as the compiler).
-4. Configure the release build with `-DREXGLUE_RECOMP_PGO=<path>/title.profdata` and build it.
-
-A profile goes stale as the generated code changes: regenerate it after codegen or SDK changes that touch the generated code (clang warns about functions it no longer matches; those warnings are silenced, so check the profile's age). The instrumented build is several times slower; it is for profiling only.
+A profile goes stale as the generated code changes: take it after the last codegen or SDK change, right before the release build (functions changed since are optimized as without a profile; those warnings are silenced). Code no run reached is optimized as cold, for size: play every renderer, upscaler and mode players will use. The instrumented build is several times slower; it is for profiling only. The gain shows where the game waits for its guest CPU, not where it waits for the GPU.
 
 ## The SDK's own code: ThinLTO and PGO
 
@@ -65,10 +60,10 @@ These apply to the SDK's libraries and tools (`rexruntime`, `rexgpu-native`, `re
 
 Steps, from the title's root (the presets are in the title template's `CMakePresets.json`):
 
-1. `cmake --preset win-amd64-pgo-instrument` and `cmake --build --preset win-amd64-pgo-instrument` (Release, instrumented, without LTO).
-2. Run the game from `out/build/win-amd64-pgo-instrument` and play its usual and heavy scenes for several minutes; exit normally. Several runs add up (one raw file per module, merged across runs); delete `pgo/raw` to start over.
-3. `cmake --build --preset win-amd64-pgo-merge` (llvm-profdata from the compiler's folder; `pgo/raw/*.profraw` -> `pgo/rexglue.profdata`).
-4. `cmake --preset win-amd64-pgo-release` and `cmake --build --preset win-amd64-pgo-release`.
+1. `cmake --preset win-amd64-pgo-instrument` and `cmake --build --preset win-amd64-pgo-instrument` (Release; the SDK instrumented without LTO, and the generated code instrumented through `REXGLUE_RECOMP_PGO=generate`).
+2. Run the game from `out/build/win-amd64-pgo-instrument` and play its usual and heavy scenes for several minutes; exit normally. Several runs add up (one raw file per module, merged across runs); delete `pgo/raw` and `pgo/recomp-raw` to start over.
+3. `cmake --build --preset win-amd64-pgo-merge` (llvm-profdata from the compiler's folder; `pgo/raw/*.profraw` -> `pgo/rexglue.profdata`, `pgo/recomp-raw/*.profraw` -> `pgo/recomp.profdata`).
+4. `cmake --preset win-amd64-pgo-release` and `cmake --build --preset win-amd64-pgo-release` (both profiles).
 
 The profile goes stale as the SDK changes: functions changed since it was taken are optimized as without a profile (the mismatch warnings are silenced). Take a new one after larger SDK updates. Profiles of several titles can be merged into one (`llvm-profdata merge` of their raw folders) for an SDK profile shared by the titles.
 

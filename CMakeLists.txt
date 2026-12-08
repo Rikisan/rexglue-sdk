@@ -445,11 +445,20 @@ if(NOT REXGLUE_PGO STREQUAL "OFF")
         message(FATAL_ERROR "REXGLUE_PGO: '${REXGLUE_PGO}' (use OFF, GENERATE or USE)")
     endif()
     if(REXGLUE_LLVM_PROFDATA)
+        # REXGLUE_RECOMP_PGO=generate (the title's generated/rexglue.cmake, set
+        # by the same preset): the generated code's raw profiles too, apart.
+        set(_rex_pgo_merge_recomp "")
+        if(REXGLUE_RECOMP_PGO STREQUAL "generate")
+            set(_rex_pgo_merge_recomp
+                "-DRECOMP_RAW_DIR=${REXGLUE_PGO_DIR}/recomp-raw"
+                "-DRECOMP_OUTPUT=${REXGLUE_PGO_DIR}/recomp.profdata")
+        endif()
         add_custom_target(pgo-merge
             COMMAND "${CMAKE_COMMAND}" "-DPROFDATA=${REXGLUE_LLVM_PROFDATA}"
                     "-DRAW_DIR=${REXGLUE_PGO_DIR}/raw" "-DOUTPUT=${REXGLUE_PGO_PROFILE}"
+                    ${_rex_pgo_merge_recomp}
                     -P "${REXGLUE_ROOT}/cmake/rexglue_pgo_merge.cmake"
-            COMMENT "Merging the raw profiles in ${REXGLUE_PGO_DIR}/raw into ${REXGLUE_PGO_PROFILE}"
+            COMMENT "Merging the raw profiles in ${REXGLUE_PGO_DIR}"
             VERBATIM)
     else()
         message(WARNING "REXGLUE_PGO: llvm-profdata not found next to ${CMAKE_CXX_COMPILER}; "
