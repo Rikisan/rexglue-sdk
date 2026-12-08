@@ -118,8 +118,11 @@ bool IsValidFileTime(uint64_t filetime) {
 }
 
 std::chrono::system_clock::time_point FileTimeToSys(uint64_t filetime) {
-  return rex::chrono::WinSystemClock::to_sys(
-      rex::chrono::WinSystemClock::from_file_time(filetime));
+  // macOS libc++ system_clock is microseconds, while WinSystemClock is
+  // 100ns (FILETIME); the conversion narrows, so it needs an explicit cast.
+  return std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+      rex::chrono::WinSystemClock::to_sys(
+          rex::chrono::WinSystemClock::from_file_time(filetime)));
 }
 
 // buffer_size is in bytes.
