@@ -14,6 +14,45 @@
 
 #include "noise.xesli"
 
+#if SHADING_LANGUAGE_GLSL_XE
+
+// SPIR-V: a dynamically indexed constant array may become per-invocation
+// private memory, filled for every pixel (Intel UHD 770: the bilinear present
+// pass with dithering took 18 ms at 3440x1440 against 0.34 ms without). The
+// same 16x16 blue noise ranks (noise.xesli's XeBlueNoise16x16Values0Until256),
+// four bytes a word, low byte first, a row picked with selects, then the same
+// remapping as the table below (see its comment).
+uint XeDitherRank8bpc(uvec2 pixel_coord) {
+  uint y = pixel_coord.y;
+  uvec4 row = uvec4(0x1AEEB93Eu, 0x25C558D3u, 0x17CFA1D8u, 0x23C86DA6u);
+  row = y == 1u ? uvec4(0x31885CDEu, 0x60A83B9Cu, 0x5D7938FAu, 0x825201DDu) : row;
+  row = y == 2u ? uvec4(0x6CC72AAEu, 0x7DE012F2u, 0xC09308B3u, 0x18EB8B33u) : row;
+  row = y == 3u ? uvec4(0x470CF996u, 0x1C438ABAu, 0x204BD455u, 0x62B748F5u) : row;
+  row = y == 4u ? uvec4(0xDC8F763Au, 0xC2E87359u, 0xAAE7729Au, 0xD9149B7Bu) : row;
+  row = y == 5u ? uvec4(0x21CD54BCu, 0x2BB104A5u, 0x5F3C13FDu, 0x266ACE06u) : row;
+  row = y == 6u ? uvec4(0x44AF07EAu, 0x866735F6u, 0xE184CC4Fu, 0xA2FE41BFu) : row;
+  row = y == 7u ? uvec4(0xE46E2E83u, 0x0DD7947Fu, 0x28B232A0u, 0x4D771F91u) : row;
+  row = y == 8u ? uvec4(0x61BE99D5u, 0xED53C31Bu, 0x70F464C1u, 0x0FB6EC57u) : row;
+  row = y == 9u ? uvec4(0x0B4CF339u, 0x74293FACu, 0xAB00951Du, 0x639DCB16u) : row;
+  row = y == 10u ? uvec4(0x85CA1E8Cu, 0x87A4DBFBu, 0xD6405AD2u, 0xDF274E8Eu) : row;
+  row = y == 11u ? uvec4(0x36A368B8u, 0xF0095B6Fu, 0x78E6B034u, 0x0281F730u) : row;
+  row = y == 12u ? uvec4(0x10E551F1u, 0x50C48DD0u, 0x0A9F6B15u, 0x3DAD69BDu) : row;
+  row = y == 13u ? uvec4(0xB42C7E19u, 0x7AA72245u, 0x5624FFBBu, 0x90D14AE2u) : row;
+  row = y == 14u ? uvec4(0x6697C9E3u, 0xE937DAFCu, 0x7CC68946u, 0x5E2D1192u) : row;
+  row = y == 15u ? uvec4(0xA9490575u, 0x98710380u, 0xEF2F650Eu, 0x9EF8B542u) : row;
+  uint x = pixel_coord.x;
+  uint word = x < 8u ? (x < 4u ? row.x : row.y) : (x < 12u ? row.z : row.w);
+  return (word >> ((x & 3u) * 8u)) & 0xFFu;
+}
+
+float XeDitherOffset8bpc(uint2_xe pixel_coord) {
+  pixel_coord &= 15u;
+  return float(XeDitherRank8bpc(pixel_coord)) * (1.0f / 256.0f / 255.0f) +
+         (-0.5f + 0.5f / 256.0f) / 255.0f;
+}
+
+#else  // SHADING_LANGUAGE_GLSL_XE
+
 static_const_xe float xe_dither_8bpc_noise[] = {
   // The conversion to 8bpc in the fixed-function output-merger is done as
   // floor(saturate(color) * 255.0 + 0.5). This dithering function effectively
@@ -39,5 +78,7 @@ float XeDitherOffset8bpc(uint2_xe pixel_coord) {
   pixel_coord &= 15u;
   return xe_dither_8bpc_noise[pixel_coord.y * 16u + pixel_coord.x];
 }
+
+#endif  // SHADING_LANGUAGE_GLSL_XE
 
 #endif  // XENIA_UI_SHADERS_DITHER_8BPC_XESLI_

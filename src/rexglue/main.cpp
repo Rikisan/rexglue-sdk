@@ -22,6 +22,7 @@
 #include <rex/cvar.h>
 #include <rex/cvar_cli.h>
 #include <rex/logging.h>
+#include <rex/pgo.h>
 #include <rex/platform/console.h>
 #include <rex/platform/env.h>
 #include <rex/result.h>
@@ -56,7 +57,16 @@ void ConfigureLogging(const std::string& level, const std::string& log_file, boo
 
 }  // namespace
 
+// REXGLUE_PGO=GENERATE: the tool's own profile runtime, so that it is redirected too.
+REX_PGO_REGISTER_MODULE()
+
 int main(int argc, char** argv) {
+#if defined(REXGLUE_PGO_GENERATE) && defined(REXGLUE_PGO_CODEGEN_DIR)
+  // The instrumented build runs this tool for codegen. Its run (and that of the
+  // rexruntime it loads) is not the game's: kept apart from <pgo>/raw, which
+  // pgo-merge turns into the SDK's profile.
+  rex::pgo::RedirectProfiles(REXGLUE_PGO_CODEGEN_DIR "/codegen_%m.profraw");
+#endif
   CLI::App app{TitleString(), "rexglue"};
   app.set_version_flag("--version", REXGLUE_VERSION_STRING);
   app.require_subcommand(1);

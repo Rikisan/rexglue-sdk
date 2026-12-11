@@ -86,9 +86,14 @@ class GpuPassTable {
       ++counts_[pass].instances;
     }
   }
-  void CountDraw(uint32_t pass) {
+  // A draw: its host pixels at most (scissor within the viewport), and
+  // whether one of its shaders indexes registers dynamically (a register
+  // array in private memory on the host: slow on some GPUs).
+  void CountDraw(uint32_t pass, uint64_t pixels = 0, bool dynamic_registers = false) {
     if (pass < counts_.size()) {
       ++counts_[pass].draws;
+      counts_[pass].pixels += pixels;
+      counts_[pass].dynamic_register_draws += uint64_t(dynamic_registers);
     }
   }
   void CountEnd(uint32_t pass, uint32_t reason) {
@@ -102,6 +107,8 @@ class GpuPassTable {
     double ns = 0.0;
     uint64_t instances = 0;
     uint64_t draws = 0;
+    uint64_t pixels = 0;
+    uint64_t dynamic_register_draws = 0;
     uint64_t ends[kEndReasons] = {};
   };
   // The passes with anything counted since the last call, most GPU time
@@ -120,6 +127,8 @@ class GpuPassTable {
     double ns = 0.0;
     uint64_t instances = 0;
     uint64_t draws = 0;
+    uint64_t pixels = 0;
+    uint64_t dynamic_register_draws = 0;
     uint64_t ends[kEndReasons] = {};
   };
   std::unordered_map<GpuPassKey, uint32_t, GpuPassKeyHash> indices_;

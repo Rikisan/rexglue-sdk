@@ -31,7 +31,7 @@ uint32_t xeXamNotifyCreateListener(uint64_t mask, uint32_t is_system, uint32_t m
   }
 
   auto listener = object_ref<XNotifyListener>(new XNotifyListener(REX_KERNEL_STATE()));
-  listener->Initialize(mask, max_version);
+  listener->Initialize(mask, max_version, is_system != 0);
 
   // Handle ref is incremented, so return that.
   uint32_t handle = listener->handle();

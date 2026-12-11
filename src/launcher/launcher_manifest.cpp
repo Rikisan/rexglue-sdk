@@ -237,7 +237,7 @@ bool ParseRow(const toml::table& t, Row& row, std::string& error) {
     return false;
   }
   if (const toml::node* value = t.get("default")) {
-    row.player_default = NodeToValueText(*value);
+    row.display_default = NodeToValueText(*value);
   }
   if (const toml::array* choices = t["choices"].as_array()) {
     for (const toml::node& node : *choices) {

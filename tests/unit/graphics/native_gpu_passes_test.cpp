@@ -17,6 +17,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <rex/graphics/native/gpu_passes.h>
+#include <rex/graphics/native/resolve_destination.h>
+#include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/xenos.h>
 
 using rex::graphics::native::AttributeGpuTicks;
@@ -181,6 +183,24 @@ TEST_CASE("The pass table's log lines are a frame's", "[graphics][native]") {
   CHECK(table.Format(rows, 0.0, 8, 0.0, EndName).empty());
 }
 
+TEST_CASE("Pass rows give pixels a draw and dynamic register draws", "[graphics][native]") {
+  GpuPassTable table;
+  const uint32_t a = table.Intern(SceneKey(0));
+  table.AddNs(a, 2.0e6);
+  table.CountInstance(a);
+  table.CountDraw(a, 3000, true);
+  table.CountDraw(a, 1000, false);
+  const std::vector<GpuPassTable::Row> rows = table.Take();
+  REQUIRE(rows.size() == 1);
+  CHECK(rows[0].pixels == 4000);
+  CHECK(rows[0].dynamic_register_draws == 1);
+  const std::vector<std::string> lines = table.Format(rows, 1.0, 8, 0.0, EndName);
+  REQUIRE(lines.size() == 2);
+  CHECK(lines[1] == "    2.000 ms | x1.0, draws 2.0, 2k px a draw, dynamic registers 1.0, "
+                    "ended by: - | " +
+                        table.label(a));
+}
+
 TEST_CASE("GPU ticks go to the mark each interval begins with", "[graphics][native]") {
   std::vector<std::pair<char, uint64_t>> added;
   auto add = [&added](char mark, uint64_t ticks) { added.emplace_back(mark, ticks); };
@@ -202,4 +222,34 @@ TEST_CASE("GPU ticks go to the mark each interval begins with", "[graphics][nati
   marks.clear();
   AttributeGpuTicks('A', marks, 7, add);
   CHECK(added == std::vector<std::pair<char, uint64_t>>{{'A', 7}});
+}
+
+TEST_CASE("Lazy resolves distinguish rectangles with equal tiled extents",
+          "[graphics][native][resolve]") {
+  namespace tu = rex::graphics::texture_util;
+  using rex::graphics::native::ResolveWriteCoverage;
+  // Both touch the first 32x32 tile, but the small copy does not overwrite
+  // the other 960 texels of the old copy.
+  REQUIRE(tu::GetTiledAddressLowerBound2D(0, 0, 32, 2) == 0);
+  REQUIRE(tu::GetTiledAddressUpperBound2D(8, 8, 32, 2) ==
+          tu::GetTiledAddressUpperBound2D(32, 32, 32, 2));
+  const ResolveWriteCoverage full{0, 1, 4, 4, 0};
+  REQUIRE(full == full);
+  ResolveWriteCoverage partial = full;
+  partial.width_div_8 = 1;
+  partial.height_div_8 = 1;
+  REQUIRE_FALSE(full == partial);
+  SECTION("Same rectangle at a different destination") {
+    auto other = full;
+    other.base = 4096;
+    REQUIRE_FALSE(full == other);
+  }
+  SECTION("Same byte extent with a different layout") {
+    auto other = full;
+    other.pitch_and_offset = 2;
+    REQUIRE_FALSE(full == other);
+    other = full;
+    other.dest_info = 1;
+    REQUIRE_FALSE(full == other);
+  }
 }

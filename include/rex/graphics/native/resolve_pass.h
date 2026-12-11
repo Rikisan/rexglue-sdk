@@ -58,6 +58,23 @@ class ResolvePass {
   bool Draw(RenderTarget& src, ResolvedTexture& dest, const Rect& host_rect, float scale,
             uint32_t sample_mask, int32_t source_x = 0, int32_t source_y = 0);
 
+  // An image the pass draws into: a colour attachment of `format`, one level
+  // and layer of width x height. *framebuffer is created on first use (for
+  // this pass's render pass of `format`; the owner destroys it), *layout is
+  // the image's tracked layout (colour attachment after the draw).
+  struct Target {
+    VkImage image = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkFramebuffer* framebuffer = nullptr;
+    VkImageLayout* layout = nullptr;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t width = 0;
+    uint32_t height = 0;
+  };
+  // Draw into another image than a resolve's (the texture cache's, at 1x).
+  bool DrawInto(RenderTarget& src, const Target& dest, const Rect& host_rect, float scale,
+                uint32_t sample_mask, int32_t source_x = 0, int32_t source_y = 0);
+
  private:
   struct Source {
     // Depth sources: a depth-aspect view; colour ones use the target's view.
@@ -67,7 +84,7 @@ class ResolvePass {
   const Source* GetSource(RenderTarget& src);
   VkRenderPass GetRenderPass(VkFormat format);
   VkPipeline GetPipeline(bool src_depth, bool src_multisampled, VkFormat dest_format);
-  VkFramebuffer GetFramebuffer(ResolvedTexture& dest, VkRenderPass render_pass);
+  VkFramebuffer GetFramebuffer(const Target& dest, VkRenderPass render_pass);
   void LogOnce(uint32_t reason_bit, const char* message);
 
   Submitter* submitter_ = nullptr;

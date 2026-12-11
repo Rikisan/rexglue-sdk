@@ -39,6 +39,14 @@ target_link_libraries(rexglue
         rexcodegen
 )
 
+# REXGLUE_PGO=GENERATE: the tool runs inside the instrumented build (codegen);
+# its profile and that of the rexruntime it loads go to <pgo>/codegen-raw, not
+# <pgo>/raw (main.cpp, rex::pgo::RedirectProfiles). Not merged into any profile.
+if(REXGLUE_PGO STREQUAL "GENERATE")
+    target_compile_definitions(rexglue PRIVATE
+        "REXGLUE_PGO_CODEGEN_DIR=\"${REXGLUE_PGO_DIR}/codegen-raw\"")
+endif()
+
 rex_target_pch(rexglue <CLI/CLI.hpp>)
 
 # Delay-load FidelityFX DLLs so rexglue can run in tool mode without them.

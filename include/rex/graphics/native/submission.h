@@ -271,6 +271,10 @@ class Submitter {
   // Graphics card time, in nanoseconds, of the timed command buffers that
   // completed since the last call.
   uint64_t TakeGpuTimeNs();
+  // Graphics card time, in nanoseconds, between consecutive timed command
+  // buffers of ours (the queue idle, or running other work such as the
+  // presenter's) read by TakeGpuTimeNs since the last call.
+  uint64_t TakeGpuGapNs();
   // native_gpu_time_by_kind: whether the kinds are timed.
   bool gpu_time_by_kind() const { return gpu_time_by_kind_; }
   // native_gpu_time_by_kind: the kind of the work being recorded in the
@@ -296,9 +300,9 @@ class Submitter {
   // (TakeGpuTimeNs), their counts as they are recorded.
   GpuPassTable& gpu_passes() { return gpu_passes_; }
   // native_gpu_time_by_pass: a draw recorded in the open render pass.
-  void CountGpuPassDraw() {
+  void CountGpuPassDraw(uint64_t pixels = 0, bool dynamic_registers = false) {
     if (gpu_time_by_pass_ && render_pass_ != VK_NULL_HANDLE) {
-      gpu_passes_.CountDraw(render_pass_gpu_pass_);
+      gpu_passes_.CountDraw(render_pass_gpu_pass_, pixels, dynamic_registers);
     }
   }
   // Builds with performance counters: adds the time by kind of the
@@ -461,6 +465,11 @@ class Submitter {
   uint32_t gpu_operation_hoisted_ = GpuOperationTable::kNone;
   bool gpu_kind_hoisted_marked_ = false;
   uint64_t gpu_time_ticks_ = 0;
+  // Between consecutive timed submissions (TakeGpuGapNs): the last one read
+  // (0: none) and its end stamp.
+  uint64_t gpu_gap_ticks_ = 0;
+  uint64_t gpu_time_last_submission_ = 0;
+  uint64_t gpu_time_last_end_ = 0;
   uint64_t gpu_kind_ticks_[size_t(GpuKind::kCount)] = {};
   uint64_t gpu_kind_perf_ticks_[size_t(GpuKind::kCount)] = {};
   uint64_t gpu_kind_marks_dropped_ = 0;

@@ -311,6 +311,10 @@ bool NativeCommandProcessor::SetupContext() {
   // Resolves at 1x into the textures of their destinations
   // (native_resolve_into_textures).
   resolver_.SetTextureCache(texture_cache_.get());
+  // native_resolve_memory_lazy: whatever reads the shared memory gets the
+  // deferred resolve writes there first.
+  shared_memory_->SetDeferredGpuWriteHandler(
+      [this](uint32_t start, uint32_t length) { resolver_.FlushDeferredWrites(start, length); });
   pipeline_storage_.Initialize(shaders_, pipelines_);
   memexport_readback_.Initialize(submitter_, *shared_memory_, readback_, *memory_);
   // Occlusion queries: closed before the draws' render pass ends, copied for
@@ -366,6 +370,9 @@ void NativeCommandProcessor::ShutdownModules() {
   memexport_readback_.Shutdown();
   readback_.Shutdown();
   composites_.Shutdown();
+  if (shared_memory_) {
+    shared_memory_->SetDeferredGpuWriteHandler(nullptr);
+  }
   resolver_.Shutdown();
   render_targets_.Shutdown();
   bindings_.Shutdown();
@@ -537,6 +544,9 @@ void NativeCommandProcessor::CollectRendererFrameCounters(RendererFrameCounters&
   counters.reported = true;
   counters.gpu_timed = submitter_.can_time_gpu();
   counters.gpu_ns += submitter_.TakeGpuTimeNs();
+  // The queue between our command buffers (idle, or others' work: the
+  // presenter's), of the same submissions.
+  const uint64_t gpu_gap_ns = submitter_.TakeGpuGapNs();
   // native_gpu_time_by_kind, of the same submissions.
   uint64_t gpu_kind_ns[size_t(GpuKind::kCount)];
   uint64_t gpu_kind_marks_dropped;
@@ -569,6 +579,10 @@ void NativeCommandProcessor::CollectRendererFrameCounters(RendererFrameCounters&
   counters.submissions += submitter_counters.submissions;
   counters.draw_render_passes += submitter_counters.render_passes;
   counters.draw_pipeline_binds += stats_pipeline_binds_;
+  const uint64_t dynamic_register_vs_draws = stats_dynamic_register_vs_draws_;
+  const uint64_t dynamic_register_ps_draws = stats_dynamic_register_ps_draws_;
+  stats_dynamic_register_vs_draws_ = 0;
+  stats_dynamic_register_ps_draws_ = 0;
   stats_pipeline_binds_ = 0;
   // IssueDraw by phase, and why the draws' render pass ended, a frame.
   static const char* const kPhaseNames[] = {
@@ -634,12 +648,14 @@ void NativeCommandProcessor::CollectRendererFrameCounters(RendererFrameCounters&
                           double(submitter_counters.texture_loads_before_render_pass) / frames);
     detail += fmt::format(
         "; resolves ms a frame: resolve {:.2f}, readback {:.2f}; GPU waits a frame {:.1f}, "
-        "{:.2f} ms; submission thread waits a frame {:.1f}, {:.2f} ms; scaled texture lookups "
+        "{:.2f} ms; graphics card between our command buffers (idle or other work) {:.2f} ms "
+        "a frame; submission thread waits a frame {:.1f}, {:.2f} ms; scaled texture lookups "
         "a frame {:.0f}, computed {:.0f}; resolve images {}",
         double(stats_copy_resolve_ticks_) * ms_per_tick / frames,
         double(stats_copy_readback_ticks_) * ms_per_tick / frames,
         double(submitter_counters.gpu_waits) / frames,
         double(submitter_counters.gpu_wait_ticks) * ms_per_tick / frames,
+        double(gpu_gap_ns) * 1.0e-6 / frames,
         double(submitter_counters.thread_waits) / frames,
         double(submitter_counters.thread_wait_ticks) * ms_per_tick / frames,
         double(stats_scaled_view_lookups_) / frames,
@@ -694,7 +710,8 @@ void NativeCommandProcessor::CollectRendererFrameCounters(RendererFrameCounters&
       detail += fmt::format(
           "; resolves into textures a frame {:.1f} (not: format {:.1f}, red/blue unswizzled "
           "{:.1f}, memory not valid {:.1f}, none {:.1f}), images not written {:.1f}, copied "
-          "from the render target without an image {:.1f}",
+          "from the render target without an image {:.1f}, large colour resolves not kept for "
+          "the present {:.1f}, depth drawn into textures {:.1f}",
           double(into[size_t(NativeTextureCache::ResolveCopy::kCopied)] +
                  into[size_t(NativeTextureCache::ResolveCopy::kShared)]) / frames,
           double(into[size_t(NativeTextureCache::ResolveCopy::kFormat)]) / frames,
@@ -702,7 +719,27 @@ void NativeCommandProcessor::CollectRendererFrameCounters(RendererFrameCounters&
           double(into[size_t(NativeTextureCache::ResolveCopy::kNotMarked)]) / frames,
           double(into[size_t(NativeTextureCache::ResolveCopy::kNoTexture)]) / frames,
           double(resolve_stats.images_skipped) / frames,
-          double(resolve_stats.images_direct) / frames);
+          double(resolve_stats.images_direct) / frames,
+          double(resolve_stats.not_present_candidates) / frames,
+          double(resolve_stats.depth_drawn) / frames);
+      detail += fmt::format(
+          "; draws a frame whose shaders index registers dynamically: vertex {:.1f}, pixel "
+          "{:.1f} ({} such shaders seen)",
+          double(dynamic_register_vs_draws) / frames, double(dynamic_register_ps_draws) / frames,
+          dynamic_register_shaders_.size());
+      if (resolve_stats.lazy_deferred || resolve_stats.lazy_written_at_once) {
+        detail += fmt::format(
+            "; resolve memory writes deferred a frame {:.1f} (native_resolve_memory_lazy): "
+            "dropped as written over {:.1f}, done for a reader {:.1f}, before another "
+            "resolve {:.1f}, for their age {:.1f}; written at once {:.1f}, lost {:.1f}",
+            double(resolve_stats.lazy_deferred) / frames,
+            double(resolve_stats.lazy_superseded) / frames,
+            double(resolve_stats.lazy_flushed_read) / frames,
+            double(resolve_stats.lazy_flushed_partial) / frames,
+            double(resolve_stats.lazy_flushed_age) / frames,
+            double(resolve_stats.lazy_written_at_once) / frames,
+            double(resolve_stats.lazy_lost) / frames);
+      }
       if (texture_cache_->resolve_image_sharing_enabled()) {
         const auto sharing = texture_cache_->TakeResolveSharingStats();
         detail += fmt::format(
@@ -1419,6 +1456,12 @@ void NativeCommandProcessor::PresentFrame(ui::Presenter* presenter, uint32_t fro
   // last large resolve. Its part the size of the packet's, in host pixels;
   // black of the packet's size without one.
   ResolvedTexture* texture = resolver_.Find(frontbuffer_ptr);
+  // native_resolve_front_buffer_present: which resolves keep images for this.
+  const bool resolved_this_frame = texture && texture->last_frame == frame_;
+  resolver_.NoteSwap(frontbuffer_ptr, resolved_this_frame, frame_);
+  // native_resolve_memory_lazy: resolves the game didn't repeat for a few
+  // frames get their memory now.
+  resolver_.AgeDeferredWrites(frame_);
   VkImageView memory_view = VK_NULL_HANDLE;
   uint32_t memory_width = 0;
   uint32_t memory_height = 0;
@@ -1561,6 +1604,10 @@ bool NativeCommandProcessor::IssueCopy() {
     const bool timed = frame_stats_enabled();
     uint64_t start = timed ? rex::chrono::Clock::QueryHostTickCount() : 0;
     uint32_t written_start, written_length;
+    // native_resolve_memory_lazy: not while the CPU gets resolves back (it
+    // reads them from the memory right after).
+    resolver_.SetDeferredWritesAllowed(GetReadbackResolveMode(false) ==
+                                       ReadbackResolveMode::kDisabled);
     resolver_.Resolve(*register_file_, *memory_, frame_, written_start, written_length);
     if (auto* commands = submitter_.open_command_buffer()) {
       // With the resolve's own commands and whatever came since the last draw.
@@ -3978,7 +4025,43 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
        pixel_shader ? pixel_shader->ucode_data_hash() : 0, vertex_count, false,
        breadcrumb_details}));
   ++frame_draws_recorded_;
-  submitter_.CountGpuPassDraw();
+  {
+    // Statistics: the draw's host pixels at most (the scissor within the
+    // viewport), and shaders indexing registers dynamically.
+    const VkRect2D& scissor = dynamic_state.scissor;
+    const VkViewport& viewport = dynamic_state.viewport;
+    const float viewport_top = std::min(viewport.y, viewport.y + viewport.height);
+    const float viewport_bottom = std::max(viewport.y, viewport.y + viewport.height);
+    const int64_t left = std::max<int64_t>(scissor.offset.x, int64_t(std::floor(viewport.x)));
+    const int64_t right = std::min<int64_t>(int64_t(scissor.offset.x) + scissor.extent.width,
+                                            int64_t(std::ceil(viewport.x + viewport.width)));
+    const int64_t top = std::max<int64_t>(scissor.offset.y, int64_t(std::floor(viewport_top)));
+    const int64_t bottom = std::min<int64_t>(int64_t(scissor.offset.y) + scissor.extent.height,
+                                             int64_t(std::ceil(viewport_bottom)));
+    const uint64_t pixels =
+        right > left && bottom > top ? uint64_t(right - left) * uint64_t(bottom - top) : 0;
+    const bool vs_dynamic = vertex_shader->uses_register_dynamic_addressing();
+    const bool ps_dynamic = pixel_shader && pixel_shader->uses_register_dynamic_addressing();
+    submitter_.CountGpuPassDraw(pixels, vs_dynamic || ps_dynamic);
+    if (vs_dynamic || ps_dynamic) {
+      stats_dynamic_register_vs_draws_ += uint64_t(vs_dynamic);
+      stats_dynamic_register_ps_draws_ += uint64_t(ps_dynamic);
+      for (const Shader* shader : {static_cast<const Shader*>(vertex_shader),
+                                   static_cast<const Shader*>(pixel_shader)}) {
+        if (!shader || !shader->uses_register_dynamic_addressing() ||
+            !dynamic_register_shaders_.insert(shader->ucode_data_hash()).second) {
+          continue;
+        }
+        if (dynamic_register_shaders_.size() <= 32) {
+          REXGPU_INFO(
+              "Native renderer: {} shader {:016X} indexes registers dynamically (registers "
+              "statically up to {}): an array in private memory on the host",
+              shader == vertex_shader ? "vertex" : "pixel", shader->ucode_data_hash(),
+              shader->register_static_address_bound());
+        }
+      }
+    }
+  }
   if (REXCVAR_GET(native_scene_probe_tracking) || scene_frames_) {
     scene_last_draw_frame_ = frame_ + 1; scene_last_draw_ordinal_ = frame_draws_recorded_;
     scene_last_vs_hash_ = vertex_shader->ucode_data_hash();

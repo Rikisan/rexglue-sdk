@@ -46,6 +46,14 @@ REXCVAR_DEFINE_BOOL(native_hoist_texture_loads, true, "GPU",
                     "such load ends the render pass")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(native_resolve_depth_into_textures_direct, true, "GPU",
+                    "Native renderer at resolution scale 1, with native_resolve_into_textures: "
+                    "depth textures (k_24_8 / k_24_8_FLOAT) are made drawable, and a depth "
+                    "resolve is drawn straight into the texture the game samples it as, without "
+                    "the resolve's own image and the copy from it (the guest memory still gets "
+                    "it). Off: through the image, as before")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 REXCVAR_DEFINE_BOOL(native_profile_transfers, false, "GPU",
                     "Native renderer: count resident texture reloads, EDRAM claims and composites")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -99,6 +107,7 @@ enum : uint32_t {
   kLog3DAs2D = 1u << 1,
   kLogFloatConvert = 1u << 2,
   kLogResolveIntoTextures = 1u << 3,
+  kLogResolveDrawIntoTextures = 1u << 4,
 };
 
 constexpr uint32_t kLoadDescriptorSetIndexDestination = 0;
@@ -604,7 +613,64 @@ NativeTextureCache::NativeTexture::~NativeTexture() {
   for (const auto& [key, view] : views_) {
     dfn.vkDestroyImageView(device, view, nullptr);
   }
+  if (attachment_framebuffer_ != VK_NULL_HANDLE) {
+    dfn.vkDestroyFramebuffer(device, attachment_framebuffer_, nullptr);
+  }
+  if (attachment_view_ != VK_NULL_HANDLE) {
+    dfn.vkDestroyImageView(device, attachment_view_, nullptr);
+  }
+  if (raw_view_ != VK_NULL_HANDLE) {
+    dfn.vkDestroyImageView(device, raw_view_, nullptr);
+  }
   vmaDestroyImage(native_texture_cache.vma_allocator_, image_, allocation_);
+}
+
+VkImageView NativeTextureCache::NativeTexture::GetRawView(VkFormat format) {
+  if (raw_view_ != VK_NULL_HANDLE) {
+    return raw_view_;
+  }
+  const NativeTextureCache& native_texture_cache =
+      static_cast<const NativeTextureCache&>(texture_cache());
+  const ui::vulkan::VulkanDevice* vulkan_device = native_texture_cache.submitter_.vulkan_device();
+  VkImageViewCreateInfo view_info = {};
+  view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+  view_info.image = image_;
+  view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  view_info.format = format;
+  view_info.subresourceRange = util::InitializeSubresourceRange();
+  view_info.subresourceRange.levelCount = 1;
+  view_info.subresourceRange.layerCount = 1;
+  if (vulkan_device->functions().vkCreateImageView(vulkan_device->device(), &view_info, nullptr,
+                                                   &raw_view_) != VK_SUCCESS) {
+    raw_view_ = VK_NULL_HANDLE;
+    REXGPU_ERROR("Native renderer: failed to create a texture view (Vulkan format {})",
+                 uint32_t(format));
+  }
+  return raw_view_;
+}
+
+VkImageView NativeTextureCache::NativeTexture::GetAttachmentView(VkFormat format) {
+  if (attachment_view_ != VK_NULL_HANDLE || !color_attachment_) {
+    return attachment_view_;
+  }
+  const NativeTextureCache& native_texture_cache =
+      static_cast<const NativeTextureCache&>(texture_cache());
+  const ui::vulkan::VulkanDevice* vulkan_device = native_texture_cache.submitter_.vulkan_device();
+  VkImageViewCreateInfo view_info = {};
+  view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+  view_info.image = image_;
+  view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  view_info.format = format;
+  view_info.subresourceRange = util::InitializeSubresourceRange();
+  view_info.subresourceRange.levelCount = 1;
+  view_info.subresourceRange.layerCount = 1;
+  if (vulkan_device->functions().vkCreateImageView(vulkan_device->device(), &view_info, nullptr,
+                                                   &attachment_view_) != VK_SUCCESS) {
+    attachment_view_ = VK_NULL_HANDLE;
+    REXGPU_ERROR("Native renderer: failed to create a texture attachment view (Vulkan format {})",
+                 uint32_t(format));
+  }
+  return attachment_view_;
 }
 
 VkImageView NativeTextureCache::NativeTexture::GetView(bool is_signed, uint32_t host_swizzle,
@@ -760,6 +826,7 @@ NativeTextureCache::~NativeTextureCache() {
 
 bool NativeTextureCache::Initialize() {
   share_resolve_images_ = REXCVAR_GET(native_share_resolve_images);
+  resolve_depth_draw_ = REXCVAR_GET(native_resolve_depth_into_textures_direct);
   profile_transfers_ = REXCVAR_GET(native_profile_transfers);
   resident_load_stats_ = {};
   resident_detail_total_ = {};
@@ -1345,6 +1412,19 @@ std::unique_ptr<NativeTextureCache::NativeTexture> NativeTextureCache::CreateNat
   image_info.samples = VK_SAMPLE_COUNT_1_BIT;
   image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
   image_info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  // native_resolve_depth_into_textures_direct: a single 2D depth texture of
+  // float depth (R32, a mandatory colour attachment format), drawn into by
+  // the resolve pass (DrawResolveIntoTexture).
+  const bool color_attachment =
+      resolve_depth_draw_ && track_usage && !image_2d &&
+      key.dimension == xenos::DataDimension::k2DOrStacked && depth_or_array_size == 1 &&
+      !key.mip_max_level &&
+      (key.format == xenos::TextureFormat::k_24_8 ||
+       key.format == xenos::TextureFormat::k_24_8_FLOAT) &&
+      formats[0] == VK_FORMAT_R32_SFLOAT && formats[1] == VK_FORMAT_UNDEFINED;
+  if (color_attachment) {
+    image_info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  }
   image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   VkImageFormatListCreateInfo format_list_info = {};
@@ -1366,7 +1446,9 @@ std::unique_ptr<NativeTextureCache::NativeTexture> NativeTextureCache::CreateNat
                  uint32_t(formats[0]));
     return nullptr;
   }
-  return std::make_unique<NativeTexture>(*this, key, image, allocation, track_usage);
+  auto texture = std::make_unique<NativeTexture>(*this, key, image, allocation, track_usage);
+  texture->set_color_attachment(color_attachment);
+  return texture;
 }
 
 void NativeTextureCache::TransitionTexture(CommandRecorder* command_buffer, NativeTexture& texture,
@@ -1385,6 +1467,8 @@ void NativeTextureCache::TransitionTexture(CommandRecorder* command_buffer, Nati
         return VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
       case NativeTexture::Usage::kSampled:
         return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      case NativeTexture::Usage::kColorAttachment:
+        return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
       default:
         return VK_IMAGE_LAYOUT_UNDEFINED;
     }
@@ -2277,6 +2361,126 @@ NativeTextureCache::ResolveCopy NativeTextureCache::CopyResolveIntoTexture(
         destination.base);
   }
   return ResolveCopy::kCopied;
+}
+
+NativeTextureCache::ResolveCopy NativeTextureCache::DrawResolveIntoTexture(
+    const ResolveDestination& destination, VkFormat format, const ResolveDrawFunction& draw) {
+  if (!resolve_depth_draw_) {
+    return ResolveCopy::kFormat;
+  }
+  Texture* found = FindResolveDestinationTexture(destination);
+  if (!found) {
+    return ResolveCopy::kNoTexture;
+  }
+  auto& texture = *static_cast<NativeTexture*>(found);
+  if (!texture.color_attachment() || found->is_replacement() || found->GetGuestMipsSize() ||
+      !found->GetGuestBaseSize()) {
+    return ResolveCopy::kFormat;
+  }
+  // As CopyResolveIntoTexture: loaded as the floats the pass draws.
+  const TextureKey found_key = found->key();
+  const HostFormat& host_format = GetHostFormatPair(found_key).format_unsigned;
+  const bool plain = (found_key.format == xenos::TextureFormat::k_24_8 &&
+                      host_format.load_shader == kLoadShaderIndexDepthUnorm) ||
+                     (found_key.format == xenos::TextureFormat::k_24_8_FLOAT &&
+                      host_format.load_shader == kLoadShaderIndexDepthFloat);
+  if (!plain || host_format.format != format) {
+    return ResolveCopy::kFormat;
+  }
+  VkImageView view = texture.GetAttachmentView(format);
+  if (view == VK_NULL_HANDLE) {
+    return ResolveCopy::kFormat;
+  }
+  // Its own image from here on (a lease would be drawn over otherwise).
+  texture.DropResolveImage();
+  // Referenced by this submission (not destroyed before the draw is done).
+  texture.MarkAsUsed();
+  VkImageLayout layout;
+  switch (texture.usage()) {
+    case NativeTexture::Usage::kTransferDestination:
+      layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+      break;
+    case NativeTexture::Usage::kSampled:
+      layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      break;
+    case NativeTexture::Usage::kColorAttachment:
+      layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      break;
+    default:
+      layout = VK_IMAGE_LAYOUT_UNDEFINED;
+      break;
+  }
+  if (!draw(texture.image(), view, texture.attachment_framebuffer(), &layout,
+            found_key.GetWidth(), found_key.GetHeight())) {
+    return ResolveCopy::kFormat;
+  }
+  // The pass leaves it as a colour attachment (a new one cleared first).
+  texture.set_usage(NativeTexture::Usage::kColorAttachment);
+  if (!MarkTextureUpToDate(texture)) {
+    return ResolveCopy::kNotMarked;
+  }
+  if (!(logged_ & kLogResolveDrawIntoTextures)) {
+    logged_ |= kLogResolveDrawIntoTextures;
+    REXGPU_INFO(
+        "Native renderer: depth resolves drawn straight into their textures "
+        "(native_resolve_depth_into_textures_direct), the first {}x{} {} at {:08X}",
+        found_key.GetWidth(), found_key.GetHeight(), FormatInfo::Get(found_key.format)->name,
+        destination.base);
+  }
+  return ResolveCopy::kCopied;
+}
+
+std::shared_ptr<const void> NativeTextureCache::GetResolveSnapshot(
+    const ResolveDestination& destination, VkFormat format, uint32_t min_width,
+    uint32_t min_height) {
+  Texture* found = FindResolveDestinationTexture(destination);
+  if (!found || found->is_replacement() || found->GetGuestMipsSize() ||
+      !found->GetGuestBaseSize()) {
+    return nullptr;
+  }
+  auto& texture = *static_cast<NativeTexture*>(found);
+  const TextureKey key = found->key();
+  if (texture.has_resolve_image() || key.dimension != xenos::DataDimension::k2DOrStacked ||
+      key.GetDepthOrArraySize() != 1 || key.mip_max_level || key.GetWidth() < min_width ||
+      key.GetHeight() < min_height ||
+      GetHostFormatPair(key).format_unsigned.format != format) {
+    return nullptr;
+  }
+  if (!texture.deferred_write_lifetime) {
+    texture.deferred_write_lifetime = std::make_shared<uint8_t>(0);
+  }
+  return std::shared_ptr<const void>(texture.deferred_write_lifetime, &texture);
+}
+
+VkImageView NativeTextureCache::PrepareResolveSnapshot(const void* snapshot,
+                                                      uint32_t& width_out,
+                                                      uint32_t& height_out) {
+  if (!snapshot) {
+    return VK_NULL_HANDLE;
+  }
+  auto* found = static_cast<NativeTexture*>(const_cast<void*>(snapshot));
+  auto& texture = *found;
+  if (texture.has_resolve_image()) {
+    return VK_NULL_HANDLE;
+  }
+  const TextureKey key = found->key();
+  VkImageView view = texture.GetRawView(GetHostFormatPair(key).format_unsigned.format);
+  if (view == VK_NULL_HANDLE) {
+    return VK_NULL_HANDLE;
+  }
+  CommandRecorder* command_buffer =
+      submitter_.OpenOutsideRenderPass(RenderPassEnd::kResolve, GpuKind::kResolveMemory);
+  if (command_buffer == nullptr) {
+    return VK_NULL_HANDLE;
+  }
+  // Referenced by this submission; read after its earlier uses.
+  texture.MarkAsUsed();
+  if (texture.usage() != NativeTexture::Usage::kSampled) {
+    TransitionTexture(command_buffer, texture, NativeTexture::Usage::kSampled);
+  }
+  width_out = key.GetWidth();
+  height_out = key.GetHeight();
+  return view;
 }
 
 void NativeTextureCache::UpdateTextureBindingsImpl(uint32_t fetch_constant_mask) {

@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include <rex/graphics/pipeline/shader/load_memo.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/registers.h>
@@ -64,7 +65,9 @@ class Shaders {
   const SpirvShaderTranslator& translator() const { return *translator_; }
 
   // The shader with this microcode (host_address: big-endian, as in guest
-  // memory), created and analysed on first use.
+  // memory), created and analysed on first use. A load whose address, type and
+  // words match the last load from that address gets that shader without
+  // hashing the words (ShaderLoadMemo, as the SDK's other backends).
   vulkan::VulkanShader* Load(xenos::ShaderType shader_type, const uint32_t* host_address,
                              uint32_t dword_count);
   // A shader loaded before, by the hash of its microcode; nullptr if none.
@@ -102,6 +105,9 @@ class Shaders {
   void AwaitIdle();
 
  private:
+  // The shader with this microcode, by its hash (words: a stable copy).
+  vulkan::VulkanShader* LoadHashed(xenos::ShaderType shader_type, const uint32_t* words,
+                                   uint32_t dword_count, uint64_t hash);
   std::unique_ptr<SpirvShaderTranslator> CreateTranslator() const;
   // Translates and creates the module, with the given translator.
   static bool TranslateNow(SpirvShaderTranslator& translator,
@@ -138,6 +144,8 @@ class Shaders {
   std::condition_variable done_cv_;
   // Per xenos::ShaderType (vertex, pixel), by the XXH3 of the microcode.
   std::unordered_map<uint64_t, std::unique_ptr<vulkan::VulkanShader>> shaders_[2];
+  // The last load from each microcode address; cleared with shaders_.
+  ShaderLoadMemo<vulkan::VulkanShader> load_memo_;
   string::StringBuffer ucode_disasm_buffer_;
 };
 

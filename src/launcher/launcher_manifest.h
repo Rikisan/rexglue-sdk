@@ -67,7 +67,9 @@ struct Row {
   RowKind kind = RowKind::kToggle;
   std::string label;
   std::string help;
-  std::optional<ValueText> player_default;  // what "Reset page" puts back
+  // Display hint for an absent key whose cvar is not registered here. Reset
+  // always uses launcher/defaults/<file>.toml, including a key's absence.
+  std::optional<ValueText> display_default;
   bool restart = false;
   bool disabled = false;  // visible, but cannot be edited in the launcher
   bool invert = false;  // toggle: on while the setting is false (wet_disable_*)

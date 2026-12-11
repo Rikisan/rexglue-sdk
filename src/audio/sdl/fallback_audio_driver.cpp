@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <optional>
 
+#include <rex/audio/flags.h>
 #include <rex/logging.h>
 #include <rex/thread.h>
 #include <SDL3/SDL.h>
@@ -174,10 +175,10 @@ bool FallbackAudioDriver::OpenDeviceWith(const OutputAttempt& attempt, bool quie
   }
 
   // The game's frames go to the stream as 48 kHz float whatever the device was opened with: 5.1
-  // for a device with more than two channels, else the stereo fold (a 1-channel device gets the
-  // stereo fold too, then SDL collapses it to mono; a 5.1 stream would use SDL's own downmix).
+  // or the stereo fold, as audio_output_channels picks for the device (SubmittedChannels).
   // The device is paused until it is resumed below, so the callback has not run yet.
-  const uint8_t channels = obtained_spec.channels <= 2 ? 2 : 6;
+  const uint8_t channels =
+      SubmittedChannels(REXCVAR_GET(audio_output_channels), obtained_spec.channels);
   SDL_AudioSpec source_spec = {};
   source_spec.freq = static_cast<int>(frame_frequency_);
   source_spec.format = SDL_AUDIO_F32LE;
@@ -196,9 +197,11 @@ bool FallbackAudioDriver::OpenDeviceWith(const OutputAttempt& attempt, bool quie
   // first thing worth knowing when a report says the balance is wrong on one
   // speaker setup and right on another.
   const char* device_name = SDL_GetAudioDeviceName(sdl_device);
-  REXAPU_INFO("audio endpoint '{}': {} ch, {} Hz, format 0x{:04X}; submitting {} ch",
+  REXAPU_INFO("audio endpoint '{}': {} ch, {} Hz, format 0x{:04X}; submitting {} ch "
+              "(audio_output_channels {})",
               device_name ? device_name : "?", obtained_spec.channels, obtained_spec.freq,
-              static_cast<uint32_t>(obtained_spec.format), static_cast<int>(channels));
+              static_cast<uint32_t>(obtained_spec.format), static_cast<int>(channels),
+              REXCVAR_GET(audio_output_channels));
 
   if (!SDL_ResumeAudioDevice(sdl_device)) {
     std::string reason = std::string("SDL_ResumeAudioDevice() failed: ") + SDL_GetError();

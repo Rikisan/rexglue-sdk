@@ -262,6 +262,9 @@ class TextureCache {
     Texture(const Texture& texture) = delete;
     Texture& operator=(const Texture& texture) = delete;
     virtual ~Texture();
+    // CPU-side deferred GPU writes may still need this image even after its
+    // last recorded submission completed. Retain it until they release it.
+    virtual bool HasDeferredWrites() const { return false; }
 
     TextureCache& texture_cache() const { return texture_cache_; }
 

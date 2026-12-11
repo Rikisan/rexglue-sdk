@@ -29,7 +29,7 @@ union XNotificationKey {
     uint32_t local_id : 16;
     uint32_t version : 9;
     uint32_t mask_index : 6;
-    uint32_t : 1;
+    uint32_t system_only : 1;
   };
 
   constexpr XNotificationKey(XNotificationID notification_id = XNotificationID(0))
@@ -48,9 +48,11 @@ class XNotifyListener : public XObject {
   ~XNotifyListener() override;
 
   uint64_t mask() const { return mask_; }
-  uint32_t max_version() const { return max_version_; }
+  uint32_t max_version() const { return max_version_ & ~kSystemListenerFlag; }
+  bool is_system() const { return (max_version_ & kSystemListenerFlag) != 0; }
 
   void Initialize(uint64_t mask, uint32_t max_version);
+  void Initialize(uint64_t mask, uint32_t max_version, bool is_system);
 
   void EnqueueNotification(XNotificationID id, uint32_t data);
   bool DequeueNotification(XNotificationID* out_id, uint32_t* out_data);
@@ -73,6 +75,10 @@ class XNotifyListener : public XObject {
   // order is the order they're read in.
   Notifications notifications_;
   uint64_t mask_ = 0;
+  // Versions are 0..10. Pack the flag into their unused high bit to retain the
+  // object layout and serialized record length. Old states decode as ordinary
+  // listeners; ordinary listeners still save exactly the same version word.
+  static constexpr uint32_t kSystemListenerFlag = 0x80000000u;
   uint32_t max_version_ = 0;
 };
 

@@ -8,6 +8,9 @@ add_executable(unit_tests
     memory/read_watch_test.cpp
     memory/range_access_test.cpp
     kernel/object_table_test.cpp
+    kernel/profile_setting_file_test.cpp
+    kernel/session_stats_test.cpp
+    kernel/notify_listener_test.cpp
     kernel/speaker_config_test.cpp
     kernel/workspace_test.cpp
     kernel/bug_check_test.cpp
@@ -41,6 +44,9 @@ add_executable(unit_tests
     kernel/socket_bind_port_test.cpp
     kernel/critical_section_test.cpp
     core/cvar_test.cpp
+    launcher/settings_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/launcher/launcher_settings.cpp
+    ${PROJECT_SOURCE_DIR}/src/launcher/launcher_manifest.cpp
     core/fiber_test.cpp
     core/filesystem_test.cpp
     core/content_device_test.cpp
@@ -113,6 +119,7 @@ add_executable(unit_tests
     codegen/output_stamp_test.cpp
     codegen/manifest_stamp_test.cpp
     codegen/reservation_sections_test.cpp
+    codegen/jump_table_test.cpp
     graphics/alu_parse_test.cpp
     graphics/fetch_parse_test.cpp
     graphics/register_file_test.cpp
@@ -138,6 +145,7 @@ add_executable(unit_tests
     graphics/vertex_fetch_range_test.cpp
     graphics/tiled_draw_survey_test.cpp
     graphics/gpu_completion_timeline_test.cpp
+    graphics/shader_load_memo_test.cpp
     graphics/float_constant_runs_test.cpp
     graphics/register_writes_test.cpp
     graphics/register_groups_test.cpp

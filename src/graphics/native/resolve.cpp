@@ -65,6 +65,23 @@ REXCVAR_DEFINE_BOOL(native_resolve_into_textures_direct, true, "GPU",
                     "target straight into the texture, without the resolve's own image in "
                     "between (as xenos); off: through the image, as before")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_resolve_memory_lazy, false, "GPU",
+                    "Native renderer at resolution scale 1, with native_resolve_into_textures: "
+                    "a colour resolve copied into its texture as it is (one sample, the target's "
+                    "format), or a depth one drawn into its texture "
+                    "(native_resolve_depth_into_textures_direct; its stencil kept aside), writes "
+                    "the guest memory later, from that texture: when something reads the memory "
+                    "(a texture load, vertices, "
+                    "memexport), before another resolve over it, or a few frames on; not at "
+                    "all when the next resolve writes the same range again. Off: written at once")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_resolve_front_buffer_present, true, "GPU",
+                    "With native_resolve_into_textures: once the present has found a resolve at "
+                    "the front buffer, only colour resolves to the recent front buffers keep an "
+                    "image for the present; other large ones (a game's intermediate passes) are "
+                    "copied straight into their textures. Off: every colour resolve of at least "
+                    "640x360 keeps an image (as before)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::native {
 
@@ -88,7 +105,15 @@ enum LogReason : uint32_t {
   kLogNoPass = 1u << 7,
   // Not a defect: the first depth copy into a texture, for the log.
   kLogDepthPlaced = 1u << 8,
+  // Not a defect: present candidates narrowed to the front buffers.
+  kLogFrontBufferPresent = 1u << 9,
+  // native_resolve_memory_lazy: a deferred write couldn't be done.
+  kLogLazyLost = 1u << 10,
 };
+
+// Frames the present may go without finding a resolve at the front buffer
+// before every large colour resolve is a present candidate again.
+constexpr uint64_t kFrontBufferPresentFrames = 120;
 
 // One image per destination address and host format: a game resolving
 // depth and colour to the same memory (Perfect Dark Zero's shadow map and
@@ -215,6 +240,10 @@ void Resolver::Shutdown() {
     shared_memory_->UnregisterGlobalWatch(memory_watch_);
     memory_watch_ = nullptr;
   }
+  // The GPU has been waited for; nothing reads the memory any more.
+  deferred_writes_.clear();
+  UpdateDeferredWritesPending();
+  deferred_writes_allowed_ = false;
   pass_.Shutdown();
   pass_ready_ = false;
   memory_pass_.Shutdown();
@@ -235,11 +264,131 @@ void Resolver::Shutdown() {
   BeginChange();
   NoteChange(0, UINT32_MAX);
   present_address_ = UINT32_MAX;
+  for (uint32_t& address : recent_front_buffers_) {
+    address = UINT32_MAX;
+  }
+  front_buffer_resolved_frame_ = 0;
   logged_ = 0;
   stats_ = {};
   texture_cache_ = nullptr;
   submitter_ = nullptr;
   render_targets_ = nullptr;
+}
+
+void Resolver::NoteSwap(uint32_t front_buffer, bool resolved_there, uint64_t frame) {
+  front_buffer &= 0x1FFFFFFF;
+  // Most recent first, each address once.
+  size_t i = 0;
+  while (i + 1 < kRecentFrontBuffers && recent_front_buffers_[i] != front_buffer) {
+    ++i;
+  }
+  for (; i; --i) {
+    recent_front_buffers_[i] = recent_front_buffers_[i - 1];
+  }
+  recent_front_buffers_[0] = front_buffer;
+  if (resolved_there) {
+    front_buffer_resolved_frame_ = frame;
+  }
+}
+
+bool Resolver::IsPresentCandidate(uint32_t dest_base, uint64_t frame) const {
+  if (!REXCVAR_GET(native_resolve_front_buffer_present) || !front_buffer_resolved_frame_ ||
+      frame > front_buffer_resolved_frame_ + kFrontBufferPresentFrames) {
+    return true;
+  }
+  for (uint32_t address : recent_front_buffers_) {
+    if (address == dest_base) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool Resolver::RecordDeferredWrite(const DeferredMemoryWrite& deferred) {
+  uint32_t width = 0, height = 0;
+  VkImageView view = texture_cache_ ? texture_cache_->PrepareResolveSnapshot(
+                                          deferred.snapshot.get(), width, height)
+                                    : VK_NULL_HANDLE;
+  const bool recorded =
+      view != VK_NULL_HANDLE &&
+      (deferred.write.depth
+           ? memory_pass_.ExecuteDeferredDepth(deferred.write, view, width, height,
+                                              deferred.stencil)
+           : memory_pass_.ExecuteDeferred(deferred.write, view, width, height));
+  if (!recorded) {
+    ++stats_.lazy_lost;
+    LogOnce(kLogLazyLost,
+            "a deferred resolve memory write failed; retained for retry "
+            "(native_resolve_memory_lazy)");
+    return false;
+  }
+  // A retired texture is no longer tracked by MarkAsUsed. Hold the lease
+  // through GPU completion too, so eviction cannot destroy its recorded view.
+  submitter_->DestroyAfter([snapshot = deferred.snapshot]() {});
+  return true;
+}
+
+void Resolver::UpdateDeferredWritesPending() {
+  if (shared_memory_) {
+    shared_memory_->SetDeferredGpuWritesPending(!deferred_writes_.empty());
+  }
+}
+
+void Resolver::FlushDeferredWrites(uint32_t start, uint32_t length) {
+  const uint64_t end = uint64_t(start) + length;
+  bool any = false;
+  for (size_t i = 0; i < deferred_writes_.size();) {
+    const ResolveMemory::DeferredWrite& write = deferred_writes_[i].write;
+    if (write.written_start >= end ||
+        uint64_t(write.written_start) + write.written_length <= start) {
+      ++i;
+      continue;
+    }
+    if (!RecordDeferredWrite(deferred_writes_[i])) {
+      ++i;  // Keep the data and retry rather than silently losing the write.
+      continue;
+    }
+    deferred_writes_.erase(deferred_writes_.begin() + ptrdiff_t(i));
+    ++stats_.lazy_flushed_read;
+    any = true;
+  }
+  if (any) {
+    UpdateDeferredWritesPending();
+  }
+}
+
+void Resolver::FlushAllDeferredWrites() {
+  for (size_t i = 0; i < deferred_writes_.size();) {
+    if (!RecordDeferredWrite(deferred_writes_[i])) {
+      ++i;
+      continue;
+    }
+    deferred_writes_.erase(deferred_writes_.begin() + ptrdiff_t(i));
+    ++stats_.lazy_flushed_age;
+  }
+  UpdateDeferredWritesPending();
+}
+
+void Resolver::AgeDeferredWrites(uint64_t frame) {
+  // Older than this many frames: recorded.
+  constexpr uint64_t kMaxDeferredFrames = 3;
+  bool any = false;
+  for (size_t i = 0; i < deferred_writes_.size();) {
+    if (deferred_writes_[i].frame + kMaxDeferredFrames > frame) {
+      ++i;
+      continue;
+    }
+    if (!RecordDeferredWrite(deferred_writes_[i])) {
+      ++i;
+      continue;
+    }
+    deferred_writes_.erase(deferred_writes_.begin() + ptrdiff_t(i));
+    ++stats_.lazy_flushed_age;
+    any = true;
+  }
+  if (any) {
+    UpdateDeferredWritesPending();
+  }
 }
 
 void Resolver::LogOnce(uint32_t reason_bit, const char* message) {
@@ -771,16 +920,94 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
   // The guest's bytes into the shared memory (all the copy commands), before
   // the clears below.
   bool written_to_memory = false;
+  // native_resolve_memory_lazy: deferred writes this resolve's memory write
+  // meets. One of the same range is dropped (written over); any other is
+  // recorded first (its other bytes stay). Traces read the memory as it is:
+  // all first.
+  size_t superseded_index = SIZE_MAX;
+  const bool trace_active = TraceWriter::active() != nullptr;
+  const bool writes_memory =
+      memory_pass_ready_ && (copy_control.copy_command == xenos::CopyCommand::kRaw ||
+                             copy_control.copy_command == xenos::CopyCommand::kConvert ||
+                             copy_control.copy_command == xenos::CopyCommand::kConvertTo1111);
+  if (!deferred_writes_.empty() && (writes_memory || trace_active)) {
+    if (trace_active) {
+      FlushAllDeferredWrites();
+    } else {
+      draw_util::ResolveInfo overlap_info;
+      if (draw_util::GetResolveInfo(regs, memory, 1, 1, xenos::kEdramTileCount, false, false,
+                                    overlap_info) &&
+          overlap_info.copy_dest_extent_length) {
+        const uint32_t new_start = overlap_info.copy_dest_extent_start;
+        const uint64_t new_end = uint64_t(new_start) + overlap_info.copy_dest_extent_length;
+        const ResolveWriteCoverage coverage = {
+            overlap_info.copy_dest_base, overlap_info.copy_dest_coordinate_info.packed,
+            uint32_t(overlap_info.coordinate_info.width_div_8), overlap_info.height_div_8,
+            overlap_info.copy_dest_info.value};
+        for (size_t i = 0; i < deferred_writes_.size();) {
+          const ResolveMemory::DeferredWrite& write = deferred_writes_[i].write;
+          const uint64_t write_end = uint64_t(write.written_start) + write.written_length;
+          if (write.written_start >= new_end || write_end <= new_start) {
+            ++i;
+            continue;
+          }
+          // Equal tiled byte bounds can still describe different rectangles.
+          // Keep the old write until the new copy is successfully prepared.
+          if (write.written_start == new_start && write_end == new_end &&
+              write.coverage == coverage) {
+            superseded_index = i++;
+            continue;
+          }
+          if (!RecordDeferredWrite(deferred_writes_[i])) {
+            return;  // Do not overwrite the retained pixels on failure.
+          }
+          ++stats_.lazy_flushed_partial;
+          deferred_writes_.erase(deferred_writes_.begin() + ptrdiff_t(i));
+          if (superseded_index != SIZE_MAX && superseded_index > i) {
+            --superseded_index;
+          }
+        }
+        UpdateDeferredWritesPending();
+      }
+    }
+  }
+  ResolveMemory::DeferredWrite deferred_memory;
+  // Depth too when the resolve pass draws it into its texture (the depth the
+  // write is made from later; the stencil is kept aside).
+  const bool may_defer_memory =
+      REXCVAR_GET(native_resolve_memory_lazy) && deferred_writes_allowed_ && !trace_active &&
+      texture_cache_ && (!is_depth || texture_cache_->resolve_depth_draw_enabled()) &&
+      source->scale4 == kScale4Min &&
+      REXCVAR_GET(native_resolve_into_textures) && !REXCVAR_GET(native_sample_resolved_images) &&
+      (copy_control.copy_command == xenos::CopyCommand::kRaw ||
+       copy_control.copy_command == xenos::CopyCommand::kConvert);
+  // The copy into the texture this resolve made as the target holds it (for
+  // a deferred memory write to be done from it later).
+  NativeTextureCache::ResolveCopy exact_copy_result = NativeTextureCache::ResolveCopy::kCount;
+  NativeTextureCache::ResolveDestination exact_copy_destination;
   if (memory_pass_ready_ && (copy_control.copy_command == xenos::CopyCommand::kRaw ||
                              copy_control.copy_command == xenos::CopyCommand::kConvert ||
                              copy_control.copy_command == xenos::CopyCommand::kConvertTo1111)) {
     uint32_t written_start, written_length;
-    if (memory_pass_.Resolve(regs, memory, *source, written_start, written_length)) {
+    if (memory_pass_.Resolve(regs, memory, *source, written_start, written_length,
+                             may_defer_memory ? &deferred_memory : nullptr)) {
       written_to_memory = true;
       // Valid and watched; textures loaded from it outdated.
       shared_memory_->RangeWrittenByGpu(written_start, written_length);
+      // frame_stats_interval: whether anything reads these bytes.
+      shared_memory_->NoteResolveWrite(written_start, written_length);
       memory_written_start_out = written_start;
       memory_written_length_out = written_length;
+    }
+  }
+  if (superseded_index != SIZE_MAX) {
+    if (written_to_memory) {
+      deferred_writes_.erase(deferred_writes_.begin() + ptrdiff_t(superseded_index));
+      ++stats_.lazy_superseded;
+      UpdateDeferredWritesPending();
+    } else {
+      // A failed / unsupported new copy cannot supersede the old contents.
+      return;
     }
   }
 
@@ -920,8 +1147,21 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
         destination_sampled = texture_cache_->HasResolveDestinationTexture(destination);
       }
       // A colour resolve the present may show (PresentFrame: the front buffer's,
-      // or the last one of at least 640x360).
-      const bool present_candidate = !is_depth && width >= 640 && height >= 360;
+      // or the last one of at least 640x360; with
+      // native_resolve_front_buffer_present, once the title resolves into its
+      // front buffer, only one to a recent front buffer).
+      const bool large_color = !is_depth && width >= 640 && height >= 360;
+      const bool present_candidate = large_color && IsPresentCandidate(dest_base, frame);
+      if (large_color && !present_candidate) {
+        ++stats_.not_present_candidates;
+        if (!(logged_ & kLogFrontBufferPresent)) {
+          logged_ |= kLogFrontBufferPresent;
+          REXGPU_INFO(
+              "Native renderer: present candidates narrowed to the recent front buffers "
+              "(native_resolve_front_buffer_present), the first other resolve {}x{} at {:08X}",
+              width, height, dest_base);
+        }
+      }
       // An image of an earlier resolve there is outdated when this one writes
       // none.
       auto drop_earlier_image = [&]() {
@@ -961,6 +1201,41 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
               command_buffer, destination, source->image, source->vk_format, false,
               dest_info.copy_dest_swap != 0);
           ++stats_.into_textures[size_t(result)];
+          exact_copy_result = result;
+          exact_copy_destination = destination;
+        }
+      }
+      // native_resolve_depth_into_textures_direct: a depth resolve the texture
+      // takes as the pass converts it is drawn by the pass straight into the
+      // texture, without an image in between (at 1x nothing else reads a depth
+      // one).
+      if (!drop && into_textures && written_to_memory && destination_sampled && is_depth &&
+          use_pass && pass_possible && texture_cache_->resolve_depth_draw_enabled()) {
+        const Rect draw_rect = ScaleRect(source_rect, source->scale4);
+        const uint32_t draw_sample_mask = HostSampleMask(
+            kSampleMasks[uint32_t(copy_control.copy_sample_select) & 7], source->msaa);
+        NativeTextureCache::ResolveCopy result = texture_cache_->DrawResolveIntoTexture(
+            destination, dest_format,
+            [&](VkImage image, VkImageView view, VkFramebuffer* framebuffer,
+                VkImageLayout* layout, uint32_t image_width, uint32_t image_height) {
+              ResolvePass::Target target;
+              target.image = image;
+              target.view = view;
+              target.framebuffer = framebuffer;
+              target.layout = layout;
+              target.format = dest_format;
+              target.width = image_width;
+              target.height = image_height;
+              return pass_.DrawInto(*source, target, draw_rect, scale, draw_sample_mask);
+            });
+        if (result == NativeTextureCache::ResolveCopy::kCopied ||
+            result == NativeTextureCache::ResolveCopy::kNotMarked) {
+          exact_copy_result = result;
+          exact_copy_destination = destination;
+          drop = true;
+          ++stats_.depth_drawn;
+          ++stats_.into_textures[size_t(result)];
+          drop_earlier_image();
         }
       }
       ResolvedTexture* texture =
@@ -1074,6 +1349,11 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
                 command_buffer, destination, texture->image, texture->vk_format, is_depth,
                 texture->red_blue_swapped);
             ++stats_.into_textures[size_t(result)];
+            // The image a plain copy of the target's pixels (as the texture now).
+            if (!is_depth && !use_pass && same_format) {
+              exact_copy_result = result;
+              exact_copy_destination = destination;
+            }
           }
         }
         if (is_depth && !(logged_ & kLogDepthPlaced)) {
@@ -1086,10 +1366,47 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
               source_rect.bottom, texture->dest_pitch_aligned, uint32_t(texture->dest_endian),
               texture->placeable ? "" : "not ");
         }
-        if (!is_depth && width >= 640 && height >= 360) {
+        if (present_candidate) {
           present_address_ = dest_base;
         }
       }
+    }
+  }
+
+  // native_resolve_memory_lazy: the memory write kept for later when the
+  // texture now holds the target's pixels as they are, else done now (the
+  // target still holds them: the clears come below).
+  if (deferred_memory.valid) {
+    // Depth: the texture holds it as floats (R32); the stencil kept aside.
+    std::shared_ptr<const void> snapshot =
+        exact_copy_result == NativeTextureCache::ResolveCopy::kCopied &&
+                deferred_memory.depth == is_depth
+            ? texture_cache_->GetResolveSnapshot(
+                  exact_copy_destination,
+                  deferred_memory.depth ? VK_FORMAT_R32_SFLOAT : source->vk_format,
+                  deferred_memory.width, deferred_memory.height)
+            : nullptr;
+    VkBuffer stencil = VK_NULL_HANDLE;
+    if (snapshot && deferred_memory.depth) {
+      stencil = memory_pass_.SnapshotStencil(*source, deferred_memory,
+                                             exact_copy_destination.base);
+      if (stencil == VK_NULL_HANDLE) {
+        snapshot = nullptr;
+      }
+    }
+    if (snapshot) {
+      DeferredMemoryWrite deferred;
+      deferred.write = deferred_memory;
+      deferred.destination = exact_copy_destination;
+      deferred.snapshot = snapshot;
+      deferred.stencil = stencil;
+      deferred.frame = frame;
+      deferred_writes_.push_back(deferred);
+      ++stats_.lazy_deferred;
+      UpdateDeferredWritesPending();
+    } else {
+      memory_pass_.ExecuteDeferred(deferred_memory, *source);
+      ++stats_.lazy_written_at_once;
     }
   }
 

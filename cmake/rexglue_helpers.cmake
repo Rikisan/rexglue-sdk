@@ -575,7 +575,9 @@ function(rexglue_add_launcher game_target)
     endif()
 
     # The launcher's files, copied on every build (a custom target always runs),
-    # so an edit of launcher.toml shows at the next build.
+    # so an edit of launcher.toml shows at the next build. This includes the
+    # maintainer's launcher/defaults/*.toml snapshots as-is; never generate
+    # them from the mutable settings/ files during a build.
     set(_dest "${_out}/launcher")
     add_custom_target(${_target}_files
         COMMAND ${CMAKE_COMMAND} -E make_directory "${_dest}/fonts"

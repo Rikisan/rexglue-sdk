@@ -1212,6 +1212,46 @@ std::string EditConfigText(std::string_view text, const std::vector<ConfigEdit>&
   return out;
 }
 
+std::string RemoveConfigKeys(std::string_view text, const std::vector<std::string>& keys) {
+  if (keys.empty()) {
+    return std::string(text);
+  }
+  std::string out;
+  for (size_t begin = 0; begin < text.size();) {
+    size_t end = text.find('\n', begin);
+    end = end == std::string_view::npos ? text.size() : end + 1;
+    const auto first = text.find_first_not_of(" \t\r\n", begin);
+    if (first < end && text[first] == '[') {
+      // Everything after the first real table header belongs to tables.
+      out.append(text.substr(begin));
+      break;
+    }
+    toml::table statement;
+    for (;;) {
+      try {
+        statement = toml::parse(text.substr(begin, end - begin));
+        break;
+      } catch (const toml::parse_error&) {
+        if (end == text.size()) {
+          throw;
+        }
+        // A multiline string/array is one assignment. Never mistake its
+        // continuation lines for keys or table headers. Parsing statements
+        // separately also lets us remove every occurrence of a repeated key.
+        const size_t newline = text.find('\n', end);
+        end = newline == std::string_view::npos ? text.size() : newline + 1;
+      }
+    }
+    const bool remove = std::any_of(keys.begin(), keys.end(),
+                                    [&](const auto& key) { return statement.contains(key); });
+    if (!remove) {
+      out.append(text.substr(begin, end - begin));
+    }
+    begin = end;
+  }
+  return out;
+}
+
 std::vector<ConfigLoadReport> GetConfigLoadReports() {
   std::lock_guard lock(g_config_reports_mutex);
   return g_config_reports;

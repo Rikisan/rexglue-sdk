@@ -191,20 +191,29 @@ void Shaders::Shutdown() {
   for (auto& shaders : shaders_) {
     shaders.clear();
   }
+  load_memo_.Clear();
   translator_.reset();
   vulkan_device_ = nullptr;
 }
 
 vulkan::VulkanShader* Shaders::Load(xenos::ShaderType shader_type, const uint32_t* host_address,
                                     uint32_t dword_count) {
-  const uint64_t hash = XXH3_64bits(host_address, size_t(dword_count) * sizeof(uint32_t));
+  // Hashed (and the shader made) from the memo's copy of the words.
+  return load_memo_.FindOrLoad(shader_type, host_address, dword_count, [&](const uint32_t* words) {
+    return LoadHashed(shader_type, words, dword_count,
+                      XXH3_64bits(words, size_t(dword_count) * sizeof(uint32_t)));
+  });
+}
+
+vulkan::VulkanShader* Shaders::LoadHashed(xenos::ShaderType shader_type, const uint32_t* words,
+                                          uint32_t dword_count, uint64_t hash) {
   auto& shaders = shaders_[shader_type == xenos::ShaderType::kPixel ? 1 : 0];
   auto it = shaders.find(hash);
   if (it != shaders.end()) {
     return it->second.get();
   }
-  auto shader = std::make_unique<vulkan::VulkanShader>(vulkan_device_, shader_type, hash,
-                                                       host_address, dword_count);
+  auto shader = std::make_unique<vulkan::VulkanShader>(vulkan_device_, shader_type, hash, words,
+                                                       dword_count);
   // Analysed now: the base command processor reads the memory export use and
   // frame traces the microcode.
   shader->AnalyzeUcode(ucode_disasm_buffer_);

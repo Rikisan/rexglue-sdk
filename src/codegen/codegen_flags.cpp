@@ -35,8 +35,9 @@ REXCVAR_DEFINE_UINT32(progress_log_frequency, 100, "Codegen",
 //=============================================================================
 
 REXCVAR_DEFINE_STRING(analysis_report, "", "Codegen",
-                      "Write every analyzed function (address, size, source) to this file, so "
-                      "two SDK versions or configs can be compared; empty disables");
+                      "Write every analyzed function (address, size, source) and jump table "
+                      "(bctr, table, entries, index register, targets) to this file, so two SDK "
+                      "versions or configs can be compared; empty disables");
 
 REXCVAR_DEFINE_UINT32(max_discovery_iterations, 1000, "Codegen",
                       "Max iterations for function discovery convergence")

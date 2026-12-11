@@ -38,3 +38,24 @@ extensions are available. Unsupported devices disable markers. The existing
 `REX_TEST_GPU_LOSS_AT_FRAME` hook is simulated and does not reset the driver;
 it deliberately avoids NV checkpoint queries on a healthy device. A report's
 first unconfirmed operation is a candidate, not proof of the faulting draw.
+
+## Guest waits: Sleep(0) loops and the command-ring space wait
+
+| Setting | Default | When it changes | Effect |
+|---|---|---|---|
+| `kernel_zero_delay_pause_spins` | `0` | live | A guest delay of zero (`Sleep(0)`: a non-alertable `KeDelayExecutionThread` with a zero interval) yields the host thread to the scheduler, which can hand the core away and come back late. 1–4096: that many CPU pauses instead (`rex::thread::SpinPause`), with a real yield on every 8th zero delay in a row of a thread. For games whose threads poll each other in `Sleep(0)` loops: the waiting thread sees the event microseconds after it happens. Threads at below-normal priority keep their 100 µs sleep. 0: always yield. |
+
+With `frame_stats_interval`, a line `Guest zero delays: N a frame, M yielded to the host scheduler` follows the
+frame statistics when guest threads delayed by zero in that window. Thousands a frame point at a polling loop
+whose pause decides how soon the waiting thread reacts; compare the frame time with
+`kernel_zero_delay_pause_spins` at 0 and at 64 in the same scene.
+
+The XDK's `BlockUntilRingSpace` polls a small function until the command processor has freed enough of the
+command ring. That poll is a few nops, so the game's render thread spins flat out while the emulated GPU is behind.
+A title hooks it with `REX_GPU_RING_WAIT_HOOK(<poll function>, <mode>)` (`rex/system/gpu_ring_wait.h`): the
+original poll runs, then, while it asks to keep waiting, `rex::system::PauseGpuRingWaitPoll(mode)` pauses by the
+title's own setting: `0` none (as on the console), `1` yield the core, `2` sleep 200 µs, `3` 64 CPU pauses (the
+thread keeps its core and sees the freed space soonest; best where the render thread limits the frame, possibly
+worse on CPUs with few cores, where the yield would let other threads run). The title keeps its setting's name,
+default and launcher row; a hook with more to do (statistics) calls `PauseGpuRingWaitPoll` itself.
+

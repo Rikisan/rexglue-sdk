@@ -15,6 +15,7 @@ set(CODEGEN_CORE_SOURCES
     function_graph.cpp
     caller_registers.cpp
     function_scanner.cpp
+    jump_table_bounds.cpp
     sig_scanner.cpp
     vtable_scanner.cpp
     binary_view.cpp

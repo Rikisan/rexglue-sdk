@@ -387,6 +387,13 @@ set(REXGLUE_PGO_DIR "${CMAKE_SOURCE_DIR}/pgo" CACHE PATH
     "REXGLUE_PGO: where GENERATE writes raw profiles (raw/) and the merged profile goes")
 set(REXGLUE_PGO_PROFILE "${REXGLUE_PGO_DIR}/rexglue.profdata" CACHE FILEPATH
     "REXGLUE_PGO=USE: the merged profile (llvm-profdata merge, target pgo-merge)")
+# Instrumented counters are plain increments: a loop several threads run at once
+# loses counts (a kernel loop run on three threads showed 14 of its 32
+# iterations a call).
+# Atomic increments count right but slow the instrumented game down; for
+# profiles read as analysis, not needed to train PGO.
+option(REXGLUE_PGO_ATOMIC_COUNTERS
+    "REXGLUE_PGO=GENERATE and REXGLUE_RECOMP_PGO=generate: atomic profile counters (-fprofile-update=atomic)" OFF)
 set(_rex_gnu_clang OFF)
 if(CMAKE_CXX_COMPILER_ID MATCHES "^(Apple)?Clang$" AND
    NOT CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
@@ -423,6 +430,9 @@ if(NOT REXGLUE_PGO STREQUAL "OFF")
         # across runs; written when the process exits normally.
         add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-generate=${REXGLUE_PGO_DIR}/raw>")
         add_link_options("-fprofile-generate=${REXGLUE_PGO_DIR}/raw")
+        if(REXGLUE_PGO_ATOMIC_COUNTERS)
+            add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-update=atomic>")
+        endif()
         # REX_PGO_REGISTER_MODULE (rex/pgo.h): each module's writer for the app's hard exit.
         add_compile_definitions(REXGLUE_PGO_GENERATE)
     elseif(REXGLUE_PGO STREQUAL "USE")

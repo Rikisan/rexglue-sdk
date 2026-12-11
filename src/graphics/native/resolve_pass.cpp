@@ -411,38 +411,69 @@ VkPipeline ResolvePass::GetPipeline(bool src_depth, bool src_multisampled, VkFor
   return pipeline;
 }
 
-VkFramebuffer ResolvePass::GetFramebuffer(ResolvedTexture& dest, VkRenderPass render_pass) {
-  if (dest.framebuffer != VK_NULL_HANDLE) {
-    return dest.framebuffer;
+VkFramebuffer ResolvePass::GetFramebuffer(const Target& dest, VkRenderPass render_pass) {
+  if (*dest.framebuffer != VK_NULL_HANDLE) {
+    return *dest.framebuffer;
+  }
+  if (render_pass == VK_NULL_HANDLE) {
+    return VK_NULL_HANDLE;
   }
   VkFramebufferCreateInfo framebuffer_info = {};
   framebuffer_info.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
   framebuffer_info.renderPass = render_pass;
   framebuffer_info.attachmentCount = 1;
   framebuffer_info.pAttachments = &dest.view;
-  framebuffer_info.width = dest.host_width;
-  framebuffer_info.height = dest.host_height;
+  framebuffer_info.width = dest.width;
+  framebuffer_info.height = dest.height;
   framebuffer_info.layers = 1;
   const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
   if (vulkan_device->functions().vkCreateFramebuffer(vulkan_device->device(), &framebuffer_info,
-                                                     nullptr, &dest.framebuffer) != VK_SUCCESS) {
-    dest.framebuffer = VK_NULL_HANDLE;
+                                                     nullptr, dest.framebuffer) != VK_SUCCESS) {
+    *dest.framebuffer = VK_NULL_HANDLE;
     LogOnce(kLogFramebuffer, "failed to create a resolve framebuffer");
   }
-  return dest.framebuffer;
+  return *dest.framebuffer;
 }
 
 bool ResolvePass::Draw(RenderTarget& src, ResolvedTexture& dest, const Rect& host_rect,
                        float scale, uint32_t sample_mask, int32_t source_x, int32_t source_y) {
-  if (!submitter_ || host_rect.empty() || !dest.attachment) {
+  if (!dest.attachment) {
+    return false;
+  }
+  Target target;
+  target.image = dest.image;
+  target.view = dest.view;
+  target.framebuffer = &dest.framebuffer;
+  target.layout = &dest.layout;
+  target.format = dest.vk_format;
+  target.width = dest.host_width;
+  target.height = dest.host_height;
+  return DrawInto(src, target, host_rect, scale, sample_mask, source_x, source_y);
+}
+
+bool ResolvePass::DrawInto(RenderTarget& src, const Target& dest, const Rect& host_rect,
+                           float scale, uint32_t sample_mask, int32_t source_x,
+                           int32_t source_y) {
+  if (!submitter_ || host_rect.empty() || dest.image == VK_NULL_HANDLE ||
+      dest.view == VK_NULL_HANDLE || !dest.framebuffer || !dest.layout || !dest.width ||
+      !dest.height) {
+    return false;
+  }
+  // Within the image (a texture can be a few texels smaller than the resolve).
+  Rect clipped = host_rect;
+  clipped.left = std::max(clipped.left, int32_t(0));
+  clipped.top = std::max(clipped.top, int32_t(0));
+  clipped.right = std::min(clipped.right, int32_t(dest.width));
+  clipped.bottom = std::min(clipped.bottom, int32_t(dest.height));
+  if (clipped.empty()) {
     return false;
   }
   bool multisampled = src.samples != VK_SAMPLE_COUNT_1_BIT;
-  VkPipeline pipeline = GetPipeline(src.depth, multisampled, dest.vk_format);
+  VkPipeline pipeline = GetPipeline(src.depth, multisampled, dest.format);
   if (pipeline == VK_NULL_HANDLE) {
     return false;
   }
-  VkRenderPass render_pass = GetRenderPass(dest.vk_format);
+  VkRenderPass render_pass = GetRenderPass(dest.format);
   VkFramebuffer framebuffer = GetFramebuffer(dest, render_pass);
   const Source* source = GetSource(src);
   if (framebuffer == VK_NULL_HANDLE || !source) {
@@ -458,24 +489,24 @@ bool ResolvePass::Draw(RenderTarget& src, ResolvedTexture& dest, const Rect& hos
                               src.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
                                         : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   // A new destination is cleared first: the pass draws only the rectangle.
-  TransitionTrackedImage(dfn, command_buffer, dest.image, VK_IMAGE_ASPECT_COLOR_BIT, dest.layout,
+  TransitionTrackedImage(dfn, command_buffer, dest.image, VK_IMAGE_ASPECT_COLOR_BIT, *dest.layout,
                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
   VkRenderPassBeginInfo begin_info = {};
   begin_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
   begin_info.renderPass = render_pass;
   begin_info.framebuffer = framebuffer;
-  begin_info.renderArea.extent = {dest.host_width, dest.host_height};
+  begin_info.renderArea.extent = {dest.width, dest.height};
   command_buffer->CmdVkBeginRenderPass(&begin_info, VK_SUBPASS_CONTENTS_INLINE);
   command_buffer->CmdVkBindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
   VkViewport viewport = {};
-  viewport.width = float(dest.host_width);
-  viewport.height = float(dest.host_height);
+  viewport.width = float(dest.width);
+  viewport.height = float(dest.height);
   viewport.maxDepth = 1.0f;
   command_buffer->CmdVkSetViewport(0, 1, &viewport);
   VkRect2D scissor;
-  scissor.offset = {host_rect.left, host_rect.top};
-  scissor.extent = {uint32_t(host_rect.right - host_rect.left),
-                    uint32_t(host_rect.bottom - host_rect.top)};
+  scissor.offset = {clipped.left, clipped.top};
+  scissor.extent = {uint32_t(clipped.right - clipped.left),
+                    uint32_t(clipped.bottom - clipped.top)};
   command_buffer->CmdVkSetScissor(0, 1, &scissor);
   command_buffer->CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1,
                                           &source->set, 0, nullptr);

@@ -48,7 +48,38 @@ REXCVAR_DEFINE_BOOL(ignore_thread_priorities, true, "Kernel",
 REXCVAR_DEFINE_BOOL(ignore_thread_affinities, true, "Kernel",
                     "Ignores game-specified thread affinities");
 
+REXCVAR_DEFINE_INT32(kernel_zero_delay_pause_spins, 0, "Kernel",
+                     "A guest delay of zero (Sleep(0): a non-alertable KeDelayExecutionThread "
+                     "with a zero interval) yields the host thread to the scheduler, which can "
+                     "hand the core away and come back late. 1-4096: that many CPU pauses "
+                     "instead, with a real yield on every 8th zero delay in a row of a thread; "
+                     "for games that poll in Sleep(0) loops. 0: always yield")
+    .range(0, 4096)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 namespace rex::system {
+
+namespace {
+
+// Zero delays (Sleep(0)) counted while frame statistics ask for them.
+std::atomic<bool> zero_delays_counted{false};
+std::atomic<uint64_t> zero_delays{0};
+std::atomic<uint64_t> zero_delay_yields{0};
+// Zero delays of this thread in a row since its last yield or other delay.
+thread_local uint32_t zero_delays_in_row = 0;
+// With kernel_zero_delay_pause_spins: one zero delay in this many yields.
+constexpr uint32_t kZeroDelayYieldEvery = 8;
+
+}  // namespace
+
+void XThread::SetZeroDelayCounting(bool enabled) {
+  zero_delays_counted.store(enabled, std::memory_order_relaxed);
+}
+
+void XThread::TakeZeroDelayCounts(uint64_t& delays, uint64_t& yields) {
+  delays = zero_delays.exchange(0, std::memory_order_relaxed);
+  yields = zero_delay_yields.exchange(0, std::memory_order_relaxed);
+}
 
 const uint32_t XAPC::kSize;
 const uint32_t XAPC::kDummyKernelRoutine;
@@ -1161,11 +1192,33 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable, uint64_t in
   } else {
     if (delay_us == 0) {
       if (priority_ <= rex::thread::ThreadPriority::kBelowNormal) {
+        zero_delays_in_row = 0;
         rex::thread::Sleep(std::chrono::microseconds(100));
       } else {
-        rex::thread::MaybeYield();
+        // kernel_zero_delay_pause_spins: a game polling in a Sleep(0) loop sees
+        // what it waits for a few microseconds after it happens, not after the
+        // scheduler gives the core back; every 8th zero delay in a row still
+        // yields, so a thread spinning for long doesn't keep the core from
+        // others.
+        const int32_t pause_spins = REXCVAR_GET(kernel_zero_delay_pause_spins);
+        bool yield = true;
+        if (pause_spins > 0 && ++zero_delays_in_row < kZeroDelayYieldEvery) {
+          rex::thread::SpinPause(uint32_t(pause_spins));
+          yield = false;
+        }
+        if (yield) {
+          zero_delays_in_row = 0;
+          rex::thread::MaybeYield();
+        }
+        if (zero_delays_counted.load(std::memory_order_relaxed)) {
+          zero_delays.fetch_add(1, std::memory_order_relaxed);
+          if (yield) {
+            zero_delay_yields.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
       }
     } else {
+      zero_delays_in_row = 0;
       rex::thread::Sleep(delay);
     }
     CheckTitleTermination();

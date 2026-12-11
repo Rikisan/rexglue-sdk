@@ -879,6 +879,19 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
   if (ranges == nullptr || !count) {
     return true;
   }
+  // Statistics: resolve writes this request reads (not a resolve's own
+  // request of its destination).
+  if (upload_stats_enabled_ && !unread_resolve_writes_.empty() && kind != RequestKind::kResolve) {
+    NoteResolveWriteReads(ranges, count, kind);
+  }
+  // Deferred GPU writes into what is read: recorded before the reader's work.
+  if (deferred_gpu_writes_pending_ && kind != RequestKind::kResolve && deferred_gpu_write_handler_) {
+    for (size_t i = 0; i < count && deferred_gpu_writes_pending_; ++i) {
+      if (ranges[i].second) {
+        deferred_gpu_write_handler_(ranges[i].first, ranges[i].second);
+      }
+    }
+  }
 
   // Lockless fast path: nothing to upload if every requested page is already
   // valid, which is the common case. Writers still change the flags under the
@@ -1226,7 +1239,74 @@ std::string SharedMemory::FormatUploadStats(const UploadStats& stats, size_t fra
                         hot_pages_indices_only_);
   }
   line += fmt::format("; invalidation expansion pages {}", invalidation_page_mask_ + 1);
+  if (stats.resolve_writes && frames) {
+    const double per_frame = 1.0 / double(frames);
+    const uint64_t* read = stats.resolve_writes_read_by_kind;
+    uint64_t read_total = 0;
+    for (uint64_t count : stats.resolve_writes_read_by_kind) {
+      read_total += count;
+    }
+    line += fmt::format(
+        "; resolve writes a frame {:.1f} ({:.2f} MB): requested before the next write over them "
+        "{:.1f} (vertex {:.1f}, index {:.1f}, texture {:.1f}, memexport {:.1f}, other {:.1f}), "
+        "written over unrequested {:.1f} ({:.2f} MB)",
+        double(stats.resolve_writes) * per_frame,
+        double(stats.resolve_write_bytes) * per_frame / double(1 << 20),
+        double(read_total) * per_frame, double(read[size_t(RequestKind::kVertex)]) * per_frame,
+        double(read[size_t(RequestKind::kIndex)]) * per_frame,
+        double(read[size_t(RequestKind::kTexture)]) * per_frame,
+        double(read[size_t(RequestKind::kMemExport)]) * per_frame,
+        double(read[size_t(RequestKind::kOther)]) * per_frame,
+        double(stats.resolve_writes_overwritten_unread) * per_frame,
+        double(stats.resolve_write_bytes_overwritten_unread) * per_frame / double(1 << 20));
+  }
   return line;
+}
+
+void SharedMemory::NoteResolveWrite(uint32_t start, uint32_t length) {
+  if (!upload_stats_enabled_ || !length) {
+    return;
+  }
+  const uint32_t end = start + length;
+  // Earlier writes it covers were never requested: written for nothing.
+  for (size_t i = 0; i < unread_resolve_writes_.size();) {
+    const UnreadResolveWrite& write = unread_resolve_writes_[i];
+    if (write.start >= start && write.end <= end) {
+      ++upload_stats_.resolve_writes_overwritten_unread;
+      upload_stats_.resolve_write_bytes_overwritten_unread += write.end - write.start;
+      unread_resolve_writes_.erase(unread_resolve_writes_.begin() + i);
+    } else {
+      ++i;
+    }
+  }
+  // Bounded: the oldest unrequested ones are forgotten.
+  constexpr size_t kMaxUnreadResolveWrites = 256;
+  if (unread_resolve_writes_.size() >= kMaxUnreadResolveWrites) {
+    unread_resolve_writes_.erase(unread_resolve_writes_.begin());
+  }
+  unread_resolve_writes_.push_back({start, end});
+  ++upload_stats_.resolve_writes;
+  upload_stats_.resolve_write_bytes += length;
+}
+
+void SharedMemory::NoteResolveWriteReads(const std::pair<uint32_t, uint32_t>* ranges,
+                                         size_t count, RequestKind kind) {
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t start = ranges[i].first;
+    const uint32_t end = start + ranges[i].second;
+    if (start >= end) {
+      continue;
+    }
+    for (size_t j = 0; j < unread_resolve_writes_.size();) {
+      const UnreadResolveWrite& write = unread_resolve_writes_[j];
+      if (write.start < end && write.end > start) {
+        ++upload_stats_.resolve_writes_read_by_kind[size_t(kind)];
+        unread_resolve_writes_.erase(unread_resolve_writes_.begin() + j);
+      } else {
+        ++j;
+      }
+    }
+  }
 }
 
 void SharedMemory::PrepareForTraceDownload() {

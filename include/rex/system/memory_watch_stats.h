@@ -55,7 +55,7 @@ class MemoryWatchDiagnostics {
   void AdvanceFrame();
   MemoryWatchSnapshot Take();
   void Request(size_t alias, MemoryWatchSource source, uint32_t pages);
-  void AlreadyArmed(size_t alias, MemoryWatchSource source);
+  void AlreadyArmed(size_t alias, MemoryWatchSource source, uint32_t pages = 1);
   void Arm(size_t alias, MemoryWatchSource source, uint32_t page, uint32_t page_count);
   void Protect(size_t alias, MemoryWatchSource source, MemoryWatchOperation operation,
                uint32_t pages, uint64_t ticks, bool success);

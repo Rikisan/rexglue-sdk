@@ -28,15 +28,21 @@ XNotifyListener::XNotifyListener(KernelState* kernel_state) : XObject(kernel_sta
 XNotifyListener::~XNotifyListener() {}
 
 void XNotifyListener::Initialize(uint64_t mask, uint32_t max_version) {
+  Initialize(mask, max_version, false);
+}
+
+void XNotifyListener::Initialize(uint64_t mask, uint32_t max_version, bool is_system) {
   assert_false(wait_handle_);
 
   // A wait that sees the listener signaled takes the signal, as on the console.
   wait_handle_ = rex::thread::Event::CreateAutoResetEvent(false);
   assert_not_null(wait_handle_);
   mask_ = mask;
-  max_version_ = max_version;
+  max_version_ = (max_version & ~kSystemListenerFlag) | (is_system ? kSystemListenerFlag : 0);
 
-  kernel_state_->RegisterNotifyListener(this);
+  if (kernel_state_) {
+    kernel_state_->RegisterNotifyListener(this);
+  }
 }
 
 void XNotifyListener::EnqueueNotification(XNotificationID id, uint32_t data) {
@@ -46,7 +52,12 @@ void XNotifyListener::EnqueueNotification(XNotificationID id, uint32_t data) {
     return;
   }
   // Ignore if the notification is too new.
-  if (key.version > max_version_) {
+  if (key.version > max_version()) {
+    return;
+  }
+  // Filter before insertion and signalling, including replacement of an
+  // ordinary queued notification with the same area and number.
+  if (key.system_only && !is_system()) {
     return;
   }
   auto global_lock = global_critical_region_.Acquire();
@@ -112,7 +123,8 @@ object_ref<XNotifyListener> XNotifyListener::Restore(KernelState* kernel_state,
 
   auto mask = stream->Read<uint64_t>();
   auto max_version = stream->Read<uint32_t>();
-  notify->Initialize(mask, max_version);
+  notify->Initialize(mask, max_version & ~kSystemListenerFlag,
+                     (max_version & kSystemListenerFlag) != 0);
 
   auto notification_count_ = stream->Read<size_t>();
   for (size_t i = 0; i < notification_count_; i++) {

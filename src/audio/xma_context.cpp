@@ -637,7 +637,9 @@ void XmaContext::StoreContextMerged(const XMA_CONTEXT_DATA& data,
   fresh.input_buffer_read_offset = data.input_buffer_read_offset;
   fresh.error_status = data.error_status;
   fresh.current_buffer = data.current_buffer;
-  fresh.output_buffer_read_offset = data.output_buffer_read_offset;
+  // The output read offset is the title's: the decoder only reads it, so the
+  // value from before this pass would undo an advance the title made meanwhile
+  // (upstream rexglue 7e3ecfa5). Clear() resets it with a plain Store.
 
   fresh.Store(context_ptr);
 }

@@ -599,6 +599,39 @@ class VulkanPresenter final : public Presenter {
   // well as by presenter initialization and shutdown.
   PaintContext paint_context_;
 
+  // present_stats_interval (or frame_stats_interval): how often the presenter
+  // paints, and the graphics card time of its paint command buffers, logged
+  // every interval. Painting thread only (as paint_context_).
+  // Start, before the interface, end.
+  static constexpr uint32_t kPaintStatsQueries = 3;
+  struct PaintStats {
+    bool initialized = false;
+    double interval_seconds = 0.0;
+    VkQueryPool pool = VK_NULL_HANDLE;
+    double ns_per_tick = 0.0;
+    uint64_t valid_mask = 0;
+    // Per paint submission slot: its two timestamps were written.
+    std::vector<uint8_t> slot_written;
+    // Per slot: the stamp before the interface was written in this paint.
+    std::vector<uint8_t> slot_ui_marked;
+    uint64_t paints = 0;
+    uint64_t ui_paints = 0;
+    uint64_t timed = 0;
+    uint64_t ticks = 0;
+    // From the stamp before the interface to the end.
+    uint64_t ui_ticks = 0;
+    std::chrono::steady_clock::time_point window_start;
+  };
+  PaintStats paint_stats_;
+  // After the paint command buffer has begun: the slot's last result read, a
+  // start timestamp written, the window logged when it's over.
+  void BeginPaintStats(VkCommandBuffer command_buffer, size_t slot, size_t slot_count,
+                       bool execute_ui_drawers);
+  // Before the paint command buffer ends.
+  void EndPaintStats(VkCommandBuffer command_buffer, size_t slot);
+  // Where the interface's drawing begins (once a paint).
+  void MarkPaintStatsInterface(VkCommandBuffer command_buffer, size_t slot);
+
 #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
   void* temporal_upscaler_context_ = nullptr;
   uint32_t temporal_upscaler_max_render_width_ = 0;

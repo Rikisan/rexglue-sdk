@@ -257,9 +257,20 @@ void Submitter::ReadGpuTimes(uint64_t completed_submission) {
                                   sizeof(uint64_t) * query_count, gpu_time_stamps_.data(),
                                   sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
       const uint64_t start = gpu_time_stamps_[0] & gpu_time_valid_mask_;
-      const uint64_t total =
-          ((gpu_time_stamps_[1] & gpu_time_valid_mask_) - start) & gpu_time_valid_mask_;
+      const uint64_t end = gpu_time_stamps_[1] & gpu_time_valid_mask_;
+      const uint64_t total = (end - start) & gpu_time_valid_mask_;
       gpu_time_ticks_ += total;
+      // The queue between the previous command buffer of ours and this one
+      // (same queue, in order). An overlap or a wrap reads as a huge value:
+      // only gaps under a second count.
+      if (gpu_time_last_submission_ && done.submission == gpu_time_last_submission_ + 1) {
+        const uint64_t gap = (start - gpu_time_last_end_) & gpu_time_valid_mask_;
+        if (double(gap) * gpu_time_ns_per_tick_ < 1.0e9) {
+          gpu_gap_ticks_ += gap;
+        }
+      }
+      gpu_time_last_submission_ = done.submission;
+      gpu_time_last_end_ = end;
       if (gpu_time_by_kind_) {
         // The marks as offsets from the start; each begins its kind (and
         // pass), up to the next one or the end, in the order the graphics
@@ -422,6 +433,12 @@ uint64_t Submitter::TakeGpuTimeNs() {
   ReadGpuTimes(completed());
   uint64_t ns = uint64_t(double(gpu_time_ticks_) * gpu_time_ns_per_tick_);
   gpu_time_ticks_ = 0;
+  return ns;
+}
+
+uint64_t Submitter::TakeGpuGapNs() {
+  uint64_t ns = uint64_t(double(gpu_gap_ticks_) * gpu_time_ns_per_tick_);
+  gpu_gap_ticks_ = 0;
   return ns;
 }
 

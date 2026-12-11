@@ -16,11 +16,13 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <unordered_map>
 #include <vector>
 
 #include <rex/graphics/native/command_recorder.h>
+#include <rex/graphics/native/resolve_destination.h>
 #include <rex/graphics/native/resolve_image_sharing.h>
 #include <rex/assert.h>
 #include <rex/graphics/pipeline/shader/spirv.h>
@@ -164,16 +166,7 @@ class NativeTextureCache final : public TextureCache {
   // memory layout: a texture made for it exists when one with the key a fetch
   // constant gives (2D, one level, tiled) is of the resolve's size or up to 7
   // texels narrower or shorter (a resolve covers whole 8x8 blocks).
-  struct ResolveDestination {
-    // Physical, 4 KB aligned.
-    uint32_t base = 0;
-    // Aligned to 32 texels.
-    uint32_t pitch_texels = 0;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    xenos::TextureFormat format = xenos::TextureFormat::k_8_8_8_8;
-    xenos::Endian endianness = xenos::Endian::kNone;
-  };
+  using ResolveDestination = native::ResolveDestination;
   enum class ResolveCopy : uint32_t {
     kCopied,
     kShared,
@@ -214,6 +207,33 @@ class NativeTextureCache final : public TextureCache {
                                      const ResolveDestination& destination, VkImage source_image,
                                      VkFormat source_format, bool source_is_depth,
                                      bool red_blue_swapped);
+  // native_resolve_depth_into_textures_direct: depth textures (k_24_8 /
+  // k_24_8_FLOAT, loaded as float depth) are made drawable, and a depth
+  // resolve at 1x is drawn by the resolve pass straight into the texture of
+  // its destination instead of into an image copied into it. `draw` records
+  // the pass into the given image (`format`, one level and layer of width x
+  // height; *framebuffer and *layout are the texture's, see
+  // ResolvePass::Target) and returns false if it recorded nothing. kCopied:
+  // drawn, and the texture is marked up to date as CopyResolveIntoTexture
+  // marks it.
+  bool resolve_depth_draw_enabled() const { return resolve_depth_draw_; }
+  using ResolveDrawFunction =
+      std::function<bool(VkImage image, VkImageView view, VkFramebuffer* framebuffer,
+                         VkImageLayout* layout, uint32_t width, uint32_t height)>;
+  ResolveCopy DrawResolveIntoTexture(const ResolveDestination& destination, VkFormat format,
+                                     const ResolveDrawFunction& draw);
+  // native_resolve_memory_lazy: the destination's texture right after a
+  // resolve copied the render target's texels into it as they are (its own
+  // image, `format`, one level and layer, at least min_width x min_height):
+  // a lease retaining it against eviction / cache clearing; null if unavailable.
+  std::shared_ptr<const void> GetResolveSnapshot(const ResolveDestination& destination,
+                                                  VkFormat format, uint32_t min_width,
+                                                  uint32_t min_height);
+  // The retained texture (even if retired from lookups), in shader read layout
+  // (outside the draws' render pass) and referenced by the submission: a 2D
+  // view of its image and its size; VK_NULL_HANDLE if it's gone.
+  VkImageView PrepareResolveSnapshot(const void* snapshot, uint32_t& width_out,
+                                    uint32_t& height_out);
 
   SamplerParameters GetSamplerParameters(const SpirvShader::SamplerBinding& binding) const;
   // VK_NULL_HANDLE if it can't be created (or the device's sampler count is
@@ -261,12 +281,17 @@ class NativeTextureCache final : public TextureCache {
       kUndefined,
       kTransferDestination,
       kSampled,
+      // Drawn into by the resolve pass (DrawResolveIntoTexture).
+      kColorAttachment,
     };
     // Takes the image and its memory. Without track_usage, the texture isn't
     // in the base's usage list (a 3D-as-2D copy, owned by its 3D texture).
     NativeTexture(NativeTextureCache& texture_cache, const TextureKey& key, VkImage image,
                   VmaAllocation allocation, bool track_usage = true);
     ~NativeTexture() override;
+    bool HasDeferredWrites() const override { return deferred_write_lifetime.use_count() > 1; }
+    // Aliased by pending writes and their GPU completion callbacks.
+    std::shared_ptr<uint8_t> deferred_write_lifetime;
 
     // Submitter::render_pass_serial() of the last draws' render pass a draw
     // sampled it in (MarkSampledInRenderPass): its loads and layout changes
@@ -299,6 +324,18 @@ class NativeTextureCache final : public TextureCache {
     // translated shaders sample them, or as 2D (the present pass).
     VkImageView GetView(bool is_signed, uint32_t host_swizzle, bool is_array = true);
 
+    // Made with VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT (DrawResolveIntoTexture).
+    bool color_attachment() const { return color_attachment_; }
+    void set_color_attachment(bool color_attachment) { color_attachment_ = color_attachment; }
+    // Its own image's first level and layer as a 2D colour attachment view of
+    // `format` (created on first use; VK_NULL_HANDLE if that fails), and the
+    // resolve pass's framebuffer of it.
+    VkImageView GetAttachmentView(VkFormat format);
+    // Its own image's first level and layer as a plain 2D view of `format`
+    // (no swizzle; created on first use; VK_NULL_HANDLE if that fails).
+    VkImageView GetRawView(VkFormat format);
+    VkFramebuffer* attachment_framebuffer() { return &attachment_framebuffer_; }
+
     // The 2D copy of a 3D texture's first slice, created on first use and
     // loaded when outdated; nullptr if that fails.
     NativeTexture* Get3DAs2D();
@@ -314,6 +351,10 @@ class NativeTextureCache final : public TextureCache {
     VmaAllocation allocation_;
     Usage usage_ = Usage::kUndefined;
     bool red_blue_swapped_ = false;
+    bool color_attachment_ = false;
+    VkImageView attachment_view_ = VK_NULL_HANDLE;
+    VkImageView raw_view_ = VK_NULL_HANDLE;
+    VkFramebuffer attachment_framebuffer_ = VK_NULL_HANDLE;
     // By 2D (not an array) << 13 | signed (separate view) << 12 | host swizzle.
     std::unordered_map<uint32_t, VkImageView> views_;
     // Views replaced while sharing a resolve image. The draws' descriptor
@@ -470,6 +511,8 @@ class NativeTextureCache final : public TextureCache {
  private:
   bool profile_transfers_ = false;
   bool share_resolve_images_ = false;
+  // native_resolve_depth_into_textures_direct, read at Initialize.
+  bool resolve_depth_draw_ = false;
   ResolveSharingStats resolve_sharing_stats_;
   // Counted by BeginFrame, for RetiredViews::frame.
   uint64_t view_frame_ = 0;

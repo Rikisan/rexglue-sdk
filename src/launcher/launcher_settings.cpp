@@ -23,11 +23,16 @@ namespace rex::launcher {
 namespace {
 
 std::optional<std::string> ReadText(const std::filesystem::path& path) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec)) {
+    return std::nullopt;
+  }
   std::ifstream file(path, std::ios::binary);
   if (!file) {
     return std::nullopt;
   }
-  return std::string{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+  std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+  return file.bad() ? std::nullopt : std::optional<std::string>(std::move(text));
 }
 
 // Temporary file and rename, so an interrupted write can't leave half a file.
@@ -59,10 +64,31 @@ bool WriteText(const std::filesystem::path& path, const std::string& text, std::
   return true;
 }
 
+SettingsFile ParseFile(const std::filesystem::path& path, const std::string& text) {
+  SettingsFile file;
+  file.path = path;
+  file.text = text;
+  file.exists = true;
+  std::vector<std::string> dropped;
+  const std::string deduplicated = rex::cvar::DropEarlierConfigDuplicates(text, dropped);
+  try {
+    const toml::table root = toml::parse(deduplicated, rex::path_to_utf8(path));
+    for (const auto& [key, node] : root) {
+      if (auto value = NodeToValueText(node)) {
+        file.values.emplace(std::string(key.str()), std::move(*value));
+      }
+    }
+  } catch (const toml::parse_error& e) {
+    file.error = fmt::format("{} can't be read (line {}: {})", rex::path_to_utf8(path),
+                             e.source().begin.line, e.description());
+  }
+  return file;
+}
+
 }  // namespace
 
 void Settings::Load(const std::filesystem::path& settings_dir,
-                    const std::vector<std::string>& names) {
+                    const std::vector<std::string>& names, bool required) {
   settings_dir_ = settings_dir;
   files_.clear();
   for (const std::string& name : names) {
@@ -70,24 +96,27 @@ void Settings::Load(const std::filesystem::path& settings_dir,
     file.path = settings_dir / rex::to_path(name + ".toml");
     const auto text = ReadText(file.path);
     if (text) {
-      file.exists = true;
-      // As the game reads it: the last line of a repeated key wins.
-      std::vector<std::string> dropped;
-      const std::string deduplicated = rex::cvar::DropEarlierConfigDuplicates(*text, dropped);
-      try {
-        const toml::table root = toml::parse(deduplicated, rex::path_to_utf8(file.path));
-        for (const auto& [key, node] : root) {
-          if (auto value = NodeToValueText(node)) {
-            file.values.emplace(std::string(key.str()), std::move(*value));
-          }
-        }
-      } catch (const toml::parse_error& e) {
-        file.error = fmt::format("settings/{}.toml can't be read (line {}: {})", name,
-                                 e.source().begin.line, e.description());
+      file = ParseFile(file.path, *text);
+    } else {
+      std::error_code ec;
+      if (required || std::filesystem::exists(file.path, ec) || ec) {
+        file.error = fmt::format("Can't read {}", rex::path_to_utf8(file.path));
       }
     }
     files_.emplace(name, std::move(file));
   }
+}
+
+bool Settings::Validate(const std::vector<std::string>& names, std::string& error) const {
+  for (const auto& name : names) {
+    const SettingsFile* file = File(name);
+    if (!file || !file->exists || !file->error.empty()) {
+      error = file && !file->error.empty() ? file->error
+                                           : fmt::format("Missing reference file: {}.toml", name);
+      return false;
+    }
+  }
+  return true;
 }
 
 const SettingsFile* Settings::File(const std::string& name) const {
@@ -108,7 +137,8 @@ std::optional<ValueText> Settings::Get(const std::string& file, const std::strin
 }
 
 bool Settings::Write(const std::string& file, const std::vector<rex::cvar::ConfigEdit>& edits,
-                     std::string& error) {
+                     std::string& error, const std::vector<std::string>& removals,
+                     const std::string* replacement) {
   auto it = files_.find(file);
   if (it == files_.end()) {
     SettingsFile settings_file;
@@ -116,19 +146,42 @@ bool Settings::Write(const std::string& file, const std::vector<rex::cvar::Confi
     it = files_.emplace(file, std::move(settings_file)).first;
   }
   SettingsFile& settings_file = it->second;
-  if (!settings_file.error.empty()) {
+  if (!replacement && !settings_file.error.empty()) {
     error = settings_file.error;
     return false;
   }
-  // From the disk again: an edit made by hand while the launcher was open stays.
-  const std::string text = ReadText(settings_file.path).value_or(std::string{});
-  if (!WriteText(settings_file.path, rex::cvar::EditConfigText(text, edits), error)) {
+  std::string text;
+  if (replacement) {
+    text = *replacement;
+  } else {
+    // Re-read: edits made by hand while the launcher was open stay.
+    const auto latest = ReadText(settings_file.path);
+    std::error_code ec;
+    if (!latest && (std::filesystem::exists(settings_file.path, ec) || ec)) {
+      error = fmt::format("Can't read {}", rex::path_to_utf8(settings_file.path));
+      return false;
+    }
+    text = latest.value_or("");
+  }
+  try {
+    text = rex::cvar::RemoveConfigKeys(text, removals);
+    if (!edits.empty()) {
+      text = rex::cvar::EditConfigText(text, edits);
+    }
+  } catch (const toml::parse_error& e) {
+    error =
+        fmt::format("Can't edit {}: {}", rex::path_to_utf8(settings_file.path), e.description());
     return false;
   }
-  settings_file.exists = true;
-  for (const auto& edit : edits) {
-    settings_file.values[edit.name] = edit.value;
+  SettingsFile updated = ParseFile(settings_file.path, text);
+  if (!updated.error.empty()) {
+    error = updated.error;
+    return false;
   }
+  if (!WriteText(settings_file.path, text, error)) {
+    return false;
+  }
+  settings_file = std::move(updated);
   return true;
 }
 

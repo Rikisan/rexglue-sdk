@@ -153,3 +153,19 @@ TEST_CASE("The silent output is paced like a 48 kHz device", "[audio][fallback]"
   CHECK(pace.Take(at(1100ms)) == 0);
   CHECK(pace.Take(at(1110ms)) == 480);
 }
+
+TEST_CASE("audio_output_channels picks the stereo fold or the 5.1 mix", "[audio][fallback]") {
+  // auto: the fold for 2 channels or fewer (mono too), 5.1 for more.
+  CHECK(SubmittedChannels("auto", 1) == 2);
+  CHECK(SubmittedChannels("auto", 2) == 2);
+  CHECK(SubmittedChannels("auto", 6) == 6);
+  CHECK(SubmittedChannels("auto", 8) == 6);
+  // stereo: the fold on a device that reports surround (centre and rears kept).
+  CHECK(SubmittedChannels("stereo", 8) == 2);
+  CHECK(SubmittedChannels("stereo", 2) == 2);
+  // surround: 5.1 everywhere, SDL downmixes for a stereo device.
+  CHECK(SubmittedChannels("surround", 2) == 6);
+  CHECK(SubmittedChannels("surround", 8) == 6);
+  // A value the cvar does not allow behaves as auto.
+  CHECK(SubmittedChannels("", 8) == 6);
+}

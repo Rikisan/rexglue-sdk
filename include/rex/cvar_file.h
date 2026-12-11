@@ -59,6 +59,11 @@ struct ConfigEdit {
 /// use the file's line ending (CRLF when it has any).
 std::string EditConfigText(std::string_view text, const std::vector<ConfigEdit>& edits);
 
+/// Remove every root assignment of these bare keys (including duplicates),
+/// keeping unrelated lines and tables. Used when a reset restores a key's
+/// absence, so the game uses its compiled default again.
+std::string RemoveConfigKeys(std::string_view text, const std::vector<std::string>& keys);
+
 /// Make `value` the default of a registered flag: the value it has while
 /// nothing else set it, the value ResetToDefault goes back to, and the value
 /// the settings file leaves out. For an app whose defaults differ from the

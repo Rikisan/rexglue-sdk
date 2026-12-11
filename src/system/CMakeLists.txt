@@ -10,6 +10,7 @@ set(REXSYSTEM_SOURCES
     kernel_module.cpp
     user_module.cpp
     xthread.cpp
+    gpu_ring_wait.cpp
     xevent.cpp
     xfile.cpp
     xmutant.cpp

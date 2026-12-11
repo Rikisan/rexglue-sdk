@@ -28,8 +28,9 @@ namespace rex::codegen {
 namespace {
 
 // One line per function: address, size, the source that registered it, then
-// one indented line per jump table (bctr, table, entries). The first module a
-// run analyzes truncates the file, later ones append.
+// one indented line per jump table: bctr, table, entries, index register and
+// the targets (0: a null entry). The first module a run analyzes truncates the
+// file, later ones append.
 void writeAnalysisReport(const CodegenContext& ctx) {
   const std::string path = REXCVAR_GET(analysis_report);
   if (path.empty())
@@ -54,8 +55,11 @@ void writeAnalysisReport(const CodegenContext& ctx) {
     out << fmt::format("{:08X} {:X} {}\n", node->base(), node->size(),
                        AuthorityName(node->authority()));
     for (const auto& jt : node->jumpTables()) {
-      out << fmt::format("  jt {:08X} {:08X} {}\n", jt.bctrAddress, jt.tableAddress,
-                         jt.targets.size());
+      out << fmt::format("  jt {:08X} {:08X} {} r{}", jt.bctrAddress, jt.tableAddress,
+                         jt.targets.size(), jt.indexRegister);
+      for (uint32_t target : jt.targets)
+        out << fmt::format(" {:08X}", target);
+      out << "\n";
     }
   }
 }

@@ -44,6 +44,7 @@
 #include <rex/stream.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/user_module.h>
+#include <rex/system/xthread.h>
 #include <rex/system/xmemory_read_watch.h>
 #include <rex/thread.h>
 
@@ -2382,6 +2383,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
   SharedMemory* stats_shared_memory = GetSharedMemoryForStats();
   if (int32_t interval = REXCVAR_GET(frame_stats_interval); interval > 0) {
     frame_stats_enabled_ = true;
+    rex::system::XThread::SetZeroDelayCounting(true);
     pm4_survey_active_ = REXCVAR_GET(gpu_pm4_survey);
     register_group_survey_active_ = REXCVAR_GET(gpu_register_group_survey);
     // The frame that ends here, then the census for the next one.
@@ -2465,12 +2467,22 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
                       stats_shared_memory->FormatUploadStats(stats_shared_memory->TakeUploadStats(),
                                                              summary.frames));
         }
+        // Guest threads polling in Sleep(0) loops (kernel_zero_delay_pause_spins).
+        uint64_t zero_delays, zero_delay_yields;
+        rex::system::XThread::TakeZeroDelayCounts(zero_delays, zero_delay_yields);
+        if (zero_delays) {
+          const double frames = double(std::max<uint64_t>(summary.frames, 1));
+          REXGPU_INFO("Guest zero delays: {:.0f} a frame, {:.0f} yielded to the host scheduler",
+                      double(zero_delays) / frames, double(zero_delay_yields) / frames);
+        }
       }
     } else {
       if (memory_->memory_watch_stats_enabled()) {
         memory_->TakeMemoryWatchStats();
       }
       // The first window: the renderer's counts from before are dropped.
+      uint64_t zero_delays, zero_delay_yields;
+      rex::system::XThread::TakeZeroDelayCounts(zero_delays, zero_delay_yields);
       RendererFrameCounters renderer_counters;
       CollectRendererFrameCounters(renderer_counters);
       indirect_buffer_survey_.ResetCounts();
@@ -2487,6 +2499,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
     frame_stats_idle_ticks_ = 0;
     frame_stats_wait_reg_ticks_ = 0;
   } else if (frame_stats_last_swap_tick_) {
+    rex::system::XThread::SetZeroDelayCounting(false);
     if (memory_->memory_watch_stats_enabled()) {
       memory_->TakeMemoryWatchStats();
     }

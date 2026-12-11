@@ -1,7 +1,10 @@
 #include <catch2/catch_test_macros.hpp>
 #include <rex/ui/gpu_breadcrumbs.h>
 
+#include <atomic>
+#include <memory>
 #include <string>
+#include <thread>
 
 TEST_CASE("GPU breadcrumb trail retains work identity and rejects overwritten entries",
           "[graphics]") {
@@ -84,4 +87,45 @@ TEST_CASE("GPU breadcrumb details without a second marker", "[graphics]") {
   CHECK(DescribeGpuBreadcrumbDetails(trail, before_resolve, 0).find(
             "(resolve): recorded with it: 2 copies") != std::string::npos);
   CHECK(DescribeGpuBreadcrumbWork(GpuBreadcrumbWork()) == "nothing");
+}
+
+TEST_CASE("GPU breadcrumb trail is read whole while the CP keeps recording", "[graphics]") {
+  // A reader (device loss on another thread) never gets an entry mixing two
+  // records: every field of a record derives from its sequence here.
+  auto trail = std::make_unique<rex::ui::GpuBreadcrumbTrail>();
+  std::atomic<bool> done{false};
+  std::atomic<uint32_t> torn{0}, read{0};
+  std::thread reader([&] {
+    while (!done.load(std::memory_order_acquire)) {
+      const uint32_t last = trail->Last();
+      // The newest, and the oldest still kept, which the writer overwrites next.
+      const uint32_t oldest = last - uint32_t(rex::ui::GpuBreadcrumbTrail::kCapacity) + 1;
+      for (uint32_t sequence : {last, last - 1, oldest}) {
+        if (auto entry = trail->Find(sequence)) {
+          read.fetch_add(1, std::memory_order_relaxed);
+          if (entry->sequence != sequence || entry->submission != sequence * 3ull ||
+              entry->frame != sequence * 5ull || entry->vertices != (sequence ^ 0x5A5A5A5Au) ||
+              entry->vertex_shader != ~uint64_t(sequence)) {
+            torn.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      }
+    }
+  });
+  uint32_t misnumbered = 0;
+  for (uint32_t i = 1; i <= 200000; ++i) {
+    rex::ui::GpuBreadcrumb entry;
+    entry.submission = i * 3ull;
+    entry.frame = i * 5ull;
+    entry.vertices = i ^ 0x5A5A5A5Au;
+    entry.vertex_shader = ~uint64_t(i);
+    misnumbered += trail->Record(entry) != i;
+  }
+  done.store(true, std::memory_order_release);
+  reader.join();
+  CHECK(misnumbered == 0);
+  CHECK(torn.load() == 0);
+  CHECK(read.load() > 0);
+  CHECK(trail->Last() == 200000);
+  CHECK(trail->Next() == 200001);
 }

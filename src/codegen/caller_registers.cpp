@@ -48,6 +48,7 @@
 #include <rex/memory/utils.h>
 
 #include "codegen_logging.h"
+#include "gpr_access.h"
 #include "ppc/disasm.h"
 
 #include <dis-asm.h>
@@ -754,6 +755,29 @@ std::string RegisterList(Mask mask) {
 }
 
 }  // namespace
+
+GprAccess GprAccessOf(uint32_t word, uint32_t address) {
+  GprAccess access;
+  const uint8_t bytes[4] = {static_cast<uint8_t>(word >> 24), static_cast<uint8_t>(word >> 16),
+                            static_cast<uint8_t>(word >> 8), static_cast<uint8_t>(word)};
+  ppc_insn insn{};
+  ppc::Disassemble(bytes, 4, address, insn);
+  if (insn.opcode == nullptr)
+    return access;
+  access.decoded = true;
+  access.mnemonic = insn.opcode->name;
+  const UseDef ud = GprUseDef(insn);
+  access.reads = ud.reads;
+  access.writes = ud.writes;
+  access.may_write = ud.writes;
+  const int id = insn.opcode->id;
+  bool indexed = false;
+  if (DestOf(id) == Dest::kNone && !IsGprStore(id, indexed) &&
+      ppc_operand_gpr_kind(insn.opcode, 0) != 0 && insn.operands[0] < 32) {
+    access.may_write |= Bit(insn.operands[0]);
+  }
+  return access;
+}
 
 size_t MarkCallerRegisterReaders(FunctionGraph& graph, const BinaryView& binary,
                                  const RecompilerConfig& config) {

@@ -122,8 +122,29 @@ class SharedMemory {
     // off.
     uint64_t unchanged = 0;
     uint64_t changed_after_reset_only = 0;
+    // Resolves writing the guest's bytes into this memory (NoteResolveWrite),
+    // and whether anything requested those bytes before the next resolve
+    // wrote over them: what writing them is needed for.
+    uint64_t resolve_writes = 0;
+    uint64_t resolve_write_bytes = 0;
+    uint64_t resolve_writes_read_by_kind[size_t(RequestKind::kCount)] = {};
+    uint64_t resolve_writes_overwritten_unread = 0;
+    uint64_t resolve_write_bytes_overwritten_unread = 0;
   };
   UploadStats TakeUploadStats();
+  // A resolve wrote [start, start + length) on the GPU (statistics only,
+  // while upload statistics are enabled).
+  void NoteResolveWrite(uint32_t start, uint32_t length);
+
+  // Writes the GPU owes the memory (a renderer deferring resolves into it):
+  // while some are pending (SetDeferredGpuWritesPending), every request other
+  // than a resolve's of its own destination first calls the handler with its
+  // ranges, which records the writes they overlap. Command processor thread.
+  using DeferredGpuWriteHandler = std::function<void(uint32_t start, uint32_t length)>;
+  void SetDeferredGpuWriteHandler(DeferredGpuWriteHandler handler) {
+    deferred_gpu_write_handler_ = std::move(handler);
+  }
+  void SetDeferredGpuWritesPending(bool pending) { deferred_gpu_writes_pending_ = pending; }
   // One log line, per frame over the given number of frames.
   std::string FormatUploadStats(const UploadStats& stats, size_t frames) const;
   // Returns whether every page in the range is currently valid in the host GPU
@@ -288,6 +309,17 @@ class SharedMemory {
   uint32_t invalidation_page_mask_ = 63;
   bool upload_stats_enabled_ = false;
   UploadStats upload_stats_;
+  // Resolve writes nothing has requested yet (NoteResolveWrite), oldest
+  // first; a request reading one takes it out.
+  struct UnreadResolveWrite {
+    uint32_t start;
+    uint32_t end;
+  };
+  std::vector<UnreadResolveWrite> unread_resolve_writes_;
+  DeferredGpuWriteHandler deferred_gpu_write_handler_;
+  bool deferred_gpu_writes_pending_ = false;
+  void NoteResolveWriteReads(const std::pair<uint32_t, uint32_t>* ranges, size_t count,
+                             RequestKind kind);
   // The frame (hot_page_frame_) each page was last uploaded in, for the
   // statistics; allocated when first needed.
   std::vector<uint32_t> page_stats_upload_frame_;

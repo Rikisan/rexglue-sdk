@@ -321,7 +321,8 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
   // Retired textures (RetireTexture) that the GPU is
   // done with.
   for (auto it = retired_textures_.begin(); it != retired_textures_.end();) {
-    if (it->last_usage_submission_index > completed_submission_index) {
+    if (it->texture->HasDeferredWrites() ||
+        it->last_usage_submission_index > completed_submission_index) {
       ++it;
       continue;
     }
@@ -340,7 +341,8 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
       break;
     }
     Texture* texture = texture_used_first_;
-    if (texture->last_usage_submission_index() > completed_submission_index) {
+    if (texture->HasDeferredWrites() ||
+        texture->last_usage_submission_index() > completed_submission_index) {
       break;
     }
     if (!limit_hard_exceeded && (texture->last_usage_time() + limit_soft_lifetime) > current_time) {
@@ -1063,8 +1065,28 @@ void TextureCache::WatchCallback(const std::unique_lock<std::recursive_mutex>& g
 
 void TextureCache::DestroyAllTextures(bool from_destructor) {
   ResetTextureBindings(from_destructor);
-  textures_.clear();
-  retired_textures_.clear();
+  if (from_destructor) {
+    // The renderer releases its deferred writes before destroying the cache.
+    textures_.clear();
+    retired_textures_.clear();
+  } else {
+    // Clearing the cache must not destroy the only copy of an owed write.
+    // Keep those images outside the lookup map until their writes complete.
+    for (auto& [key, texture] : textures_) {
+      if (texture->HasDeferredWrites()) {
+        texture->RemoveFromUsageList();
+        retired_textures_.push_back({std::move(texture), current_submission_index_});
+      }
+    }
+    textures_.clear();
+    for (auto it = retired_textures_.begin(); it != retired_textures_.end();) {
+      if (it->texture->HasDeferredWrites()) {
+        ++it;
+      } else {
+        it = retired_textures_.erase(it);
+      }
+    }
+  }
   COUNT_profile_set("gpu/texture_cache/textures", 0);
 }
 

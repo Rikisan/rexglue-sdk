@@ -114,6 +114,8 @@ std::vector<GpuPassTable::Row> GpuPassTable::Take() {
     row.ns = counts.ns;
     row.instances = counts.instances;
     row.draws = counts.draws;
+    row.pixels = counts.pixels;
+    row.dynamic_register_draws = counts.dynamic_register_draws;
     std::copy(std::begin(counts.ends), std::end(counts.ends), std::begin(row.ends));
     counts = Counts();
   }
@@ -162,9 +164,21 @@ std::vector<std::string> GpuPassTable::Format(const std::vector<Row>& rows, doub
                             double(row.ends[reason]) / frames);
       }
     }
-    lines.push_back(fmt::format("  {:7.3f} ms{} | x{:.1f}, draws {:.1f}, ended by: {} | {}",
+    // Host pixels a draw at most (scissor within the viewport), and draws
+    // whose shaders index registers dynamically.
+    std::string draw_detail;
+    if (row.draws && row.pixels) {
+      draw_detail = fmt::format(", {:.0f}k px a draw",
+                                double(row.pixels) / double(row.draws) / 1000.0);
+    }
+    if (row.dynamic_register_draws) {
+      draw_detail += fmt::format(", dynamic registers {:.1f}",
+                                 double(row.dynamic_register_draws) / frames);
+    }
+    lines.push_back(fmt::format("  {:7.3f} ms{} | x{:.1f}, draws {:.1f}{}, ended by: {} | {}",
                                 ms(row.ns), share(row.ns), double(row.instances) / frames,
-                                double(row.draws) / frames, ends.empty() ? "-" : ends,
+                                double(row.draws) / frames, draw_detail,
+                                ends.empty() ? "-" : ends,
                                 row.pass < labels_.size() ? labels_[row.pass] : "?"));
   }
   if (shown < rows.size()) {

@@ -1,9 +1,9 @@
 #pragma once
 
+#include <atomic>
 #include <cinttypes>
 #include <cstdint>
 #include <cstddef>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -65,38 +65,59 @@ struct GpuBreadcrumb {
 };
 
 // Record on the CP thread, inspect from whichever thread first sees device loss.
+// One writer, no lock: recording is per draw and resolve, inspection happens
+// once, after device loss (when recording has stopped). Each slot is a seqlock:
+// the writer zeroes its sequence, writes the entry, then publishes the
+// sequence; a reader that sees the sequence change while it copies the entry
+// treats it as overwritten.
 class GpuBreadcrumbTrail {
  public:
   static constexpr size_t kCapacity = 16384;
-  GpuBreadcrumbTrail() : entries_(kCapacity) {}
-  uint32_t Record(GpuBreadcrumb entry) {
-    std::lock_guard lock(mutex_);
-    if (!++sequence_)
-      ++sequence_;
-    entry.sequence = sequence_;
-    entries_[sequence_ % kCapacity] = entry;
-    return sequence_;
+  GpuBreadcrumbTrail() : slots_(kCapacity) {}
+  uint32_t Record(const GpuBreadcrumb& entry) {
+    uint32_t sequence = sequence_.load(std::memory_order_relaxed) + 1;
+    if (!sequence) {
+      ++sequence;
+    }
+    Slot& slot = slots_[sequence % kCapacity];
+    slot.sequence.store(0, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    slot.entry = entry;
+    slot.entry.sequence = sequence;
+    slot.sequence.store(sequence, std::memory_order_release);
+    sequence_.store(sequence, std::memory_order_release);
+    return sequence;
   }
   std::optional<GpuBreadcrumb> Find(uint32_t sequence) const {
-    std::lock_guard lock(mutex_);
-    const auto& entry = entries_[sequence % kCapacity];
-    return sequence && entry.sequence == sequence ? std::optional(entry) : std::nullopt;
+    if (!sequence) {
+      return std::nullopt;
+    }
+    const Slot& slot = slots_[sequence % kCapacity];
+    if (slot.sequence.load(std::memory_order_acquire) != sequence) {
+      return std::nullopt;
+    }
+    GpuBreadcrumb entry = slot.entry;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (slot.sequence.load(std::memory_order_relaxed) != sequence) {
+      return std::nullopt;
+    }
+    return entry;
   }
   // The number the next Record gives (one recording thread: the CP's), for
   // the marker written before a draw is recorded.
   uint32_t Next() const {
-    std::lock_guard lock(mutex_);
-    return sequence_ + 1 ? sequence_ + 1 : 1;
+    const uint32_t sequence = sequence_.load(std::memory_order_acquire);
+    return sequence + 1 ? sequence + 1 : 1;
   }
-  uint32_t Last() const {
-    std::lock_guard lock(mutex_);
-    return sequence_;
-  }
+  uint32_t Last() const { return sequence_.load(std::memory_order_acquire); }
 
  private:
-  mutable std::mutex mutex_;
-  std::vector<GpuBreadcrumb> entries_;
-  uint32_t sequence_ = 0;
+  struct Slot {
+    std::atomic<uint32_t> sequence{0};
+    GpuBreadcrumb entry;
+  };
+  std::vector<Slot> slots_;
+  std::atomic<uint32_t> sequence_{0};
 };
 
 // The native renderer's render pass (Pipelines::RenderPassKey) in 64 bits:

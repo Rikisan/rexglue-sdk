@@ -26,6 +26,8 @@
 #include <rex/perf/counter.h>
 #include <SDL3/SDL.h>
 
+#include "audio_output_fallback.h"
+
 REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
 REXCVAR_DEFINE_DOUBLE(audio_stereo_fold_gain_db, 0.0, "Audio",
                       "Extra gain in dB on the 5.1 -> stereo fold, which is normalised to 0.586 "
@@ -33,6 +35,16 @@ REXCVAR_DEFINE_DOUBLE(audio_stereo_fold_gain_db, 0.0, "Audio",
                       "level; a soft limiter then rounds off the peaks. 0 = the normalised fold "
                       "(default). Stereo devices only; -12 to +12")
     .range(-12.0, 12.0);
+
+REXCVAR_DEFINE_STRING(audio_output_channels, "auto", "Audio",
+                      "How the game's 5.1 mix reaches the audio device: auto = folded to stereo "
+                      "for a device of 2 channels or fewer, 5.1 otherwise (default); stereo = "
+                      "always the stereo fold, for a device that reports surround but plays only "
+                      "its front pair (a 7.1 headset with virtual surround off, TV speakers over "
+                      "HDMI), which otherwise loses the centre (dialogue) and the rears; surround "
+                      "= always 5.1, any downmix left to SDL. Takes effect when the output opens")
+    .allowed({"auto", "stereo", "surround"})
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_BOOL(audio_channel_meter_log, false, "Audio",
                     "Log guest 5.1 and actual converted output RMS/peak dBFS about every 100 ms, "
@@ -104,9 +116,8 @@ bool SDLAudioDriver::Initialize() {
     obtained_spec = desired_spec;
   }
 
-  // A 1-channel device gets the stereo fold too, then SDL collapses to mono.
-  // Handing it a 6ch stream instead would use SDL's own downmix.
-  if (obtained_spec.channels <= 2) {
+  // audio_output_channels picks the stereo fold or 5.1 (SubmittedChannels).
+  if (SubmittedChannels(REXCVAR_GET(audio_output_channels), obtained_spec.channels) == 2) {
     SDL_DestroyAudioStream(sdl_stream_);
     sdl_stream_ = nullptr;
     desired_spec.channels = 2;
@@ -128,9 +139,11 @@ bool SDLAudioDriver::Initialize() {
   // first thing worth knowing when a report says the balance is wrong on one
   // speaker setup and right on another.
   const char* device_name = SDL_GetAudioDeviceName(sdl_device);
-  REXAPU_INFO("audio endpoint '{}': {} ch, {} Hz, format 0x{:04X}; submitting {} ch",
+  REXAPU_INFO("audio endpoint '{}': {} ch, {} Hz, format 0x{:04X}; submitting {} ch "
+              "(audio_output_channels {})",
               device_name ? device_name : "?", obtained_spec.channels, obtained_spec.freq,
-              static_cast<uint32_t>(obtained_spec.format), static_cast<int>(sdl_device_channels_));
+              static_cast<uint32_t>(obtained_spec.format), static_cast<int>(sdl_device_channels_),
+              REXCVAR_GET(audio_output_channels));
 
   if (!SDL_ResumeAudioDevice(sdl_device)) {
     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());

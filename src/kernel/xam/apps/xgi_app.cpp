@@ -15,6 +15,8 @@
 #include <rex/logging.h>
 #include <rex/thread.h>
 
+#include "session_stats.h"
+
 namespace rex {
 namespace kernel {
 namespace xam {
@@ -364,28 +366,29 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
       return X_E_SUCCESS;
     }
     case 0x000B0025: {
-      assert_true(!buffer_length || buffer_length == 20);
+      if (!buffer_ptr) {
+        return X_E_INVALIDARG;
+      }
+      // Zero means the caller omitted the length, as for other XGI messages.
+      auto params = detail::DecodeSessionStatsWrite({buffer, buffer_length ? buffer_length : 24});
+      if (!params) {
+        return X_E_INVALIDARG;
+      }
 
-      uint32_t obj_ptr = memory::load_and_swap<uint32_t>(buffer + 0);
-      uint64_t xuid = memory::load_and_swap<uint64_t>(buffer + 4);
-      uint32_t num_views = memory::load_and_swap<uint32_t>(buffer + 12);
-      uint32_t views_ptr = memory::load_and_swap<uint32_t>(buffer + 16);
-
-      REXKRNL_DEBUG("XSessionWriteStats({:08X}, {:016X}, {:08X}, {:08X})", obj_ptr, xuid, num_views,
-                    views_ptr);
+      REXKRNL_DEBUG("XSessionWriteStats({:08X}, {:016X}, {:08X}, {:08X})", params->session,
+                    params->xuid, params->view_count, params->views);
 
       return X_E_SUCCESS;
     }
     case 0x000B0026: {
-      assert_true(!buffer_length || buffer_length == 20);
-
-      uint32_t obj_ptr = memory::load_and_swap<uint32_t>(buffer + 0);
-      uint64_t xuid = memory::load_and_swap<uint64_t>(buffer + 4);
-      uint32_t num_views = memory::load_and_swap<uint32_t>(buffer + 12);
-      uint32_t views_ptr = memory::load_and_swap<uint32_t>(buffer + 16);
-
-      REXKRNL_DEBUG("XSessionFlushStats({:08X}, {:016X}, {:08X}, {:08X})", obj_ptr, xuid, num_views,
-                    views_ptr);
+      if (!buffer_ptr) {
+        return X_E_INVALIDARG;
+      }
+      auto session = detail::DecodeSessionStatsFlush({buffer, buffer_length ? buffer_length : 4});
+      if (!session) {
+        return X_E_INVALIDARG;
+      }
+      REXKRNL_DEBUG("XSessionFlushStats({:08X})", *session);
 
       return X_E_SUCCESS;
     }

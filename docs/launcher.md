@@ -3,6 +3,7 @@
 A small window next to the game's executable: the player picks the main settings, presses Play, and the game starts.
 It edits the title's own `settings/hardware.toml` and `settings/mapping.toml` in place (only the changed lines
 differ; comments, order and every other line stay), so the game started without the launcher has the same settings.
+Reset all settings is a complete file restoration, described below.
 
 One launcher for every title: the code is the SDK's (`src/launcher/`), what it shows comes from two files staged
 next to the executable:
@@ -24,10 +25,49 @@ rexglue_add_launcher(mytitle ICON_RC src/mytitle.rc)
 This builds `mytitle_launcher(.exe)` next to `mytitle(.exe)` and copies `launcher/` there (the SDK's
 `common.toml`, the default font as `fonts/default.ttf`, and everything in the title's `launcher/` folder). Building
 the game builds the launcher. `ICON_RC` (Windows) gives it the game's icon. A release ships the launcher's
-executable and its `launcher/` folder next to the game.
+executable and its `launcher/` folder, including `defaults/`, next to the game.
 
 The launcher finds `settings/` and `assets/` as the games do: next to itself in a release, up the folders in a build
 tree (the repository root).
+
+## Release defaults and Reset
+
+The title maintains two separate copies of its configs:
+
+```text
+settings/hardware.toml           # working settings, edited by the player
+settings/mapping.toml
+launcher/defaults/hardware.toml  # checked release reference, read only by the launcher
+launcher/defaults/mapping.toml
+```
+
+Before a release, check the working settings and manually copy these two files into
+`launcher/defaults/`, then commit the snapshots with the title. Builds continue to use
+`settings/` for the working configs. The existing launcher staging copies `launcher/defaults/`
+as-is with the rest of `launcher/`; it never synchronizes it from `settings/`.
+Custom row files (`file = "name"`) also need a `launcher/defaults/name.toml` reference.
+
+**Reset all settings** stages the complete contents of the reference files. Save or ordinary
+Play replaces the working files with those contents: comments, order, line endings, settings
+outside the interface and disabled settings are all restored. Player-only keys disappear.
+A full restore stays visible in Unsaved changes even if the only differences are comments
+or keys the launcher does not display. Further edits are applied on top of the staged reference.
+
+**Reset page** and **Reset bindings** restore only their editable keys from the corresponding
+reference files. A key absent from the reference is removed from the working file, allowing
+the game to use its compiled default. An explicit empty string stays an explicit empty string.
+Other keys, comments and tables remain in place. Disabled rows are skipped by these partial resets.
+
+The launcher reads reference snapshots at startup (and when returning from a crashed game).
+Every reference needed by a reset must exist and parse before any reset is staged. A missing
+or invalid reference reports an error; manifest `default` fields never substitute for it.
+Reset changes nothing on disk until Save or ordinary Play. Safe mode leaves pending resets
+unsaved. A failed write keeps that file's pending changes for retry; earlier successful files
+remain saved. A full restore can replace a malformed working config.
+
+An updated release supplies its own reference snapshots. Preserve the player's working
+`settings/` during an update when appropriate: extracting an archive over them can overwrite
+them independently of Reset.
 
 ## What Play does
 
@@ -101,7 +141,7 @@ file = "hardware"        # settings/<file>.toml (hardware or mapping)
 kind = "toggle"          # toggle, choice, select, slider, button
 label = "Unlock frame rate"
 help = "Shown in the help panel while the row is hovered or focused."
-default = true           # what "Reset all settings" puts back
+default = true           # display hint for an absent, unregistered setting
 restart = true           # "Restart needed" in the help panel
 ```
 
@@ -126,7 +166,7 @@ value in the file that the list doesn't have stays as a choice of its own.
 Controls > Edit bindings opens a picture of an Xbox 360 style pad (drawn by the launcher, no artwork) with a box per
 button showing its keys. Pick a button, then **+ Add** and press a key, a combination (Shift, Ctrl, Alt + a key),
 a mouse button or the wheel; × removes a key, Esc cancels, Delete clears the row. A key bound to two buttons is
-marked. These are the 25 `keybind_*` settings of the mouse and keyboard driver (defaults: the driver's own), in
+marked. These are the 25 `keybind_*` settings of the mouse and keyboard driver (Reset uses the release reference), in
 `settings/mapping.toml`; the title's own `keybind` rows are under PC actions. Gamepad buttons themselves are not
 remapped (the SDK has no such setting).
 
@@ -162,8 +202,9 @@ the rows segmented; the vendors are in the help): FSR 4 is offered where
 the GPU has it, and the game itself falls back to FSR 3 when FSR 4 is unavailable or fails (the status line then says
 so); XeSS is offered where the GPU runs it.
 
-A setting missing from the settings file shows the row's `default` (or nothing chosen) and is written only when the
-player changes it.
+A setting missing from the working file uses the registered cvar's compiled default for display. If the cvar is
+not registered in the launcher (title code or a late GPU plugin), the row's `default` is a display hint, or nothing
+is chosen. The help panel marks the absence as Game default. Merely displaying a fallback does not write it.
 
 ## Rendering device and scale
 
@@ -183,12 +224,12 @@ normal device capability checks still apply at launch.
 
 Native's Resolution scale slider uses `native_resolution_scale`: 1 to 4 in
 steps of 0.25 (for example 1.5 produces 1920×1080 from 1280×720). A value of
-0, restored by Reset, follows the whole-number game scale; the slider and
+0 follows the whole-number game scale; the slider and
 footer show that effective scale. Emulated keeps its integer
 `resolution_scale`. Switching renderers preserves both settings.
 
-The common Log detail default is Info (`log_level = "info"`). Existing saved
-values are read as written; Reset uses the new default.
+The common Log detail display hint is Info (`log_level = "info"`). Existing saved
+values are read as written; Reset uses the title's release reference.
 
 The row sources also accept `vulkan_devices` and `dxgi_devices`. Optional
 `backend = "vulkan"`, `"d3d12"` or `"d3d11"` restricts a row to that API.

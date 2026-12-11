@@ -108,11 +108,6 @@ std::string FormatNumber(double value, int decimals) {
   return fmt::format("{:.{}f}", value, std::max(decimals, 0));
 }
 
-struct RowState {
-  ValueText current;  // what the launcher shows (and Save writes)
-  ValueText saved;    // what the file has (or would have: the row's default)
-};
-
 class LauncherApp;
 
 class LauncherDialog final : public rex::ui::ImGuiDialog {
@@ -180,6 +175,8 @@ class LauncherApp final : public rex::ui::WindowedApp,
   void StopCapture();
 
   void LoadSettingsState();
+  ValueText UnsetValue(const Row& row) const;
+  void ResetRows(const std::vector<size_t>& indices);
   std::filesystem::path LogsDir() const;
   ValueText ValueOf(const std::string& key) const;
   bool Holds(const Condition& condition) const;
@@ -217,6 +214,10 @@ class LauncherApp final : public rex::ui::WindowedApp,
   Manifest manifest_;
   std::string load_error_;
   Settings settings_;
+  Settings defaults_;
+  std::vector<std::string> settings_names_;
+  // Snapshots staged by Reset all; subsequent edits are applied on top.
+  std::map<std::string, SettingsFile> reset_files_;
   std::vector<RowState> states_;
   std::string page_;
   size_t hot_row_ = SIZE_MAX;
@@ -494,18 +495,17 @@ void LauncherApp::LoadSettingsState() {
       names.insert(row.file);
     }
   }
-  settings_.Load(settings_dir_, std::vector<std::string>(names.begin(), names.end()));
+  settings_names_.assign(names.begin(), names.end());
+  settings_.Load(settings_dir_, settings_names_);
+  defaults_.Load(launcher_dir_ / "defaults", settings_names_, true);
+  reset_files_.clear();
   states_.assign(manifest_.rows.size(), RowState{});
   for (size_t i = 0; i < manifest_.rows.size(); ++i) {
     const Row& row = manifest_.rows[i];
     if (row.key.empty()) {
       continue;
     }
-    // Not in the file: the game uses its default there; show the row's
-    // player default (or nothing selected) without marking it changed.
-    const ValueText value =
-        settings_.Get(row.file, row.key).value_or(row.player_default.value_or(""));
-    states_[i] = RowState{value, value};
+    states_[i] = RowState(settings_.Get(row.file, row.key), UnsetValue(row));
   }
   row_status_.assign(manifest_.rows.size(), std::string{});
   for (size_t i = 0; i < manifest_.rows.size(); ++i) {
@@ -515,6 +515,17 @@ void LauncherApp::LoadSettingsState() {
     std::ifstream file(LogsDir() / rex::to_path(manifest_.rows[i].status));
     std::getline(file, row_status_[i]);
   }
+}
+
+// A missing override makes the game use its compiled default. The title's
+// manifest is only a display hint for cvars not registered in the launcher
+// (title code and late GPU plugins); it is never a reset reference.
+ValueText LauncherApp::UnsetValue(const Row& row) const {
+  if (const auto* info = rex::cvar::GetFlagInfo(row.key)) {
+    return info->type == rex::cvar::FlagType::String ? QuoteString(info->default_value)
+                                                     : info->default_value;
+  }
+  return row.display_default.value_or("");
 }
 
 // The game's logs: next to its executable, else at the game root.
@@ -712,9 +723,9 @@ bool LauncherApp::PageHasRows(const std::string& page) const {
 }
 
 size_t LauncherApp::ChangedCount() const {
-  size_t count = 0;
+  size_t count = reset_files_.size();
   for (const RowState& state : states_) {
-    if (!SameValue(state.current, state.saved)) {
+    if (state.Changed()) {
       ++count;
     }
   }
@@ -904,7 +915,7 @@ void LauncherApp::DrawRow(size_t index, float width) {
 
   // Label, with a dot while the value differs from the file's.
   const float text_y = origin.y + (row_height - label_height) * 0.5f;
-  if (row.kind != RowKind::kButton && !SameValue(state.current, state.saved)) {
+  if (row.kind != RowKind::kButton && state.Changed()) {
     draw_list->AddCircleFilled(ImVec2(origin.x + 8.0f, origin.y + row_height * 0.5f), 3.0f,
                                t.accent);
   }
@@ -920,7 +931,7 @@ void LauncherApp::DrawRow(size_t index, float width) {
       ImGui::SetCursorScreenPos(ImVec2(control_x, origin.y + (row_height - 24.0f) * 0.5f));
       bool on = SameValue(shown, "true") != row.invert;
       if (widgets::Toggle("##value", on, disabled)) {
-        state.current = (on != row.invert) ? "true" : "false";
+        state.Set((on != row.invert) ? "true" : "false");
       }
       focused = ImGui::IsItemFocused();
       break;
@@ -951,7 +962,7 @@ void LauncherApp::DrawRow(size_t index, float width) {
               ? widgets::Segmented("##value", labels, {}, selected, disabled)
               : widgets::Select("##value", labels, selected, disabled);
       if (changed && selected >= 0) {
-        state.current = choices[visible[size_t(selected)]].value;
+        state.Set(choices[visible[size_t(selected)]].value);
       }
       focused = ImGui::IsItemFocused();
       break;
@@ -965,10 +976,10 @@ void LauncherApp::DrawRow(size_t index, float width) {
       const std::string text = FormatNumber(value, row.decimals) + row.suffix;
       if (widgets::Slider("##value", value, row.min, row.max, row.step, text, disabled)) {
         if (row.integer) {
-          state.current = std::to_string(std::llround(value));
+          state.Set(std::to_string(std::llround(value)));
         } else {
           std::string number = FormatNumber(value, std::max(row.decimals, 1));
-          state.current = std::move(number);
+          state.Set(std::move(number));
         }
       }
       focused = ImGui::IsItemFocused();
@@ -1050,6 +1061,9 @@ void LauncherApp::DrawHelp(ImDrawList* draw_list, const ImVec2& origin, const Im
       ImGui::TextWrapped("%s = %s", row->key.c_str(), states_[index].current.c_str());
       ImGui::PopStyleColor();
       ImGui::TextWrapped("settings/%s.toml", row->file.c_str());
+      if (!states_[index].present) {
+        ImGui::TextWrapped("Game default (no override in the file)");
+      }
     }
     if (const size_t index = size_t(row - manifest_.rows.data());
         index < row_status_.size() && !row_status_[index].empty()) {
@@ -1081,9 +1095,15 @@ void LauncherApp::DrawHelp(ImDrawList* draw_list, const ImVec2& origin, const Im
   if (ChangedCount() == 0) {
     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(t.dim), "No unsaved changes.");
   }
+  for (const auto& [name, reference] : reset_files_) {
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(t.accent2), "Restore settings/%s.toml",
+                       name.c_str());
+    ImGui::TextWrapped("Complete file from release defaults");
+    ImGui::Spacing();
+  }
   for (size_t i = 0; i < manifest_.rows.size(); ++i) {
     const Row& changed_row = manifest_.rows[i];
-    if (changed_row.key.empty() || SameValue(states_[i].current, states_[i].saved)) {
+    if (changed_row.key.empty() || !states_[i].Changed()) {
       continue;
     }
     std::string label = changed_row.label;
@@ -1095,8 +1115,10 @@ void LauncherApp::DrawHelp(ImDrawList* draw_list, const ImVec2& origin, const Im
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(t.text));
     ImGui::TextWrapped("%s", label.c_str());
     ImGui::PopStyleColor();
-    const std::string before = DisplayValue(changed_row, states_[i].saved);
-    const std::string after = DisplayValue(changed_row, states_[i].current);
+    const std::string before =
+        states_[i].saved_present ? DisplayValue(changed_row, states_[i].saved) : "Game default";
+    const std::string after = states_[i].present ? DisplayValue(changed_row, states_[i].current)
+                                                 : "Game default (remove override)";
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(t.accent2));
     ImGui::TextWrapped("%s -> %s", before.c_str(), after.c_str());
     ImGui::PopStyleColor();
@@ -1298,10 +1320,6 @@ void LauncherApp::AddBindingRows() {
       row.file = "mapping";
       row.kind = RowKind::kKeybind;
       row.label = element.keys.size() > 1 ? pad_key.label : element.label;
-      // The default is the mouse and keyboard driver's own (rexruntime).
-      if (const rex::cvar::FlagEntry* info = rex::cvar::GetFlagInfo(row.key)) {
-        row.player_default = QuoteString(info->default_value);
-      }
       manifest_.rows.push_back(std::move(row));
     }
   }
@@ -1385,13 +1403,13 @@ void LauncherApp::DrawBindings(const ImVec2& origin, const ImVec2& size) {
   ImGui::SetCursorScreenPos(ImVec2(button_x, y));
   if (widgets::Button("Reset bindings", widgets::ButtonStyle::kGhost)) {
     StopCapture();
+    std::vector<size_t> indices;
     for (size_t i = 0; i < manifest_.rows.size(); ++i) {
-      const Row& row = manifest_.rows[i];
-      if (row.kind == RowKind::kKeybind && row.player_default && !row.disabled) {
-        states_[i].current = *row.player_default;
+      if (manifest_.rows[i].kind == RowKind::kKeybind && !manifest_.rows[i].disabled) {
+        indices.push_back(i);
       }
     }
-    ShowMessage("Key bindings back to the defaults, not saved yet", false);
+    ResetRows(indices);
   }
   if (has_actions) {
     button_x -= text_width(body, "PC actions") + 34.0f + 10.0f;
@@ -1507,7 +1525,7 @@ void LauncherApp::DrawBindingRow(size_t index, float x, float width,
   const ImVec2 origin = ImGui::GetCursorScreenPos();
   constexpr float kHeight = 28.0f;
 
-  if (!SameValue(state.current, state.saved)) {
+  if (state.Changed()) {
     draw_list->AddCircleFilled(ImVec2(x - 8.0f, origin.y + kHeight * 0.5f), 3.0f, t.accent);
   }
   draw_list->AddText(body, body->LegacySize,
@@ -1544,7 +1562,7 @@ void LauncherApp::DrawBindingRow(size_t index, float x, float width,
   ImGui::PopID();
   if (remove >= 0) {
     keys.erase(keys.begin() + remove);
-    state.current = bindings::KeyListValue(keys);
+    state.Set(bindings::KeyListValue(keys));
   }
 
   // The line as it goes to the file, where there is room for it.
@@ -1574,7 +1592,7 @@ void LauncherApp::BindCaptured(const std::string& key) {
   if (std::find(keys.begin(), keys.end(), key) == keys.end() && keys.size() < 4) {
     keys.push_back(key);
   }
-  states_[capture_row_].current = bindings::KeyListValue(keys);
+  states_[capture_row_].Set(bindings::KeyListValue(keys));
   StopCapture();
   Wake();
 }
@@ -1595,7 +1613,7 @@ void LauncherApp::OnKeyDown(rex::ui::KeyEvent& e) {
     return;
   }
   if (key == VirtualKey::kDelete) {
-    states_[capture_row_].current = bindings::KeyListValue({});
+    states_[capture_row_].Set(bindings::KeyListValue({}));
     StopCapture();
     return;
   }
@@ -1696,47 +1714,107 @@ void LauncherApp::OnMouseWheel(rex::ui::MouseEvent& e) {
 //------------------------------------------------------------------------------
 
 bool LauncherApp::Save() {
-  std::map<std::string, std::vector<rex::cvar::ConfigEdit>> edits;
-  std::map<std::string, std::vector<size_t>> rows_of_file;
-  for (size_t i = 0; i < manifest_.rows.size(); ++i) {
-    const Row& row = manifest_.rows[i];
-    if (row.key.empty() || SameValue(states_[i].current, states_[i].saved)) {
+  size_t saved = 0;
+  for (const auto& file : settings_names_) {
+    const auto reset = reset_files_.find(file);
+    const bool replacing = reset != reset_files_.end();
+    std::vector<rex::cvar::ConfigEdit> edits;
+    std::vector<std::string> removals;
+    for (size_t i = 0; i < manifest_.rows.size(); ++i) {
+      const Row& row = manifest_.rows[i];
+      const RowState& state = states_[i];
+      if (row.key.empty() || row.file != file) {
+        continue;
+      }
+      if (replacing) {
+        // Compare with the staged reference, not the old working file: an
+        // edit after Reset may intentionally put the old value back.
+        const auto value = reset->second.values.find(row.key);
+        const bool present = value != reset->second.values.end();
+        if (state.present == present && (!present || SameValue(state.current, value->second))) {
+          continue;
+        }
+      } else if (!state.Changed()) {
+        continue;
+      }
+      if (state.present) {
+        edits.push_back({row.key, state.current});
+      } else {
+        removals.push_back(row.key);
+      }
+    }
+    if (!replacing && edits.empty() && removals.empty()) {
       continue;
     }
-    edits[row.file].push_back(rex::cvar::ConfigEdit{row.key, states_[i].current});
-    rows_of_file[row.file].push_back(i);
-  }
-  size_t saved = 0;
-  for (auto& [file, file_edits] : edits) {
     std::string error;
-    if (!settings_.Write(file, file_edits, error)) {
+    if (!settings_.Write(file, edits, error, removals, replacing ? &reset->second.text : nullptr)) {
       ShowMessage(error, true);
       return false;
     }
-    for (size_t i : rows_of_file[file]) {
-      states_[i].saved = states_[i].current;
+    reset_files_.erase(file);
+    // Update every row of the file, including disabled rows and newly absent
+    // keys. Failed files keep their changes queued for the next Save.
+    for (size_t i = 0; i < manifest_.rows.size(); ++i) {
+      const Row& row = manifest_.rows[i];
+      if (!row.key.empty() && row.file == file) {
+        states_[i] = RowState(settings_.Get(file, row.key), UnsetValue(row));
+      }
     }
-    saved += file_edits.size();
+    ++saved;
   }
   if (saved) {
-    ShowMessage(fmt::format("Saved {} setting(s), comments kept", saved), false);
+    ShowMessage(fmt::format("Saved {} settings file(s)", saved), false);
   }
   return true;
 }
 
+void LauncherApp::ResetRows(const std::vector<size_t>& indices) {
+  std::set<std::string> names;
+  for (size_t i : indices) {
+    names.insert(manifest_.rows[i].file);
+  }
+  std::string error;
+  if (!defaults_.Validate(std::vector<std::string>(names.begin(), names.end()), error)) {
+    ShowMessage("Can't reset: " + error, true);
+    return;
+  }
+  StopCapture();
+  for (size_t i : indices) {
+    const Row& row = manifest_.rows[i];
+    states_[i].Restore(defaults_.Get(row.file, row.key), UnsetValue(row));
+  }
+  ShowMessage("Settings restored from release defaults, not saved yet", false);
+}
+
 void LauncherApp::ResetPage(bool all_pages) {
-  size_t count = 0;
+  if (all_pages) {
+    std::string error;
+    if (!defaults_.Validate(settings_names_, error)) {
+      ShowMessage("Can't reset: " + error, true);
+      return;
+    }
+    StopCapture();
+    for (const auto& name : settings_names_) {
+      reset_files_[name] = *defaults_.File(name);
+    }
+    // A whole-file restore includes disabled and unlisted settings as well.
+    for (size_t i = 0; i < manifest_.rows.size(); ++i) {
+      const Row& row = manifest_.rows[i];
+      if (!row.key.empty()) {
+        states_[i].Restore(defaults_.Get(row.file, row.key), UnsetValue(row));
+      }
+    }
+    ShowMessage("Settings files restored from release defaults, not saved yet", false);
+    return;
+  }
+  std::vector<size_t> indices;
   for (size_t i = 0; i < manifest_.rows.size(); ++i) {
     const Row& row = manifest_.rows[i];
-    if ((all_pages || row.page == page_) && row.player_default && !row.disabled &&
-        !SameValue(states_[i].current, *row.player_default)) {
-      states_[i].current = *row.player_default;
-      ++count;
+    if (row.page == page_ && !row.key.empty() && !row.disabled) {
+      indices.push_back(i);
     }
   }
-  ShowMessage(count ? fmt::format("{} setting(s) back to the defaults, not saved yet", count)
-                    : "Already at the defaults",
-              false);
+  ResetRows(indices);
 }
 
 void LauncherApp::RunAction(const std::string& action) {

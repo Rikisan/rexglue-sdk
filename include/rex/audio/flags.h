@@ -15,3 +15,4 @@
 
 REXCVAR_DECLARE(bool, audio_mute);
 REXCVAR_DECLARE(bool, ffmpeg_verbose);
+REXCVAR_DECLARE(std::string, audio_output_channels);

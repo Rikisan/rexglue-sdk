@@ -86,12 +86,13 @@ void MemoryWatchDiagnostics::Request(size_t alias, MemoryWatchSource source, uin
   }
 }
 
-void MemoryWatchDiagnostics::AlreadyArmed(size_t alias, MemoryWatchSource source) {
+void MemoryWatchDiagnostics::AlreadyArmed(size_t alias, MemoryWatchSource source,
+                                          uint32_t pages) {
   if (!enabled()) {
     return;
   }
-  ++counts_.aliases[alias].already_armed_pages;
-  ++counts_.sources[size_t(source)].already_armed_pages;
+  counts_.aliases[alias].already_armed_pages += pages;
+  counts_.sources[size_t(source)].already_armed_pages += pages;
 }
 
 void MemoryWatchDiagnostics::Arm(size_t alias, MemoryWatchSource source, uint32_t page,

@@ -903,6 +903,30 @@ TEST_CASE("cvar SaveConfig keeps lines of flags nobody registered", "[cvar]") {
   std::filesystem::remove(config_path);
 }
 
+TEST_CASE("RemoveConfigKeys restores the absence of root settings", "[cvar]") {
+  using rex::cvar::RemoveConfigKeys;
+  SECTION("all duplicates are removed, tables and CRLF stay") {
+    const std::string text =
+        "# settings\r\nkey = 1\r\nkeep = 2\r\nkey = 3 # last\r\n"
+        "[table]\r\nkey = 4\r\n";
+    CHECK(RemoveConfigKeys(text, {"key"}) == "# settings\r\nkeep = 2\r\n[table]\r\nkey = 4\r\n");
+  }
+  SECTION("quoted keys and multiline values are whole assignments") {
+    const std::string text = "\"key\" = \"\"\"first\nsecond\"\"\" # comment\nkeep = 2";
+    CHECK(RemoveConfigKeys(text, {"key"}) == "keep = 2");
+  }
+  SECTION("key-looking lines and table headers inside strings stay") {
+    const std::string text = "keep = '''\nkey = 1\n[table]\n'''\nkey = 2\n";
+    CHECK(RemoveConfigKeys(text, {"key"}) == "keep = '''\nkey = 1\n[table]\n'''\n");
+  }
+  SECTION("multiline arrays are removed and unrelated keys are untouched") {
+    CHECK(RemoveConfigKeys("key = [\n1,\n2]\nkeep = 3\n", {"key"}) == "keep = 3\n");
+    CHECK(RemoveConfigKeys("keep = 3", {"key"}) == "keep = 3");
+    CHECK(RemoveConfigKeys("key = 1", {"key"}).empty());
+    CHECK(RemoveConfigKeys("", {"key"}).empty());
+  }
+}
+
 TEST_CASE("EditConfigText changes only the edited values", "[cvar]") {
   using rex::cvar::ConfigEdit;
   using rex::cvar::EditConfigText;

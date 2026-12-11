@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <utility>
 
@@ -2618,79 +2619,103 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
   // Update callback flags for system pages and make their protection stricter
   // if needed.
   rex::memory::PageAccess protect_access = rex::memory::PageAccess::kReadOnly;
-  uint32_t protect_system_page_first = UINT32_MAX;
-  for (uint32_t i = system_page_first; i <= system_page_last; ++i) {
-    // Check if need to enable callbacks for the page and raise its protection.
-    //
-    // If enabling invalidation notifications:
-    // - Page writable and not watched for changes yet - protect and enable
-    //   invalidation notifications.
-    // - Page seen as writable by the guest, but only needs data providers -
-    //   just set the bits to enable invalidation notifications (already has
-    //   even stricter protection than needed).
-    // - Page not writable as requested by the game - don't do anything (need
-    //   real access violations here).
-    // If enabling data providers:
-    // - Page accessible (either read/write or read-only) and didn't need data
-    //   providers initially - protect and enable data providers.
-    // - Otherwise - do nothing.
-    //
-    // It's safe not to await data provider completion here before protecting as
-    // this never makes protection lighter, so it can't interfere with page
-    // faults that await data providers.
-    //
-    // Enabling data providers doesn't need to be deferred - providers will be
-    // polled for the last time without releasing the lock.
-    SystemPageFlagsBlock& page_flags_block = system_page_flags_[i >> 6];
-    uint64_t page_flags_bit = uint64_t(1) << (i & 63);
-    if (measure && (page_flags_block.notify_on_invalidation & page_flags_bit)) {
-      memory_->watch_diagnostics_.AlreadyArmed(alias, source);
+  // A run of pages to protect, [first, end): one ProtectWatchRange per run.
+  uint32_t protect_run_first = UINT32_MAX;
+  uint32_t protect_run_end = 0;
+  auto protect_run = [&]() {
+    if (protect_run_first != UINT32_MAX) {
+      ProtectWatchRange(protect_run_first, protect_run_end - protect_run_first, protect_access,
+                        MemoryWatchOperation::kWriteProtect, source);
+      protect_run_first = UINT32_MAX;
     }
-    uint32_t guest_page_number =
-        rex::sat_sub(i * system_page_size_, host_address_offset()) >> page_size_shift_;
-    if (guest_page_number >= page_table_.size()) {
-      REXSYS_ERROR("Access callback page OOB: system_page={} guest_page={} offset=0x{:X}", i,
-                   guest_page_number, host_address_offset());
-      assert_always();
-      continue;
+  };
+  // Check if need to enable callbacks for the page and raise its protection.
+  //
+  // If enabling invalidation notifications:
+  // - Page writable and not watched for changes yet - protect and enable
+  //   invalidation notifications.
+  // - Page seen as writable by the guest, but only needs data providers -
+  //   just set the bits to enable invalidation notifications (already has
+  //   even stricter protection than needed).
+  // - Page not writable as requested by the game - don't do anything (need
+  //   real access violations here).
+  // If enabling data providers:
+  // - Page accessible (either read/write or read-only) and didn't need data
+  //   providers initially - protect and enable data providers.
+  // - Otherwise - do nothing.
+  //
+  // It's safe not to await data provider completion here before protecting as
+  // this never makes protection lighter, so it can't interfere with page
+  // faults that await data providers.
+  //
+  // Enabling data providers doesn't need to be deferred - providers will be
+  // polled for the last time without releasing the lock.
+  //
+  // Pages already watched for invalidation need nothing (callers ask for whole
+  // ranges again after uploading a part of them, and for all three views): per
+  // block of 64 pages only the bits not armed yet are visited, in order. An
+  // armed page between two pages to protect still ends the run, as before.
+  const uint32_t block_index_first = system_page_first >> 6;
+  const uint32_t block_index_last = system_page_last >> 6;
+  for (uint32_t block_index = block_index_first; block_index <= block_index_last; ++block_index) {
+    SystemPageFlagsBlock& page_flags_block = system_page_flags_[block_index];
+    uint64_t range_bits = UINT64_MAX;
+    if (block_index == block_index_first) {
+      range_bits &= UINT64_MAX << (system_page_first & 63);
     }
-    rex::memory::PageAccess current_page_access =
-        ToPageAccess(page_table_[guest_page_number].current_protect);
-    bool protect_system_page = false;
-    // Don't do anything with inaccessible pages - don't protect, don't enable
-    // callbacks - because real access violations are needed there. And don't
-    // enable invalidation notifications for read-only pages for the same
-    // reason.
-    if (current_page_access != rex::memory::PageAccess::kNoAccess) {
-      if (enable_invalidation_notifications) {
-        if (current_page_access != rex::memory::PageAccess::kReadOnly &&
-            (page_flags_block.notify_on_invalidation & page_flags_bit) == 0) {
-          // A read-watched page (data providers) is already inaccessible,
-          // stricter than needed: only the flag is set then.
-          protect_system_page = !IsReadWatchedPage(heap_base_, i);
-          page_flags_block.notify_on_invalidation |= page_flags_bit;
-          if (measure) {
-            memory_->watch_diagnostics_.Arm(alias, source, i, system_page_count_);
-          }
+    if (block_index == block_index_last) {
+      range_bits &= UINT64_MAX >> (63 - (system_page_last & 63));
+    }
+    if (measure) {
+      const uint64_t armed = page_flags_block.notify_on_invalidation & range_bits;
+      if (armed) {
+        memory_->watch_diagnostics_.AlreadyArmed(alias, source, uint32_t(std::popcount(armed)));
+      }
+    }
+    uint64_t pending = range_bits & ~page_flags_block.notify_on_invalidation;
+    while (pending) {
+      const uint32_t i = (block_index << 6) | uint32_t(std::countr_zero(pending));
+      pending &= pending - 1;
+      if (protect_run_first != UINT32_MAX && i != protect_run_end) {
+        protect_run();
+      }
+      const uint64_t page_flags_bit = uint64_t(1) << (i & 63);
+      uint32_t guest_page_number =
+          rex::sat_sub(i * system_page_size_, host_address_offset()) >> page_size_shift_;
+      if (guest_page_number >= page_table_.size()) {
+        REXSYS_ERROR("Access callback page OOB: system_page={} guest_page={} offset=0x{:X}", i,
+                     guest_page_number, host_address_offset());
+        assert_always();
+        continue;
+      }
+      rex::memory::PageAccess current_page_access =
+          ToPageAccess(page_table_[guest_page_number].current_protect);
+      bool protect_system_page = false;
+      // Don't do anything with inaccessible pages - don't protect, don't enable
+      // callbacks - because real access violations are needed there. And don't
+      // enable invalidation notifications for read-only pages for the same
+      // reason.
+      if (current_page_access != rex::memory::PageAccess::kNoAccess &&
+          current_page_access != rex::memory::PageAccess::kReadOnly) {
+        // A read-watched page (data providers) is already inaccessible,
+        // stricter than needed: only the flag is set then.
+        protect_system_page = !IsReadWatchedPage(heap_base_, i);
+        page_flags_block.notify_on_invalidation |= page_flags_bit;
+        if (measure) {
+          memory_->watch_diagnostics_.Arm(alias, source, i, system_page_count_);
         }
       }
-    }
-    if (protect_system_page) {
-      if (protect_system_page_first == UINT32_MAX) {
-        protect_system_page_first = i;
-      }
-    } else {
-      if (protect_system_page_first != UINT32_MAX) {
-        ProtectWatchRange(protect_system_page_first, i - protect_system_page_first,
-                           protect_access, MemoryWatchOperation::kWriteProtect, source);
-        protect_system_page_first = UINT32_MAX;
+      if (protect_system_page) {
+        if (protect_run_first == UINT32_MAX) {
+          protect_run_first = i;
+        }
+        protect_run_end = i + 1;
+      } else {
+        protect_run();
       }
     }
   }
-  if (protect_system_page_first != UINT32_MAX) {
-    ProtectWatchRange(protect_system_page_first, system_page_last + 1 - protect_system_page_first,
-                       protect_access, MemoryWatchOperation::kWriteProtect, source);
-  }
+  protect_run();
 }
 
 bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> global_lock_locked_once,

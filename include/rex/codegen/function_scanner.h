@@ -267,17 +267,25 @@ BlockDiscoveryResult discoverBlocks(
  *
  * Patterns detected:
  * - ABSOLUTE: lwzx loads full 32-bit addresses
- * - COMPUTED: lbzx + rlwinm (byte offset with shift)
+ * - COMPUTED: lbzx or lhzx + rlwinm (byte or 16-bit offset with shift)
  * - BYTEOFFSET: lbzx + add (byte offset direct)
  * - SHORTOFFSET: lhzx + add (16-bit offset)
+ *
+ * The entry count comes from FindJumpTableBound (codegen/jump_table_bounds.h).
+ * A table without a compare bound is read up to the clrlwi bound or the jump
+ * table entry limit, and ends earlier at an entry that fails a target test,
+ * whose address reaches its lowest target above the table, or that is a known
+ * function entry.
  *
  * @param decoded The decoded binary
  * @param bctrAddr Address of the bctr instruction
  * @param containingRegion Code region for validation
+ * @param knownFunctions Known function entries, or null
  * @return JumpTable if detected, empty optional otherwise
  */
 std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAddr,
                                          const CodeRegion& containingRegion, uint32_t funcStart,
-                                         uint32_t funcEnd);
+                                         uint32_t funcEnd,
+                                         const std::unordered_set<uint32_t>* knownFunctions = nullptr);
 
 }  // namespace rex::codegen

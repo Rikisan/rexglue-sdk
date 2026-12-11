@@ -27,6 +27,7 @@
 #include <rex/graphics/native/resolve_pass.h>
 #include <rex/graphics/native/scale.h>
 #include <rex/graphics/native/resolve_image_pool.h>
+#include <rex/graphics/native/resolve_destination.h>
 #include <rex/graphics/xenos.h>
 #include <rex/ui/vulkan/api.h>
 
@@ -157,6 +158,24 @@ class Resolver {
     // Copied from the render target into the texture without an image
     // (native_resolve_into_textures_direct; in into_textures too).
     uint64_t images_direct = 0;
+    // Colour resolves of at least 640x360 not kept for the present because
+    // they don't go to a recent front buffer (native_resolve_front_buffer_present).
+    uint64_t not_present_candidates = 0;
+    // Depth resolves drawn by the pass straight into their textures
+    // (native_resolve_depth_into_textures_direct; in into_textures too).
+    uint64_t depth_drawn = 0;
+    // native_resolve_memory_lazy: guest memory writes deferred, then dropped
+    // because a later resolve wrote over the whole range, or recorded: for a
+    // reader's request, before a resolve over part of the range, for their
+    // age, or written at once after all (its texture didn't take the copy);
+    // lost: the texture holding the pixels was gone when needed.
+    uint64_t lazy_deferred = 0;
+    uint64_t lazy_superseded = 0;
+    uint64_t lazy_flushed_read = 0;
+    uint64_t lazy_flushed_partial = 0;
+    uint64_t lazy_flushed_age = 0;
+    uint64_t lazy_written_at_once = 0;
+    uint64_t lazy_lost = 0;
     uint64_t sharing_cow = 0, sharing_reused = 0, sharing_allocated = 0;
   };
   Stats TakeStats() {
@@ -194,6 +213,22 @@ class Resolver {
   // The last colour resolve of at least 640x360: what to present when the
   // front buffer address was not resolved to (AoT's fallback).
   uint32_t present_address() const { return present_address_; }
+  // The swap's front buffer (physical) and whether the present found a
+  // resolve there: with native_resolve_front_buffer_present, once it has,
+  // only resolves to the recent front buffers keep an image for the present.
+  void NoteSwap(uint32_t front_buffer, bool resolved_there, uint64_t frame);
+
+  // native_resolve_memory_lazy: whether the next resolves may defer their
+  // guest memory writes (the command processor: not while resolves are read
+  // back for the CPU).
+  void SetDeferredWritesAllowed(bool allowed) { deferred_writes_allowed_ = allowed; }
+  // The deferred writes overlapping [start, start + length) recorded now (the
+  // shared memory's handler, before a reader's work), or all of them.
+  void FlushDeferredWrites(uint32_t start, uint32_t length);
+  void FlushAllDeferredWrites();
+  // Once a frame: deferred writes a few frames old recorded (a resolve the
+  // game doesn't repeat: its texture may be evicted some time later).
+  void AgeDeferredWrites(uint64_t frame);
 
   void Transition(CommandRecorder* command_buffer, ResolvedTexture& texture, VkImageLayout layout);
 
@@ -218,6 +253,24 @@ class Resolver {
   void Unindex(const ResolvedTexture* texture);
   void Reindex(ResolvedTexture* texture);
   void LogOnce(uint32_t reason_bit, const char* message);
+  // Whether a colour resolve of at least 640x360 to dest_base is one the
+  // present may show (PresentFrame): any while the title isn't known to
+  // resolve into its front buffer, else one to a recent front buffer.
+  bool IsPresentCandidate(uint32_t dest_base, uint64_t frame) const;
+  // native_resolve_memory_lazy: a guest memory write the resolve pass
+  // prepared, owed to [write.written_start, + written_length), to be done
+  // from the texture that took the resolve's pixels as they are.
+  struct DeferredMemoryWrite {
+    ResolveMemory::DeferredWrite write;
+    ResolveDestination destination;
+    std::shared_ptr<const void> snapshot;
+    // Depth: the stencil kept with it (ResolveMemory::SnapshotStencil).
+    VkBuffer stencil = VK_NULL_HANDLE;
+    uint64_t frame = 0;
+  };
+  // Records it; false (counted as lost) if its texture is gone.
+  bool RecordDeferredWrite(const DeferredMemoryWrite& deferred);
+  void UpdateDeferredWritesPending();
   // Records the range the resolve writes and marks it in the shared memory
   // (unless marked_start / marked_length, what the memory pass marked, cover
   // it).
@@ -256,6 +309,14 @@ class Resolver {
   std::unordered_map<uint64_t, std::shared_ptr<ResolvedTexture>> textures_;
   ResolveImagePool<ResolvedTexture> spare_images_;
   uint32_t present_address_ = UINT32_MAX;
+  // NoteSwap: the last distinct front buffers (UINT32_MAX: none), and the
+  // frame the present last found a resolve at the front buffer (0: never).
+  static constexpr size_t kRecentFrontBuffers = 4;
+  uint32_t recent_front_buffers_[kRecentFrontBuffers] = {UINT32_MAX, UINT32_MAX, UINT32_MAX,
+                                                         UINT32_MAX};
+  uint64_t front_buffer_resolved_frame_ = 0;
+  std::vector<DeferredMemoryWrite> deferred_writes_;
+  bool deferred_writes_allowed_ = false;
   uint32_t logged_ = 0;
   uint64_t next_texture_id_ = 1;
   uint64_t next_serial_ = 1;

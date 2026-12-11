@@ -108,6 +108,12 @@ void set_current_thread_name(const std::string_view name);
 // Yields the current thread to the scheduler. Maybe.
 void MaybeYield();
 
+// `count` CPU spin-wait hints (x86 pause, ARM yield): a short wait that keeps
+// the thread on its core, from well under a microsecond to a few, by CPU.
+// For a thread polling for something another thread does soon, where
+// MaybeYield would hand the core away and come back late.
+void SpinPause(uint32_t count);
+
 // Memory barrier (request - may be ignored).
 void SyncMemory();
 

@@ -19,11 +19,13 @@
 #include <rex/logging.h>
 #include <rex/memory.h>
 #include <rex/hook.h>
+#include <rex/kernel/xboxkrnl/error.h>
 #include <rex/types.h>
 #include <rex/string.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/thread_state.h>
 #include <rex/system/xfile.h>
+#include <rex/system/xthread.h>
 #include <rex/system/xtypes.h>
 
 using rex::X_STATUS;
@@ -339,21 +341,28 @@ u32 MoveFileA_entry(mapped_string lpExistingFileName, mapped_string lpNewFileNam
   const char* dst = static_cast<const char*>(lpNewFileName);
 
   auto* fs = REX_KERNEL_FS();
+  // A failure sets the last error as Win32 does: callers read GetLastError to
+  // tell a missing file from an existing destination (upstream rexglue
+  // 28d9c133).
   auto* src_entry = fs->ResolvePath(src);
   if (!src_entry) {
     REXKRNL_DEBUG("rexcrt_MoveFileA: source not found '{}'", src);
+    rex::system::XThread::SetLastError(X_ERROR_FILE_NOT_FOUND);
     return 0;
   }
   // Win32 MoveFileA fails if the destination already exists; callers wanting
   // overwrite semantics use MoveFileExA with MOVEFILE_REPLACE_EXISTING.
   if (fs->ResolvePath(dst)) {
     REXKRNL_DEBUG("rexcrt_MoveFileA: destination exists '{}'", dst);
+    rex::system::XThread::SetLastError(X_ERROR_ALREADY_EXISTS);
     return 0;
   }
 
   X_STATUS rename_status = src_entry->Rename(rex::to_path(dst));
   if (rename_status != X_STATUS_SUCCESS) {
     REXKRNL_DEBUG("rexcrt_MoveFileA: rename failed '{}' -> '{}': {:#x}", src, dst, rename_status);
+    rex::system::XThread::SetLastError(
+        rex::kernel::xboxkrnl::xeRtlNtStatusToDosError(rename_status));
     return 0;
   }
   REXKRNL_TRACE("rexcrt_MoveFileA: '{}' -> '{}'", src, dst);
@@ -519,10 +528,22 @@ u32 CopyFileA_entry(mapped_string lpExistingFileName, mapped_string lpNewFileNam
 
 u32 RemoveDirectoryA_entry(mapped_string lpPathName) {
   const char* path = static_cast<const char*>(lpPathName);
-  bool ok = REX_KERNEL_FS()->DeletePath(path);
-  if (!ok)
-    REXKRNL_DEBUG("rexcrt_RemoveDirectoryA: FAILED '{}'", path);
-  return ok ? 1u : 0u;
+  auto* fs = REX_KERNEL_FS();
+  if (fs->DeletePath(path))
+    return 1;
+  REXKRNL_DEBUG("rexcrt_RemoveDirectoryA: FAILED '{}'", path);
+  // The last error Win32 gives (upstream rexglue 28d9c133): a missing path, a
+  // folder with something in it, or anything else refused.
+  constexpr uint32_t kErrorDirNotEmpty = 145;
+  const auto* entry = fs->ResolvePath(path);
+  uint32_t error = X_ERROR_ACCESS_DENIED;
+  if (!entry)
+    error = X_ERROR_FILE_NOT_FOUND;
+  else if ((entry->attributes() & rex::filesystem::kFileAttributeDirectory) &&
+           !entry->is_empty_folder())
+    error = kErrorDirNotEmpty;
+  rex::system::XThread::SetLastError(error);
+  return 0;
 }
 
 u32 GetFileType_entry(u32 hFile) {

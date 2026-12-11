@@ -16,6 +16,7 @@
 #include <deque>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -439,6 +440,12 @@ class NativeCommandProcessor : public NullCommandProcessor {
                          const RenderTarget* depth, VkExtent2D extent);
   // Draw pipeline binds since the last CollectRendererFrameCounters.
   uint64_t stats_pipeline_binds_ = 0;
+  // Draws whose vertex / pixel shader indexes registers dynamically (the
+  // translator keeps the registers in an array in private memory then), and
+  // those shaders seen, by ucode hash (the first ones logged).
+  uint64_t stats_dynamic_register_vs_draws_ = 0;
+  uint64_t stats_dynamic_register_ps_draws_ = 0;
+  std::unordered_set<uint64_t> dynamic_register_shaders_;
   // The views and samplers of the last draw's textures (draw_textures_,
   // scaled_texture_mask_) and what they were made from: a draw with the same
   // shaders, fetch constants (fetch_constant_changes_), texture cache bindings

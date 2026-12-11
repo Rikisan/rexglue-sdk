@@ -17,6 +17,8 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/xam/user_profile.h>
 
+#include "profile_setting_file.h"
+
 namespace rex {
 namespace system {
 namespace xam {
@@ -172,13 +174,10 @@ void UserProfile::SaveSetting(UserProfile::Setting* setting) {
     std::filesystem::create_directories(content_dir, ec);
     auto setting_id = fmt::format("{:08X}", setting->setting_id);
     auto file_path = content_dir / setting_id;
-    auto file = rex::filesystem::OpenFile(file_path, "wb");
-    if (!file) {
+    if (ec || !detail::WriteProfileSettingFile(file_path, serialized_setting)) {
       REXSYS_ERROR("Can't save profile setting {} to {}", setting_id, rex::path_to_utf8(file_path));
       return;
     }
-    fwrite(serialized_setting.data(), 1, serialized_setting.size(), file);
-    fclose(file);
   } else {
     // Unsupported for now.  Other settings aren't per-game and need to be
     // stored some other way.

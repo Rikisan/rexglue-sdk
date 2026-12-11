@@ -57,6 +57,7 @@ These apply to the SDK's libraries and tools (`rexruntime`, `rexgpu-native`, `re
 | `REXGLUE_PGO` | `OFF` | `GENERATE`: the SDK is instrumented and each of its modules writes a raw profile to `REXGLUE_PGO_DIR/raw` when the game exits normally (through the menu or by closing the window; a killed process writes none). `USE`: the SDK is optimized with `REXGLUE_PGO_PROFILE`; a new profile file reconfigures and rebuilds the SDK. |
 | `REXGLUE_PGO_DIR` | `<title>/pgo` | Raw profiles (`raw/`) and the merged one. |
 | `REXGLUE_PGO_PROFILE` | `<title>/pgo/rexglue.profdata` | The merged profile `USE` reads. |
+| `REXGLUE_PGO_ATOMIC_COUNTERS` | `OFF` | `ON`: the instrumented SDK and generated code (`REXGLUE_RECOMP_PGO=generate`) count with atomic increments (`-fprofile-update=atomic`). Plain increments lose counts in loops several threads run at once, so such loops look cheaper than they are; atomic ones are exact but slow the instrumented game further. For profiles read as analysis; not needed to train PGO. The generated code picks it up when codegen next writes `generated/rexglue.cmake`. |
 
 Steps, from the title's root (the presets are in the title template's `CMakePresets.json`):
 
@@ -64,6 +65,16 @@ Steps, from the title's root (the presets are in the title template's `CMakePres
 2. Run the game from `out/build/win-amd64-pgo-instrument` and play its usual and heavy scenes for several minutes; exit normally. Several runs add up (one raw file per module, merged across runs); delete `pgo/raw` and `pgo/recomp-raw` to start over.
 3. `cmake --build --preset win-amd64-pgo-merge` (llvm-profdata from the compiler's folder; `pgo/raw/*.profraw` -> `pgo/rexglue.profdata`, `pgo/recomp-raw/*.profraw` -> `pgo/recomp.profdata`).
 4. `cmake --preset win-amd64-pgo-release` and `cmake --build --preset win-amd64-pgo-release` (both profiles).
+
+The instrumented build runs the `rexglue` tool for codegen. Its profile, and that of the `rexruntime` it loads, goes to `pgo/codegen-raw`, which `pgo-merge` does not read: a codegen run is not the game's work. Each module writes its profile once at the game's exit.
+
+What to train on. The profile decides which code is optimized for speed, so the session has to run the code players run:
+
+- the settings the game ships with (its `settings/*.toml` defaults), not overrides left from an A/B test: a frame-rate unlock, `vsync`, a shared-memory or renderer option each switch which paths run every frame;
+- after a default changes which path runs every frame, take a new profile: in the old one the new path never ran and is built as cold code;
+- start from empty `pgo/raw` and `pgo/recomp-raw` (the runtime merges new runs into raw files that are already there, an older build's included).
+
+Reading a profile. The counts are block executions, not time: a waiting loop or a background thread can top the list without costing the frame anything, and a loop several threads run at once is undercounted unless built with `REXGLUE_PGO_ATOMIC_COUNTERS`. Per-frame figures: divide by the swaps of the session (the entry count of `VdSwap_entry` in the SDK's profile, which equals the guest's own swap call count). Where the frame time goes is the thread sampler's job (Finding the hot code below), with `frame_stats_interval` lines for the frame and per-draw costs.
 
 The profile goes stale as the SDK changes: functions changed since it was taken are optimized as without a profile (the mismatch warnings are silenced). Take a new one after larger SDK updates. Profiles of several titles can be merged into one (`llvm-profdata merge` of their raw folders) for an SDK profile shared by the titles.
 

@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -76,6 +77,12 @@ REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_fifo_latest_ready, false, "UI/Vulk
 REXCVAR_DEFINE_BOOL(vulkan_semaphore_reuse_workaround, false, "UI/Vulkan",
                     "Wait for presentation queue idle before each frame to prevent semaphore "
                     "reuse. May fix rendering issues but causes significant performance loss.");
+
+REXCVAR_DEFINE_DOUBLE(present_stats_interval, 0.0, "UI/Presenter",
+                      "Seconds between log lines on the presenter's painting: paints a second "
+                      "(with the interface drawn), and the graphics card time of its paint "
+                      "command buffers. 0: frame_stats_interval's (off when that is 0)")
+    .range(0.0, 3600.0);
 
 namespace rex {
 namespace ui {
@@ -279,6 +286,9 @@ VulkanPresenter::~VulkanPresenter() {
 
   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
+
+  // Paint submissions completed (DestroySwapchainAndVulkanSurface).
+  util::DestroyAndNullHandle(dfn.vkDestroyQueryPool, device, paint_stats_.pool);
 
   if (paint_context_.swapchain_render_pass != VK_NULL_HANDLE) {
     dfn.vkDestroyRenderPass(device, paint_context_.swapchain_render_pass, nullptr);
@@ -1990,6 +2000,140 @@ bool VulkanPresenter::CreateFrameGenerationHudless() {
   return true;
 }
 
+void VulkanPresenter::BeginPaintStats(VkCommandBuffer command_buffer, size_t slot,
+                                      size_t slot_count, bool execute_ui_drawers) {
+  PaintStats& stats = paint_stats_;
+  if (!stats.initialized) {
+    stats.initialized = true;
+    double interval = REXCVAR_GET(present_stats_interval);
+    if (interval <= 0.0) {
+      // The renderer's statistics interval, by name (graphics defines it).
+      const std::string frame_stats = rex::cvar::GetFlagByName("frame_stats_interval");
+      char* end = nullptr;
+      const double parsed = frame_stats.empty() ? 0.0 : std::strtod(frame_stats.c_str(), &end);
+      interval = (end && end != frame_stats.c_str() && parsed > 0.0) ? parsed : 0.0;
+    }
+    if (interval <= 0.0 || !slot_count) {
+      return;
+    }
+    const VulkanInstance::Functions& ifn = vulkan_device_->vulkan_instance()->functions();
+    const VkPhysicalDevice physical_device = vulkan_device_->physical_device();
+    VkPhysicalDeviceProperties properties;
+    ifn.vkGetPhysicalDeviceProperties(physical_device, &properties);
+    uint32_t queue_family_count = 0;
+    ifn.vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &queue_family_count, nullptr);
+    std::vector<VkQueueFamilyProperties> queue_families(queue_family_count);
+    ifn.vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &queue_family_count,
+                                                 queue_families.data());
+    const uint32_t queue_family = vulkan_device_->queue_family_graphics_compute();
+    const uint32_t valid_bits =
+        queue_family < queue_family_count ? queue_families[queue_family].timestampValidBits : 0;
+    if (valid_bits && properties.limits.timestampPeriod > 0.0f) {
+      VkQueryPoolCreateInfo pool_info = {};
+      pool_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+      pool_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+      pool_info.queryCount = uint32_t(slot_count * kPaintStatsQueries);
+      if (vulkan_device_->functions().vkCreateQueryPool(vulkan_device_->device(), &pool_info,
+                                                        nullptr, &stats.pool) != VK_SUCCESS) {
+        stats.pool = VK_NULL_HANDLE;
+      }
+      stats.ns_per_tick = double(properties.limits.timestampPeriod);
+      stats.valid_mask = valid_bits >= 64 ? ~uint64_t(0) : (uint64_t(1) << valid_bits) - 1;
+    }
+    stats.slot_written.assign(slot_count, 0);
+    stats.slot_ui_marked.assign(slot_count, 0);
+    stats.interval_seconds = interval;
+    stats.window_start = std::chrono::steady_clock::now();
+    REXLOG_INFO("VulkanPresenter: paint statistics every {:.1f} s{}", interval,
+                stats.pool != VK_NULL_HANDLE ? "" : " (no graphics card time on this device)");
+  }
+  if (stats.interval_seconds <= 0.0) {
+    return;
+  }
+  ++stats.paints;
+  if (execute_ui_drawers) {
+    ++stats.ui_paints;
+  }
+  if (stats.pool != VK_NULL_HANDLE && slot < stats.slot_written.size()) {
+    const VulkanDevice::Functions& dfn = vulkan_device_->functions();
+    // The slot's earlier paint has completed (its submission was awaited
+    // before this one could take the slot).
+    if (stats.slot_written[slot]) {
+      // Value, availability: start, before the interface, end.
+      uint64_t results[kPaintStatsQueries * 2] = {};
+      if (dfn.vkGetQueryPoolResults(vulkan_device_->device(), stats.pool,
+                                    uint32_t(slot * kPaintStatsQueries), kPaintStatsQueries,
+                                    sizeof(results), results, sizeof(uint64_t) * 2,
+                                    VK_QUERY_RESULT_64_BIT |
+                                        VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) == VK_SUCCESS &&
+          results[1] && results[3] && results[5]) {
+        const uint64_t start = results[0] & stats.valid_mask;
+        const uint64_t ui = results[2] & stats.valid_mask;
+        const uint64_t end = results[4] & stats.valid_mask;
+        stats.ticks += (end - start) & stats.valid_mask;
+        stats.ui_ticks += (end - ui) & stats.valid_mask;
+        ++stats.timed;
+      }
+      stats.slot_written[slot] = 0;
+    }
+    stats.slot_ui_marked[slot] = 0;
+    dfn.vkCmdResetQueryPool(command_buffer, stats.pool, uint32_t(slot * kPaintStatsQueries),
+                            kPaintStatsQueries);
+    dfn.vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stats.pool,
+                            uint32_t(slot * kPaintStatsQueries));
+  }
+  const auto now = std::chrono::steady_clock::now();
+  const double seconds = std::chrono::duration<double>(now - stats.window_start).count();
+  if (seconds >= stats.interval_seconds) {
+    const double ms_per_tick = stats.ns_per_tick * 1.0e-6;
+    const double ms_a_paint =
+        stats.timed ? double(stats.ticks) * ms_per_tick / double(stats.timed) : 0.0;
+    const double ui_ms_a_paint =
+        stats.timed ? double(stats.ui_ticks) * ms_per_tick / double(stats.timed) : 0.0;
+    REXLOG_INFO(
+        "VulkanPresenter: {:.1f} paints a second ({:.1f} with the interface), graphics card "
+        "{:.2f} ms a paint (the interface and the end of the pass {:.2f}), {:.1f} ms a second; "
+        "output {}x{}",
+        double(stats.paints) / seconds, double(stats.ui_paints) / seconds, ms_a_paint,
+        ui_ms_a_paint, ms_a_paint * double(stats.paints) / seconds,
+        paint_context_.swapchain_extent.width, paint_context_.swapchain_extent.height);
+    stats.paints = 0;
+    stats.ui_paints = 0;
+    stats.timed = 0;
+    stats.ticks = 0;
+    stats.ui_ticks = 0;
+    stats.window_start = now;
+  }
+}
+
+void VulkanPresenter::EndPaintStats(VkCommandBuffer command_buffer, size_t slot) {
+  PaintStats& stats = paint_stats_;
+  if (stats.pool == VK_NULL_HANDLE || stats.interval_seconds <= 0.0 ||
+      slot >= stats.slot_written.size()) {
+    return;
+  }
+  if (!stats.slot_ui_marked[slot]) {
+    // No interface stamp (a path without the final pass): at the end.
+    MarkPaintStatsInterface(command_buffer, slot);
+  }
+  vulkan_device_->functions().vkCmdWriteTimestamp(
+      command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stats.pool,
+      uint32_t(slot * kPaintStatsQueries + 2));
+  stats.slot_written[slot] = 1;
+}
+
+void VulkanPresenter::MarkPaintStatsInterface(VkCommandBuffer command_buffer, size_t slot) {
+  PaintStats& stats = paint_stats_;
+  if (stats.pool == VK_NULL_HANDLE || stats.interval_seconds <= 0.0 ||
+      slot >= stats.slot_written.size() || stats.slot_ui_marked[slot]) {
+    return;
+  }
+  vulkan_device_->functions().vkCmdWriteTimestamp(
+      command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stats.pool,
+      uint32_t(slot * kPaintStatsQueries + 1));
+  stats.slot_ui_marked[slot] = 1;
+}
+
 Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_drawers) {
   // Begin the submission in place of the one not currently potentially used on
   // the GPU.
@@ -2026,6 +2170,9 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   }
   // vkResetCommandPool resets from both initial and recording states, still
   // safe to return early from this function in case of an error.
+  const size_t paint_stats_slot = size_t(current_paint_submission_index % paint_submission_count);
+  BeginPaintStats(draw_command_buffer, paint_stats_slot, size_t(paint_submission_count),
+                  execute_ui_drawers);
 
   VkSemaphore acquire_semaphore = paint_submission.acquire_semaphore();
 
@@ -2912,6 +3059,8 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     swapchain_image_clear_needed = false;
   }
 
+  // present_stats_interval: what follows is the interface's.
+  MarkPaintStatsInterface(draw_command_buffer, paint_stats_slot);
   if (execute_ui_drawers) {
     // Draw the UI.
     VulkanUIDrawContext ui_draw_context(
@@ -2957,6 +3106,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     }
   }
 
+  EndPaintStats(draw_command_buffer, paint_stats_slot);
   dfn.vkEndCommandBuffer(draw_command_buffer);
 
   // Generation on in the proxy: the refresher holds the real frame rate.

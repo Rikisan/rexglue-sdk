@@ -4048,8 +4048,8 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
   }
   in_render_pass_ = true;
 
-  // Resume any pending ZPD segment now that the pass is open.
-  OpenQuerySegment(false);
+  // Internal transfers must not contribute samples to guest ZPD/VIZ queries.
+  // The guest-draw overload resumes the pending segment on its next pass.
 }
 
 void VulkanCommandProcessor::EndRenderPass() {

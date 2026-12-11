@@ -50,6 +50,22 @@ struct OutputAttempt {
   const char* what;  // for the log
 };
 
+// How many channels the game's frames are handed over with, 2 (the stereo fold) or 6 (the 5.1
+// mix as it is), for audio_output_channels `mode` and a device of `device_channels`. auto folds
+// for a device of 2 channels or fewer (a 1-channel one too: SDL then collapses the fold to mono;
+// a 5.1 stream would use SDL's own downmix). stereo always folds: a device that reports surround
+// but plays only its front pair to the ears (a 7.1 headset with its virtual surround off, a TV's
+// own speakers over HDMI) otherwise loses the centre and the rears, as SDL copies 5.1 into the
+// device layout and folds nothing to the front. surround always hands over 5.1 and leaves any
+// downmix to SDL. After himdo/rexglue-sdk a6c5587.
+inline uint8_t SubmittedChannels(std::string_view mode, int device_channels) {
+  if (mode == "stereo")
+    return 2;
+  if (mode == "surround")
+    return 6;
+  return device_channels <= 2 ? 2 : 6;
+}
+
 inline bool IsUsableDeviceFormat(const OutputRequest& format) {
   return format.freq >= 8000 && format.freq <= 768000 && format.channels >= 1 &&
          format.channels <= 8 && format.format != 0;

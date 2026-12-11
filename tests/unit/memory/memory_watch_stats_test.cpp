@@ -11,6 +11,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <algorithm>
 
+#include <rex/memory/utils.h>
 #include <rex/system/memory_watch_stats.h>
 #include <rex/system/xmemory.h>
 #include <rex/thread.h>
@@ -124,4 +125,74 @@ TEST_CASE("Arming an existing physical watch performs no extra protection", "[me
   CHECK(rearmed.aliases[0].rearmed_pages > 0);
   CHECK(rearmed.aliases[0].restore_calls > 0);
   CHECK(rearmed.aliases[0].failures == 0);
+}
+
+TEST_CASE("Re-arming a range visits its unarmed pages only, one protection per run",
+          "[memory][physical]") {
+  auto& memory = rex::testing::GetTestMemory();
+  struct RestoreStats {
+    Memory& memory;
+    bool enabled;
+    ~RestoreStats() { memory.SetMemoryWatchStatsEnabled(enabled); }
+  } restore{memory, memory.memory_watch_stats_enabled()};
+  memory.SetMemoryWatchStatsEnabled(true);
+  auto* heap = const_cast<BaseHeap*>(memory.LookupHeap(0xA0000000));
+  REQUIRE(heap);
+  struct Release {
+    BaseHeap* heap;
+    uint32_t address = 0;
+    ~Release() {
+      if (address)
+        heap->Release(address, nullptr);
+    }
+  } allocation{heap};
+  // Several blocks of 64 host pages, so whole armed blocks and partial ones are
+  // both crossed.
+  constexpr uint32_t kSize = 0x100000;
+  REQUIRE(heap->Alloc(kSize, kSize, kMemoryAllocationReserve | kMemoryAllocationCommit,
+                      kMemoryProtectRead | kMemoryProtectWrite, false, &allocation.address));
+  const uint32_t physical = allocation.address - 0xA0000000;
+  const uint32_t page = uint32_t(rex::memory::page_size());
+  const uint32_t pages = kSize / page;
+  REQUIRE(pages > 130);
+
+  memory.TakeMemoryWatchStats();
+  memory.EnablePhysicalMemoryAccessCallbacks(physical, kSize, true, false,
+                                             MemoryWatchSource::kUploadHash);
+  const auto first = memory.TakeMemoryWatchStats();
+  CHECK(first.aliases[0].armed_pages == pages);
+  CHECK(first.aliases[0].write_calls == 1);
+  CHECK(first.aliases[0].write_pages == pages);
+
+  // Two pages written, far apart (different blocks), lose their watch.
+  const uint32_t written[] = {3, pages - 5};
+  for (uint32_t written_page : written) {
+    auto lock = rex::thread::global_critical_region::AcquireDirect();
+    REQUIRE(memory.TriggerPhysicalMemoryCallbacks(
+        std::move(lock), allocation.address + written_page * page, page, true, true));
+  }
+  memory.TakeMemoryWatchStats();
+
+  // The whole range asked again: only the two are armed, as two runs.
+  memory.EnablePhysicalMemoryAccessCallbacks(physical, kSize, true, false,
+                                             MemoryWatchSource::kUploadHash);
+  const auto again = memory.TakeMemoryWatchStats();
+  CHECK(again.aliases[0].armed_pages == 2);
+  CHECK(again.aliases[0].already_armed_pages == pages - 2);
+  CHECK(again.aliases[0].write_calls == 2);
+  CHECK(again.aliases[0].write_pages == 2);
+  CHECK(again.aliases[0].failures == 0);
+
+  // Two neighbours written: one run of two pages.
+  for (uint32_t written_page : {uint32_t(70), uint32_t(71)}) {
+    auto lock = rex::thread::global_critical_region::AcquireDirect();
+    REQUIRE(memory.TriggerPhysicalMemoryCallbacks(
+        std::move(lock), allocation.address + written_page * page, page, true, true));
+  }
+  memory.TakeMemoryWatchStats();
+  memory.EnablePhysicalMemoryAccessCallbacks(physical, kSize, true, false,
+                                             MemoryWatchSource::kUploadHash);
+  const auto neighbours = memory.TakeMemoryWatchStats();
+  CHECK(neighbours.aliases[0].write_calls == 1);
+  CHECK(neighbours.aliases[0].write_pages == 2);
 }

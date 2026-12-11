@@ -14,6 +14,7 @@
 #include <rex/graphics/native/resolve_memory.h>
 
 #include <algorithm>
+#include <cstring>
 #include <string>
 
 #include <rex/cvar.h>
@@ -365,7 +366,7 @@ layout(push_constant) uniform Constants {
 } c;
 )glsl";
 
-constexpr char kDirectShaderMain[] = R"glsl(
+constexpr char kDirectShaderSource[] = R"glsl(
 layout(set = 1, binding = 0, std430) buffer Dest {
   uint dest[];
 };
@@ -383,6 +384,11 @@ uint SourceCell(uvec2 pixel) {
 #endif
 }
 
+)glsl";
+
+// The direct shader after its SourceCell: the destination address and the
+// store (shared with the deferred depth write).
+constexpr char kDirectShaderBody[] = R"glsl(
 int TiledAddressCombine(int outer_inner_bytes, int bank, int pipe, int y_lsb) {
   return (y_lsb << 4) | (pipe << 6) | (bank << 11) | (outer_inner_bytes & 0xF) |
          (((outer_inner_bytes >> 4) & 0x1) << 5) | (((outer_inner_bytes >> 5) & 0x7) << 8) |
@@ -484,6 +490,221 @@ struct DirectConstants {
 // shaders read for a sanitized sample selection: the first one, and with
 // averaging the others of the pair or the four (XeResolveFirstSampleIndex,
 // XeResolveColorCopySampleOffsetsBytes).
+// native_resolve_memory_lazy, depth: the target's stencil over the copy
+// (one sample, from its (0, 0)) kept in a buffer, a byte a pixel, four a word
+// row after row (the texture keeps the depth, not the stencil). The direct
+// layout: set 0 the target (its stencil view at binding 1), set 1 the buffer.
+constexpr char kStencilSnapshotShader[] = R"glsl(
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform Constants {
+  uint width;
+  uint height;
+} c;
+
+layout(set = 0, binding = 1) uniform utexture2D src_stencil;
+layout(set = 1, binding = 0, std430) buffer Stencil {
+  uint stencil[];
+};
+
+void main() {
+  uvec2 index = gl_GlobalInvocationID.xy;
+  uint x = index.x << 2u;
+  if (x >= c.width || index.y >= c.height) {
+    return;
+  }
+  uint word = 0u;
+  for (uint i = 0u; i < 4u; ++i) {
+    word |= (texelFetch(src_stencil, ivec2(x + i, index.y), 0).r & 0xFFu) << (i * 8u);
+  }
+  stencil[(index.y * c.width + x) >> 2u] = word;
+}
+)glsl";
+
+// native_resolve_memory_lazy, depth: the cell the direct shader writes, made
+// from the texture the resolve pass drew the depth into (as the texture cache
+// holds k_24_8 / k_24_8_FLOAT: float24 already at twice the host's value) and
+// the stencil snapshot, from (0, 0) at 1x. Set 0 the texture and the
+// snapshot, set 1 the shared memory; then kDirectShaderBody.
+constexpr char kDepthWriteSource[] = R"glsl(
+layout(set = 0, binding = 0) uniform texture2D src_depth;
+layout(set = 0, binding = 1, std430) readonly buffer Stencil {
+  uint stencil[];
+};
+layout(set = 1, binding = 0, std430) buffer Dest {
+  uint dest[];
+};
+
+uint Encode20e4(float f) {
+  uint b = floatBitsToUint(clamp(f, 0.0, 1.99999988));
+  uint biased = b < 0x38800000u
+                    ? ((b & 0x7FFFFFu) | 0x800000u) >> min(113u - (b >> 23), 24u)
+                    : b + 0xC8000000u;
+  return ((biased + 3u + ((biased >> 3) & 1u)) >> 3) & 0xFFFFFFu;
+}
+
+uint SourceCell(uvec2 pixel) {
+  float depth = texelFetch(src_depth, ivec2(pixel), 0).r;
+  uint depth24 =
+      c.format == 1u ? Encode20e4(depth) : uint(round(clamp(depth, 0.0, 1.0) * 16777215.0));
+  // The snapshot's row length is the copy's width.
+  uint width = ((c.coordinate_info >> 5u) & ((1u << 11u) - 1u)) << 3u;
+  uint index = pixel.y * width + pixel.x;
+  return (depth24 << 8) | ((stencil[index >> 2u] >> ((index & 3u) * 8u)) & 0xFFu);
+}
+)glsl";
+
+// native_resolve_memory_lazy, a resolve the SDK's full copy converts (not
+// native_resolve_direct's raw cells): its guest memory written later from the
+// texture that took the render target's pixels as they are (one sample, from
+// the copy's first pixel at its texel (0, 0)), as the SDK's full copy writes
+// them: the values through the EDRAM cell's precision (7e3), red / blue swap,
+// the destination format's packing (unsigned or float, no exponent bias),
+// tiled 2D address and 32-bit endian swap. A pixel an invocation, 8x8 a group.
+// The direct layout: set 0 the image, set 1 the shared memory; the constants
+// are DirectConstants' first five words, then the copy's height.
+constexpr char kTextureWriteShader[] = R"glsl(
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform Constants {
+  uint edram_info;
+  uint coordinate_info;
+  uint dest_info;
+  uint dest_coordinate_info;
+  uint dest_base;
+  uint height;
+} c;
+
+layout(set = 0, binding = 0) uniform texture2D src_color;
+layout(set = 1, binding = 0, std430) buffer Dest {
+  uint dest[];
+};
+
+uint Encode7e3(float f) {
+  uint b = floatBitsToUint(clamp(f, 0.0, 31.875));
+  uint biased = b < 0x3E800000u
+                    ? ((b & 0x7FFFFFu) | 0x800000u) >> min(125u - (b >> 23), 24u)
+                    : b + 0xC2000000u;
+  return ((biased + 0x7FFFu + ((biased >> 16) & 1u)) >> 16) & 0x3FFu;
+}
+
+// XeUnpackR10G10B10A2Float's component.
+float Decode7e3(uint f) {
+  if (f == 0u) {
+    return 0.0;
+  }
+  uint mantissa = f & 0x7Fu;
+  uint exponent = f >> 7u;
+  if (exponent == 0u) {
+    uint lzcnt = 7u - uint(findMSB(mantissa));
+    exponent = 1u - lzcnt;
+    mantissa = (mantissa << lzcnt) & 0x7Fu;
+  }
+  return uintBitsToFloat(((exponent + 124u) << 23u) | (mantissa << 16u));
+}
+
+int TiledAddressCombine(int outer_inner_bytes, int bank, int pipe, int y_lsb) {
+  return (y_lsb << 4) | (pipe << 6) | (bank << 11) | (outer_inner_bytes & 0xF) |
+         (((outer_inner_bytes >> 4) & 0x1) << 5) | (((outer_inner_bytes >> 5) & 0x7) << 8) |
+         (outer_inner_bytes >> 8 << 12);
+}
+
+int TiledAddress2D(ivec2 p, uint pitch_macro_tiles, uint bytes_per_block_log2) {
+  int outer_blocks = ((p.y >> 5) * int(pitch_macro_tiles) + (p.x >> 5)) << 6;
+  int inner_blocks = (((p.y >> 1) & 0x7) << 3) | (p.x & 0x7);
+  int outer_inner_bytes = (outer_blocks | inner_blocks) << int(bytes_per_block_log2);
+  int bank = (p.y >> 4) & 0x1;
+  int pipe = ((p.x >> 3) & 0x3) ^ (((p.y >> 3) & 0x1) << 1);
+  return TiledAddressCombine(outer_inner_bytes, bank, pipe, p.y & 1);
+}
+
+uint EndianSwap32(uint value, uint endian) {
+  if (endian == 1u || endian == 2u) {
+    value = ((value & 0x00FF00FFu) << 8u) | ((value & 0xFF00FF00u) >> 8u);
+  }
+  if (endian == 2u || endian == 3u) {
+    value = (value << 16u) | (value >> 16u);
+  }
+  return value;
+}
+
+void main() {
+  uint width = ((c.coordinate_info >> 5u) & ((1u << 11u) - 1u)) << 3u;
+  uvec2 pixel_index = gl_GlobalInvocationID.xy;
+  if (pixel_index.x >= width || pixel_index.y >= c.height) {
+    return;
+  }
+  vec4 color = texelFetch(src_color, ivec2(pixel_index), 0);
+  // What the EDRAM cell kept of it.
+  uint edram_format = (c.edram_info >> 26u) & 15u;
+  if (edram_format == 3u || edram_format == 12u) {
+    color = vec4(Decode7e3(Encode7e3(color.r)), Decode7e3(Encode7e3(color.g)),
+                 Decode7e3(Encode7e3(color.b)), round(clamp(color.a, 0.0, 1.0) * 3.0) / 3.0);
+  }
+  if ((c.dest_info & (1u << 24u)) != 0u) {
+    color = color.bgra;
+  }
+  uint format = (c.dest_info >> 7u) & 63u;
+  uint words[2];
+  uint bytes_per_block_log2 = 2u;
+  switch (format) {
+    case 7u:  // k_2_10_10_10
+    case 54u: {  // k_2_10_10_10_AS_16_16_16_16
+      uvec3 rgb = uvec3(round(clamp(color.rgb, 0.0, 1.0) * 1023.0));
+      words[0] = rgb.r | (rgb.g << 10u) | (rgb.b << 20u) |
+                 (uint(round(clamp(color.a, 0.0, 1.0) * 3.0)) << 30u);
+    } break;
+    case 31u:  // k_16_16_FLOAT
+      words[0] = packHalf2x16(color.rg);
+      break;
+    case 32u:  // k_16_16_16_16_FLOAT
+      words[0] = packHalf2x16(color.rg);
+      words[1] = packHalf2x16(color.ba);
+      bytes_per_block_log2 = 3u;
+      break;
+    case 36u:  // k_32_FLOAT
+      words[0] = floatBitsToUint(color.r);
+      break;
+    default: {  // k_8_8_8_8 and its _A / AS_16_16_16_16 forms
+      uvec4 b = uvec4(round(clamp(color, 0.0, 1.0) * 255.0));
+      words[0] = b.r | (b.g << 8u) | (b.b << 16u) | (b.a << 24u);
+    } break;
+  }
+  uvec2 dest_position =
+      pixel_index + (((uvec2(c.dest_coordinate_info) >> uvec2(20u, 24u)) & 15u) << 3u);
+  uint pitch_macro_tiles = c.dest_coordinate_info & ((1u << 10u) - 1u);
+  uint dest_address =
+      uint(TiledAddress2D(ivec2(dest_position), pitch_macro_tiles, bytes_per_block_log2)) +
+      c.dest_base;
+  uint endian = c.dest_info & 7u;
+  dest[dest_address >> 2u] = EndianSwap32(words[0], endian);
+  if (bytes_per_block_log2 == 3u) {
+    dest[(dest_address >> 2u) + 1u] = EndianSwap32(words[1], endian);
+  }
+}
+)glsl";
+
+// The destination formats kTextureWriteShader packs (xenos::ColorFormat).
+bool TextureWriteFormat(xenos::ColorFormat format) {
+  switch (format) {
+    case xenos::ColorFormat::k_8_8_8_8:
+    case xenos::ColorFormat::k_8_8_8_8_A:
+    case xenos::ColorFormat::k_8_8_8_8_AS_16_16_16_16:
+    case xenos::ColorFormat::k_2_10_10_10:
+    case xenos::ColorFormat::k_2_10_10_10_AS_16_16_16_16:
+    case xenos::ColorFormat::k_16_16_FLOAT:
+    case xenos::ColorFormat::k_16_16_16_16_FLOAT:
+    case xenos::ColorFormat::k_32_FLOAT:
+      return true;
+    default:
+      return false;
+  }
+}
+
 uint32_t CopySampleMask(xenos::CopySampleSelect select) {
   switch (select) {
     case xenos::CopySampleSelect::k0:
@@ -572,6 +793,16 @@ bool ResolveMemory::Initialize(Submitter& submitter, RenderTargets& render_targe
       VK_SUCCESS) {
     return false;
   }
+  // ExecuteDeferred's image sources (two sampled images a set, as the
+  // targets' sets).
+  VkDescriptorPoolSize image_source_size = {};
+  image_source_size.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+  image_source_size.descriptorCount = kTransientSets * 2;
+  transient_pool_info.pPoolSizes = &image_source_size;
+  if (dfn.vkCreateDescriptorPool(device, &transient_pool_info, nullptr, &image_source_pool_) !=
+      VK_SUCCESS) {
+    return false;
+  }
 
   // The persistent sets: the EDRAM buffer, and the whole shared memory.
   auto write_storage = [&](VkDescriptorSet set, VkBuffer buffer, VkDeviceSize offset,
@@ -650,7 +881,8 @@ bool ResolveMemory::Initialize(Submitter& submitter, RenderTargets& render_targe
     source += "#define SRC_MS " + std::to_string(variant & 1) + "\n";
     source += kDirectShaderHead;
     source += kSourceShaderPart;
-    source += kDirectShaderMain;
+    source += kDirectShaderSource;
+    source += kDirectShaderBody;
     std::vector<uint32_t> spirv;
     std::string error;
     if (!vulkan::CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, source, spirv, error)) {
@@ -661,6 +893,91 @@ bool ResolveMemory::Initialize(Submitter& submitter, RenderTargets& render_targe
     }
     direct_pipelines_[variant] = util::CreateComputePipeline(
         vulkan_device, direct_layout_, spirv.data(), spirv.size() * sizeof(uint32_t));
+  }
+  {
+    std::vector<uint32_t> spirv;
+    std::string error;
+    if (vulkan::CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, kTextureWriteShader, spirv,
+                                   error)) {
+      texture_write_pipeline_ = util::CreateComputePipeline(
+          vulkan_device, direct_layout_, spirv.data(), spirv.size() * sizeof(uint32_t));
+    } else {
+      // Not fatal: converting resolves then write their memory at once.
+      REXGPU_ERROR("Native renderer: resolve texture write shader failed to compile: {}", error);
+    }
+  }
+  // native_resolve_memory_lazy, depth: the stencil snapshot (direct layout)
+  // and the write from the texture and the snapshot (its own set 0).
+  {
+    std::vector<uint32_t> spirv;
+    std::string error;
+    if (vulkan::CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, kStencilSnapshotShader, spirv,
+                                   error)) {
+      stencil_snapshot_pipeline_ = util::CreateComputePipeline(
+          vulkan_device, direct_layout_, spirv.data(), spirv.size() * sizeof(uint32_t));
+    } else {
+      REXGPU_ERROR("Native renderer: resolve stencil snapshot shader failed to compile: {}",
+                   error);
+    }
+  }
+  {
+    VkDescriptorSetLayoutBinding depth_write_bindings[2] = {};
+    depth_write_bindings[0].binding = 0;
+    depth_write_bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    depth_write_bindings[0].descriptorCount = 1;
+    depth_write_bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    depth_write_bindings[1].binding = 1;
+    depth_write_bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    depth_write_bindings[1].descriptorCount = 1;
+    depth_write_bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo depth_write_set_info = {};
+    depth_write_set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    depth_write_set_info.bindingCount = 2;
+    depth_write_set_info.pBindings = depth_write_bindings;
+    VkDescriptorPoolSize depth_write_sizes[2] = {};
+    depth_write_sizes[0].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    depth_write_sizes[0].descriptorCount = kTransientSets;
+    depth_write_sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    depth_write_sizes[1].descriptorCount = kTransientSets;
+    VkDescriptorPoolCreateInfo depth_write_pool_info = {};
+    depth_write_pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    depth_write_pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    depth_write_pool_info.maxSets = kTransientSets;
+    depth_write_pool_info.poolSizeCount = 2;
+    depth_write_pool_info.pPoolSizes = depth_write_sizes;
+    std::vector<uint32_t> spirv;
+    std::string error;
+    std::string source =
+        "#version 460\n#extension GL_EXT_samplerless_texture_functions : require\n";
+    source += kDirectShaderHead;
+    source += kDepthWriteSource;
+    source += kDirectShaderBody;
+    if (dfn.vkCreateDescriptorSetLayout(device, &depth_write_set_info, nullptr,
+                                        &depth_write_set_layout_) == VK_SUCCESS &&
+        dfn.vkCreateDescriptorPool(device, &depth_write_pool_info, nullptr,
+                                   &depth_write_pool_) == VK_SUCCESS) {
+      VkDescriptorSetLayout depth_write_set_layouts[2] = {depth_write_set_layout_,
+                                                          storage_set_layout_};
+      VkPushConstantRange depth_write_push_constants = {};
+      depth_write_push_constants.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+      depth_write_push_constants.size = sizeof(DirectConstants);
+      VkPipelineLayoutCreateInfo depth_write_layout_info = {};
+      depth_write_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+      depth_write_layout_info.setLayoutCount = 2;
+      depth_write_layout_info.pSetLayouts = depth_write_set_layouts;
+      depth_write_layout_info.pushConstantRangeCount = 1;
+      depth_write_layout_info.pPushConstantRanges = &depth_write_push_constants;
+      if (dfn.vkCreatePipelineLayout(device, &depth_write_layout_info, nullptr,
+                                     &depth_write_layout_) == VK_SUCCESS) {
+        if (vulkan::CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, source, spirv, error)) {
+          depth_write_pipeline_ = util::CreateComputePipeline(
+              vulkan_device, depth_write_layout_, spirv.data(), spirv.size() * sizeof(uint32_t));
+        } else {
+          REXGPU_ERROR("Native renderer: resolve depth write shader failed to compile: {}",
+                       error);
+        }
+      }
+    }
   }
 
   // The SDK's copy pipelines, with the full constants (the destination base
@@ -703,6 +1020,17 @@ void ResolveMemory::Shutdown() {
     for (VkPipeline& pipeline : direct_pipelines_) {
       util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, pipeline);
     }
+    util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, texture_write_pipeline_);
+    util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, stencil_snapshot_pipeline_);
+    util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, depth_write_pipeline_);
+    util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device, depth_write_layout_);
+    util::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device, depth_write_pool_);
+    util::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout, device,
+                               depth_write_set_layout_);
+    for (auto& [base, snapshot] : stencil_snapshots_) {
+      util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, snapshot.buffer);
+      util::DestroyAndNullHandle(dfn.vkFreeMemory, device, snapshot.memory);
+    }
     util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device, direct_layout_);
     util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device, copy_layout_);
     util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device, dump_layout_);
@@ -719,12 +1047,14 @@ void ResolveMemory::Shutdown() {
       dfn.vkDestroyDescriptorPool(device, pool, nullptr);
     }
     util::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device, transient_pool_);
+    util::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device, image_source_pool_);
     util::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout, device, source_set_layout_);
     util::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout, device, storage_set_layout_);
     util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, edram_buffer_);
     util::DestroyAndNullHandle(dfn.vkFreeMemory, device, edram_memory_);
   }
   sources_.clear();
+  stencil_snapshots_.clear();
   pools_.clear();
   pool_sets_left_ = 0;
   edram_set_ = VK_NULL_HANDLE;
@@ -896,7 +1226,10 @@ bool ResolveMemory::Dump(RenderTarget& target, uint32_t span_base, uint32_t span
 
 bool ResolveMemory::Resolve(const RegisterFile& regs, const memory::Memory& memory,
                             RenderTarget& source, uint32_t& written_start_out,
-                            uint32_t& written_length_out) {
+                            uint32_t& written_length_out, DeferredWrite* defer) {
+  if (defer) {
+    defer->valid = false;
+  }
   written_start_out = 0;
   written_length_out = 0;
   if (!submitter_) {
@@ -908,6 +1241,12 @@ bool ResolveMemory::Resolve(const RegisterFile& regs, const memory::Memory& memo
       !resolve_info.copy_dest_extent_length || !resolve_info.coordinate_info.width_div_8 ||
       !resolve_info.height_div_8) {
     return false;
+  }
+  if (defer) {
+    defer->coverage = {resolve_info.copy_dest_base,
+                       resolve_info.copy_dest_coordinate_info.packed,
+                       uint32_t(resolve_info.coordinate_info.width_div_8),
+                       resolve_info.height_div_8, resolve_info.copy_dest_info.value};
   }
   draw_util::ResolveCopyShaderConstants constants;
   uint32_t group_count_x, group_count_y;
@@ -975,17 +1314,50 @@ bool ResolveMemory::Resolve(const RegisterFile& regs, const memory::Memory& memo
     }
   }
 
+  // native_resolve_memory_lazy: a converting copy (the SDK's full 32 / 64bpp
+  // shader) of one sample from the target's (0, 0), when the target is the
+  // resolve's surface, into a format the texture write packs: only prepared
+  // (no dump now).
+  bool converting_defer = false;
+  if (defer && !direct_source && !is_depth && source.samples == VK_SAMPLE_COUNT_1_BIT &&
+      texture_write_pipeline_ != VK_NULL_HANDLE && shared_memory_set_ != VK_NULL_HANDLE &&
+      (copy_shader == draw_util::ResolveCopyShaderIndex::kFull32bpp ||
+       copy_shader == draw_util::ResolveCopyShaderIndex::kFull64bpp)) {
+    const auto dest_info = regs.Get<reg::RB_COPY_DEST_INFO>();
+    const bool float_format = dest_info.copy_dest_format == xenos::ColorFormat::k_16_16_FLOAT ||
+                              dest_info.copy_dest_format == xenos::ColorFormat::k_16_16_16_16_FLOAT ||
+                              dest_info.copy_dest_format == xenos::ColorFormat::k_32_FLOAT;
+    const bool number_ok =
+        dest_info.copy_dest_number == xenos::SurfaceNumberFormat::kUnsignedRepeatingFraction ||
+        (float_format && dest_info.copy_dest_number == xenos::SurfaceNumberFormat::kFloat);
+    const uint32_t tile_count = render_targets_->tile_count();
+    const uint32_t original_base = resolve_info.color_original_base;
+    const uint32_t pitch_tiles = edram_info.pitch_tiles;
+    if (TextureWriteFormat(dest_info.copy_dest_format) && number_ok &&
+        !dest_info.copy_dest_exp_bias && !dest_info.copy_dest_array &&
+        uint32_t(dest_info.copy_dest_endian) <= uint32_t(xenos::Endian128::k16in32) &&
+        pitch_tiles && !source.depth && source.surface.base_tiles % tile_count == original_base &&
+        PitchTiles(source.surface) == pitch_tiles && source.msaa == edram_info.msaa_samples &&
+        source.format == edram_info.format && source.host_width && source.host_height &&
+        edram_info.base_tiles % tile_count == original_base &&
+        !resolve_info.coordinate_info.edram_offset_x_div_8 &&
+        !resolve_info.coordinate_info.edram_offset_y_div_8) {
+      converting_defer = true;
+    }
+  }
+  // The source's samples over the copied tiles (the source owns them):
+  // those the copy reads (native_resolve_dump_samples).
+  uint32_t dump_base = 0, dump_row_length_used = 0, dump_rows = 0, dump_pitch = 0;
+  uint32_t dump_sample_mask = 0b1111;
   if (!direct_source) {
-    // The source's samples over the copied tiles (the source owns them):
-    // those the copy reads (native_resolve_dump_samples).
-    uint32_t dump_base, dump_row_length_used, dump_rows, dump_pitch;
     resolve_info.GetCopyEdramTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
-    const uint32_t sample_mask =
+    dump_sample_mask =
         REXCVAR_GET(native_resolve_dump_samples)
             ? CopySampleMask(resolve_info.copy_dest_coordinate_info.copy_sample_select)
             : 0b1111;
-    if (!Dump(source, dump_base, dump_pitch, dump_row_length_used, dump_rows,
-              edram_info.msaa_samples, sample_mask)) {
+    if (!converting_defer &&
+        !Dump(source, dump_base, dump_pitch, dump_row_length_used, dump_rows,
+              edram_info.msaa_samples, dump_sample_mask)) {
       return false;
     }
   }
@@ -1035,34 +1407,50 @@ bool ResolveMemory::Resolve(const RegisterFile& regs, const memory::Memory& memo
       vulkan_device->functions().vkFreeDescriptorSets(vulkan_device->device(), pool, 1, &dest_set);
     });
   }
-  shared_memory_->Use(NativeSharedMemory::Usage::kComputeWrite,
-                      std::make_pair(resolve_info.copy_dest_extent_start,
-                                     resolve_info.copy_dest_extent_length));
-  CommandRecorder* command_buffer =
-      submitter_->OpenOutsideRenderPass(RenderPassEnd::kResolve, GpuKind::kResolveMemory);
-  if (command_buffer == nullptr) {
-    return false;
-  }
   if (direct_source) {
-    render_targets_->Transition(command_buffer, source,
-                                source.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                                             : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    command_buffer->CmdVkBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, direct_pipeline);
-    VkDescriptorSet direct_sets[2] = {direct_source->set, dest_set};
-    command_buffer->CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, direct_layout_, 0, 2,
-                                            direct_sets, 0, nullptr);
     direct.edram_info = constants.dest_relative.edram_info.packed;
     direct.coordinate_info = constants.dest_relative.coordinate_info.packed;
     direct.dest_info = constants.dest_relative.dest_info.value;
     direct.dest_coordinate_info = constants.dest_relative.dest_coordinate_info.packed;
     direct.dest_base = constants.dest_base;
-    command_buffer->CmdVkPushConstants(direct_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                       sizeof(direct), &direct);
+    uint32_t direct_words[12];
+    static_assert(sizeof(direct_words) == sizeof(DirectConstants));
+    std::memcpy(direct_words, &direct, sizeof(direct));
+    // native_resolve_memory_lazy: a colour copy of one sample from the
+    // target's (0, 0), into the whole shared memory set (not a transient one
+    // tied to this submission), only prepared.
+    if (defer && source.samples == VK_SAMPLE_COUNT_1_BIT && !direct.origin_x &&
+        !direct.origin_y && dest_set == shared_memory_set_ &&
+        direct_pipeline == direct_pipelines_[is_depth ? 2 : 0]) {
+      defer->depth = is_depth;
+      std::memcpy(defer->constants, direct_words, sizeof(direct_words));
+      defer->groups_x = resolve_info.coordinate_info.width_div_8;
+      defer->groups_y = resolve_info.height_div_8;
+      defer->width = uint32_t(resolve_info.coordinate_info.width_div_8) << 3;
+      defer->height = resolve_info.height_div_8 << 3;
+      defer->written_start = resolve_info.copy_dest_extent_start;
+      defer->written_length = resolve_info.copy_dest_extent_length;
+      defer->valid = true;
+      written_start_out = resolve_info.copy_dest_extent_start;
+      written_length_out = resolve_info.copy_dest_extent_length;
+      return true;
+    }
+    CommandRecorder* command_buffer =
+        submitter_->OpenOutsideRenderPass(RenderPassEnd::kResolve, GpuKind::kResolveMemory);
+    if (command_buffer == nullptr) {
+      return false;
+    }
+    render_targets_->Transition(command_buffer, source,
+                                source.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                             : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     // A pixel an invocation, 8x8 a group: the copy's width and height are
     // multiples of 8.
-    command_buffer->CmdVkDispatch(resolve_info.coordinate_info.width_div_8,
-                                  resolve_info.height_div_8, 1);
-    ++direct_resolves_;
+    if (!RecordDirect(direct_words, resolve_info.coordinate_info.width_div_8,
+                      resolve_info.height_div_8, direct_source->set, dest_set,
+                      direct_pipeline, resolve_info.copy_dest_extent_start,
+                      resolve_info.copy_dest_extent_length)) {
+      return false;
+    }
     if (!(logged_ & kLogDirect)) {
       logged_ |= kLogDirect;
       REXGPU_INFO(
@@ -1077,6 +1465,49 @@ bool ResolveMemory::Resolve(const RegisterFile& regs, const memory::Memory& memo
     written_length_out = resolve_info.copy_dest_extent_length;
     return true;
   }
+  if (converting_defer && dest_set == shared_memory_set_) {
+    defer->converting = true;
+    defer->constants[0] = constants.dest_relative.edram_info.packed;
+    defer->constants[1] = constants.dest_relative.coordinate_info.packed;
+    defer->constants[2] = constants.dest_relative.dest_info.value;
+    defer->constants[3] = constants.dest_relative.dest_coordinate_info.packed;
+    defer->constants[4] = constants.dest_base;
+    defer->constants[5] = resolve_info.height_div_8 << 3;
+    defer->groups_x = resolve_info.coordinate_info.width_div_8;
+    defer->groups_y = resolve_info.height_div_8;
+    defer->width = uint32_t(resolve_info.coordinate_info.width_div_8) << 3;
+    defer->height = resolve_info.height_div_8 << 3;
+    defer->written_start = resolve_info.copy_dest_extent_start;
+    defer->written_length = resolve_info.copy_dest_extent_length;
+    defer->dump_base = dump_base;
+    defer->dump_pitch = dump_pitch;
+    defer->dump_row_length = dump_row_length_used;
+    defer->dump_rows = dump_rows;
+    defer->dump_msaa = edram_info.msaa_samples;
+    defer->dump_sample_mask = dump_sample_mask;
+    defer->copy_shader = uint32_t(copy_shader);
+    static_assert(sizeof(constants) <= sizeof(defer->copy_constants));
+    std::memcpy(defer->copy_constants, &constants, sizeof(constants));
+    defer->copy_groups_x = group_count_x;
+    defer->copy_groups_y = group_count_y;
+    defer->valid = true;
+    written_start_out = resolve_info.copy_dest_extent_start;
+    written_length_out = resolve_info.copy_dest_extent_length;
+    return true;
+  }
+  if (converting_defer &&
+      !Dump(source, dump_base, dump_pitch, dump_row_length_used, dump_rows,
+            edram_info.msaa_samples, dump_sample_mask)) {
+    return false;
+  }
+  shared_memory_->Use(NativeSharedMemory::Usage::kComputeWrite,
+                      std::make_pair(resolve_info.copy_dest_extent_start,
+                                     resolve_info.copy_dest_extent_length));
+  CommandRecorder* command_buffer =
+      submitter_->OpenOutsideRenderPass(RenderPassEnd::kResolve, GpuKind::kResolveMemory);
+  if (command_buffer == nullptr) {
+    return false;
+  }
   command_buffer->CmdVkBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,
                                     copy_pipelines_[size_t(copy_shader)]);
   VkDescriptorSet sets[2] = {edram_set_, dest_set};
@@ -1087,6 +1518,312 @@ bool ResolveMemory::Resolve(const RegisterFile& regs, const memory::Memory& memo
   command_buffer->CmdVkDispatch(group_count_x, group_count_y, 1);
   written_start_out = resolve_info.copy_dest_extent_start;
   written_length_out = resolve_info.copy_dest_extent_length;
+  return true;
+}
+
+bool ResolveMemory::RecordDirect(const uint32_t (&constants)[12], uint32_t groups_x,
+                                 uint32_t groups_y, VkDescriptorSet source_set,
+                                 VkDescriptorSet dest_set, VkPipeline pipeline,
+                                 uint32_t written_start, uint32_t written_length) {
+  if (pipeline == VK_NULL_HANDLE || source_set == VK_NULL_HANDLE || dest_set == VK_NULL_HANDLE ||
+      !groups_x || !groups_y) {
+    return false;
+  }
+  shared_memory_->Use(NativeSharedMemory::Usage::kComputeWrite,
+                      std::make_pair(written_start, written_length));
+  CommandRecorder* command_buffer =
+      submitter_->OpenOutsideRenderPass(RenderPassEnd::kResolve, GpuKind::kResolveMemory);
+  if (command_buffer == nullptr) {
+    return false;
+  }
+  command_buffer->CmdVkBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+  VkDescriptorSet sets[2] = {source_set, dest_set};
+  command_buffer->CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, direct_layout_, 0, 2,
+                                          sets, 0, nullptr);
+  command_buffer->CmdVkPushConstants(direct_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                     sizeof(constants), constants);
+  command_buffer->CmdVkDispatch(groups_x, groups_y, 1);
+  ++direct_resolves_;
+  return true;
+}
+
+bool ResolveMemory::ExecuteDeferred(const DeferredWrite& write, RenderTarget& source) {
+  if (!submitter_ || !write.valid || source.depth != write.depth) {
+    return false;
+  }
+  if (write.converting) {
+    // As Resolve would have: the dump, then the SDK's copy.
+    if (write.copy_shader >= copy_pipelines_.size() ||
+        copy_pipelines_[write.copy_shader] == VK_NULL_HANDLE ||
+        !Dump(source, write.dump_base, write.dump_pitch, write.dump_row_length, write.dump_rows,
+              write.dump_msaa, write.dump_sample_mask)) {
+      return false;
+    }
+    shared_memory_->Use(NativeSharedMemory::Usage::kComputeWrite,
+                        std::make_pair(write.written_start, write.written_length));
+    CommandRecorder* command_buffer =
+        submitter_->OpenOutsideRenderPass(RenderPassEnd::kResolve, GpuKind::kResolveMemory);
+    if (command_buffer == nullptr) {
+      return false;
+    }
+    command_buffer->CmdVkBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,
+                                      copy_pipelines_[write.copy_shader]);
+    VkDescriptorSet sets[2] = {edram_set_, shared_memory_set_};
+    command_buffer->CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, copy_layout_, 0, 2,
+                                            sets, 0, nullptr);
+    command_buffer->CmdVkPushConstants(copy_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                       sizeof(draw_util::ResolveCopyShaderConstants),
+                                       write.copy_constants);
+    command_buffer->CmdVkDispatch(write.copy_groups_x, write.copy_groups_y, 1);
+    return true;
+  }
+  const Source* target_source = GetSource(source);
+  if (!target_source) {
+    return false;
+  }
+  CommandRecorder* command_buffer =
+      submitter_->OpenOutsideRenderPass(RenderPassEnd::kResolve, GpuKind::kResolveMemory);
+  if (command_buffer == nullptr) {
+    return false;
+  }
+  render_targets_->Transition(command_buffer, source,
+                              write.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                          : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  return RecordDirect(write.constants, write.groups_x, write.groups_y, target_source->set,
+                      shared_memory_set_, direct_pipelines_[write.depth ? 2 : 0],
+                      write.written_start, write.written_length);
+}
+
+bool ResolveMemory::ExecuteDeferred(const DeferredWrite& write, VkImageView view,
+                                    uint32_t view_width, uint32_t view_height) {
+  if (!submitter_ || !write.valid || write.depth || view == VK_NULL_HANDLE ||
+      view_width < write.width ||
+      view_height < write.height || image_source_pool_ == VK_NULL_HANDLE) {
+    return false;
+  }
+  const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  VkDescriptorSetAllocateInfo allocate_info = {};
+  allocate_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+  allocate_info.descriptorPool = image_source_pool_;
+  allocate_info.descriptorSetCount = 1;
+  allocate_info.pSetLayouts = &source_set_layout_;
+  VkDescriptorSet set;
+  if (dfn.vkAllocateDescriptorSets(device, &allocate_info, &set) != VK_SUCCESS) {
+    LogOnce(kLogDescriptors, "out of deferred resolve source descriptor sets");
+    return false;
+  }
+  VkDescriptorImageInfo image_info = {};
+  image_info.imageView = view;
+  image_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  VkWriteDescriptorSet descriptor_write = {};
+  descriptor_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  descriptor_write.dstSet = set;
+  descriptor_write.dstBinding = 0;
+  descriptor_write.descriptorCount = 1;
+  descriptor_write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+  descriptor_write.pImageInfo = &image_info;
+  dfn.vkUpdateDescriptorSets(device, 1, &descriptor_write, 0, nullptr);
+  VkDescriptorPool pool = image_source_pool_;
+  submitter_->DestroyAfter([vulkan_device, pool, set]() {
+    vulkan_device->functions().vkFreeDescriptorSets(vulkan_device->device(), pool, 1, &set);
+  });
+  if (write.converting) {
+    return RecordDirect(write.constants, write.groups_x, write.groups_y, set, shared_memory_set_,
+                        texture_write_pipeline_, write.written_start, write.written_length);
+  }
+  // The image at 1x, its own size: pixel (x, y) is texel (x, y).
+  DirectConstants direct;
+  std::memcpy(&direct, write.constants, sizeof(direct));
+  direct.origin_x = 0;
+  direct.origin_y = 0;
+  direct.host_sample = 0;
+  direct.scale4 = kScale4Min;
+  direct.host_max_x = view_width - 1;
+  direct.host_max_y = view_height - 1;
+  uint32_t words[12];
+  std::memcpy(words, &direct, sizeof(words));
+  return RecordDirect(words, write.groups_x, write.groups_y, set, shared_memory_set_,
+                      direct_pipelines_[0], write.written_start, write.written_length);
+}
+
+VkBuffer ResolveMemory::SnapshotStencil(RenderTarget& source, const DeferredWrite& write,
+                                        uint32_t dest_base) {
+  if (!submitter_ || !write.valid || !write.depth || !source.depth ||
+      source.samples != VK_SAMPLE_COUNT_1_BIT || stencil_snapshot_pipeline_ == VK_NULL_HANDLE ||
+      source.scale4 != kScale4Min || write.width > source.host_width ||
+      write.height > source.host_height || (write.width & 3)) {
+    return VK_NULL_HANDLE;
+  }
+  const Source* target_source = GetSource(source);
+  if (!target_source) {
+    return VK_NULL_HANDLE;
+  }
+  const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  // The destination's buffer, made larger when needed (the old one released
+  // after the submissions that may still read it).
+  const VkDeviceSize size = VkDeviceSize(write.width) * write.height;
+  auto it = stencil_snapshots_.find(dest_base);
+  if (it == stencil_snapshots_.end() || it->second.size < size) {
+    // A bounded number of destinations.
+    constexpr size_t kMaxStencilSnapshots = 32;
+    if (it == stencil_snapshots_.end() && stencil_snapshots_.size() >= kMaxStencilSnapshots) {
+      return VK_NULL_HANDLE;
+    }
+    StencilSnapshot snapshot;
+    snapshot.size = size;
+    if (!util::CreateDedicatedAllocationBuffer(vulkan_device, size,
+                                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                               util::MemoryPurpose::kDeviceLocal, snapshot.buffer,
+                                               snapshot.memory)) {
+      return VK_NULL_HANDLE;
+    }
+    if (it != stencil_snapshots_.end()) {
+      VkBuffer old_buffer = it->second.buffer;
+      VkDeviceMemory old_memory = it->second.memory;
+      submitter_->DestroyAfter([vulkan_device, old_buffer, old_memory]() {
+        vulkan_device->functions().vkDestroyBuffer(vulkan_device->device(), old_buffer, nullptr);
+        vulkan_device->functions().vkFreeMemory(vulkan_device->device(), old_memory, nullptr);
+      });
+      it->second = snapshot;
+    } else {
+      it = stencil_snapshots_.emplace(dest_base, snapshot).first;
+    }
+  }
+  const VkBuffer buffer = it->second.buffer;
+  VkDescriptorSetAllocateInfo allocate_info = {};
+  allocate_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+  allocate_info.descriptorPool = transient_pool_;
+  allocate_info.descriptorSetCount = 1;
+  allocate_info.pSetLayouts = &storage_set_layout_;
+  VkDescriptorSet set;
+  if (dfn.vkAllocateDescriptorSets(device, &allocate_info, &set) != VK_SUCCESS) {
+    LogOnce(kLogDescriptors, "out of resolve stencil snapshot descriptor sets");
+    return VK_NULL_HANDLE;
+  }
+  VkDescriptorBufferInfo buffer_info = {};
+  buffer_info.buffer = buffer;
+  buffer_info.range = size;
+  VkWriteDescriptorSet descriptor_write = {};
+  descriptor_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  descriptor_write.dstSet = set;
+  descriptor_write.descriptorCount = 1;
+  descriptor_write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  descriptor_write.pBufferInfo = &buffer_info;
+  dfn.vkUpdateDescriptorSets(device, 1, &descriptor_write, 0, nullptr);
+  VkDescriptorPool pool = transient_pool_;
+  submitter_->DestroyAfter([vulkan_device, pool, set]() {
+    vulkan_device->functions().vkFreeDescriptorSets(vulkan_device->device(), pool, 1, &set);
+  });
+  CommandRecorder* command_buffer =
+      submitter_->OpenOutsideRenderPass(RenderPassEnd::kResolve, GpuKind::kResolveMemory);
+  if (command_buffer == nullptr) {
+    return VK_NULL_HANDLE;
+  }
+  render_targets_->Transition(command_buffer, source,
+                              VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+  // After an earlier write from the previous snapshot read it.
+  VkBufferMemoryBarrier barrier = {};
+  barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+  barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.buffer = buffer;
+  barrier.size = VK_WHOLE_SIZE;
+  command_buffer->CmdVkPipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1,
+                                       &barrier, 0, nullptr);
+  command_buffer->CmdVkBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, stencil_snapshot_pipeline_);
+  VkDescriptorSet sets[2] = {target_source->set, set};
+  command_buffer->CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, direct_layout_, 0, 2,
+                                          sets, 0, nullptr);
+  uint32_t snapshot_constants[2] = {write.width, write.height};
+  command_buffer->CmdVkPushConstants(direct_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                     sizeof(snapshot_constants), snapshot_constants);
+  // Four pixels an invocation, 8x8 invocations a group.
+  command_buffer->CmdVkDispatch((write.width / 4 + 7) / 8, (write.height + 7) / 8, 1);
+  // Visible to the write that reads it later.
+  barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  command_buffer->CmdVkPipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1,
+                                       &barrier, 0, nullptr);
+  return buffer;
+}
+
+bool ResolveMemory::ExecuteDeferredDepth(const DeferredWrite& write, VkImageView view,
+                                         uint32_t view_width, uint32_t view_height,
+                                         VkBuffer stencil) {
+  if (!submitter_ || !write.valid || !write.depth || view == VK_NULL_HANDLE ||
+      stencil == VK_NULL_HANDLE || view_width < write.width || view_height < write.height ||
+      depth_write_pipeline_ == VK_NULL_HANDLE || shared_memory_set_ == VK_NULL_HANDLE) {
+    return false;
+  }
+  const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  VkDescriptorSetAllocateInfo allocate_info = {};
+  allocate_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+  allocate_info.descriptorPool = depth_write_pool_;
+  allocate_info.descriptorSetCount = 1;
+  allocate_info.pSetLayouts = &depth_write_set_layout_;
+  VkDescriptorSet set;
+  if (dfn.vkAllocateDescriptorSets(device, &allocate_info, &set) != VK_SUCCESS) {
+    LogOnce(kLogDescriptors, "out of deferred resolve depth descriptor sets");
+    return false;
+  }
+  VkDescriptorImageInfo image_info = {};
+  image_info.imageView = view;
+  image_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  VkDescriptorBufferInfo buffer_info = {};
+  buffer_info.buffer = stencil;
+  buffer_info.range = VK_WHOLE_SIZE;
+  VkWriteDescriptorSet descriptor_writes[2] = {};
+  descriptor_writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  descriptor_writes[0].dstSet = set;
+  descriptor_writes[0].dstBinding = 0;
+  descriptor_writes[0].descriptorCount = 1;
+  descriptor_writes[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+  descriptor_writes[0].pImageInfo = &image_info;
+  descriptor_writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  descriptor_writes[1].dstSet = set;
+  descriptor_writes[1].dstBinding = 1;
+  descriptor_writes[1].descriptorCount = 1;
+  descriptor_writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  descriptor_writes[1].pBufferInfo = &buffer_info;
+  dfn.vkUpdateDescriptorSets(device, 2, descriptor_writes, 0, nullptr);
+  VkDescriptorPool pool = depth_write_pool_;
+  submitter_->DestroyAfter([vulkan_device, pool, set]() {
+    vulkan_device->functions().vkFreeDescriptorSets(vulkan_device->device(), pool, 1, &set);
+  });
+  shared_memory_->Use(NativeSharedMemory::Usage::kComputeWrite,
+                      std::make_pair(write.written_start, write.written_length));
+  CommandRecorder* command_buffer =
+      submitter_->OpenOutsideRenderPass(RenderPassEnd::kResolve, GpuKind::kResolveMemory);
+  if (command_buffer == nullptr) {
+    return false;
+  }
+  command_buffer->CmdVkBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, depth_write_pipeline_);
+  VkDescriptorSet sets[2] = {set, shared_memory_set_};
+  command_buffer->CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, depth_write_layout_, 0,
+                                          2, sets, 0, nullptr);
+  // The texture at 1x from (0, 0) (the snapshot's own layout needs nothing).
+  DirectConstants direct;
+  std::memcpy(&direct, write.constants, sizeof(direct));
+  direct.origin_x = 0;
+  direct.origin_y = 0;
+  direct.host_sample = 0;
+  direct.scale4 = kScale4Min;
+  direct.host_max_x = view_width - 1;
+  direct.host_max_y = view_height - 1;
+  command_buffer->CmdVkPushConstants(depth_write_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                     sizeof(direct), &direct);
+  command_buffer->CmdVkDispatch(write.groups_x, write.groups_y, 1);
+  ++direct_resolves_;
   return true;
 }
 

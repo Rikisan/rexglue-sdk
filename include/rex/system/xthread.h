@@ -321,6 +321,12 @@ class XThread : public XObject {
   // via Exit(0) and DOES NOT RETURN. Called from the kernel wait primitives.
   static void CheckTitleTermination();
 
+  // Guest zero delays (Sleep(0)) are counted while enabled, for the frame
+  // statistics; Take returns the counts since the last Take and zeroes them
+  // (yields: those that went to the host scheduler).
+  static void SetZeroDelayCounting(bool enabled);
+  static void TakeZeroDelayCounts(uint64_t& delays, uint64_t& yields);
+
   static uint32_t GetLastError();
   static void SetLastError(uint32_t error_code);
 
