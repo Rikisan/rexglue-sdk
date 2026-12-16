@@ -54,6 +54,15 @@ REXCVAR_DEFINE_BOOL(native_resolve_depth_into_textures_direct, true, "GPU",
                     "it). Off: through the image, as before")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(native_resolve_fixed16_into_textures, true, "GPU",
+                    "Native renderer at resolution scale 1, with native_resolve_into_textures: "
+                    "float16 textures (k_16_16_FLOAT / k_16_16_16_16_FLOAT) are made drawable, "
+                    "and a resolve of a 16-bit fixed render target into one (no exponent bias "
+                    "or swap) is drawn by the resolve pass straight into the texture, as the "
+                    "values the guest memory gets, instead of the texture being loaded back "
+                    "from that memory. Off: loaded from the memory, as before")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 REXCVAR_DEFINE_BOOL(native_profile_transfers, false, "GPU",
                     "Native renderer: count resident texture reloads, EDRAM claims and composites")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -108,6 +117,7 @@ enum : uint32_t {
   kLogFloatConvert = 1u << 2,
   kLogResolveIntoTextures = 1u << 3,
   kLogResolveDrawIntoTextures = 1u << 4,
+  kLogResolveDrawFixed16 = 1u << 5,
 };
 
 constexpr uint32_t kLoadDescriptorSetIndexDestination = 0;
@@ -827,6 +837,7 @@ NativeTextureCache::~NativeTextureCache() {
 bool NativeTextureCache::Initialize() {
   share_resolve_images_ = REXCVAR_GET(native_share_resolve_images);
   resolve_depth_draw_ = REXCVAR_GET(native_resolve_depth_into_textures_direct);
+  resolve_fixed16_draw_ = REXCVAR_GET(native_resolve_fixed16_into_textures);
   profile_transfers_ = REXCVAR_GET(native_profile_transfers);
   resident_load_stats_ = {};
   resident_detail_total_ = {};
@@ -1415,13 +1426,23 @@ std::unique_ptr<NativeTextureCache::NativeTexture> NativeTextureCache::CreateNat
   // native_resolve_depth_into_textures_direct: a single 2D depth texture of
   // float depth (R32, a mandatory colour attachment format), drawn into by
   // the resolve pass (DrawResolveIntoTexture).
+  // native_resolve_fixed16_into_textures: float16 ones too (as loaded: plain
+  // float16 texels).
+  const bool single_2d = track_usage && !image_2d &&
+                         key.dimension == xenos::DataDimension::k2DOrStacked &&
+                         depth_or_array_size == 1 && !key.mip_max_level &&
+                         formats[1] == VK_FORMAT_UNDEFINED;
   const bool color_attachment =
-      resolve_depth_draw_ && track_usage && !image_2d &&
-      key.dimension == xenos::DataDimension::k2DOrStacked && depth_or_array_size == 1 &&
-      !key.mip_max_level &&
-      (key.format == xenos::TextureFormat::k_24_8 ||
-       key.format == xenos::TextureFormat::k_24_8_FLOAT) &&
-      formats[0] == VK_FORMAT_R32_SFLOAT && formats[1] == VK_FORMAT_UNDEFINED;
+      single_2d &&
+      ((resolve_depth_draw_ &&
+        (key.format == xenos::TextureFormat::k_24_8 ||
+         key.format == xenos::TextureFormat::k_24_8_FLOAT) &&
+        formats[0] == VK_FORMAT_R32_SFLOAT) ||
+       (resolve_fixed16_draw_ &&
+        ((key.format == xenos::TextureFormat::k_16_16_16_16_FLOAT &&
+          formats[0] == VK_FORMAT_R16G16B16A16_SFLOAT) ||
+         (key.format == xenos::TextureFormat::k_16_16_FLOAT &&
+          formats[0] == VK_FORMAT_R16G16_SFLOAT))));
   if (color_attachment) {
     image_info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
   }
@@ -2365,7 +2386,7 @@ NativeTextureCache::ResolveCopy NativeTextureCache::CopyResolveIntoTexture(
 
 NativeTextureCache::ResolveCopy NativeTextureCache::DrawResolveIntoTexture(
     const ResolveDestination& destination, VkFormat format, const ResolveDrawFunction& draw) {
-  if (!resolve_depth_draw_) {
+  if (!resolve_depth_draw_ && !resolve_fixed16_draw_) {
     return ResolveCopy::kFormat;
   }
   Texture* found = FindResolveDestinationTexture(destination);
@@ -2377,13 +2398,22 @@ NativeTextureCache::ResolveCopy NativeTextureCache::DrawResolveIntoTexture(
       !found->GetGuestBaseSize()) {
     return ResolveCopy::kFormat;
   }
-  // As CopyResolveIntoTexture: loaded as the floats the pass draws.
+  // As CopyResolveIntoTexture: loaded as the values the pass draws (depth as
+  // floats, float16 as plain texels).
   const TextureKey found_key = found->key();
   const HostFormat& host_format = GetHostFormatPair(found_key).format_unsigned;
-  const bool plain = (found_key.format == xenos::TextureFormat::k_24_8 &&
-                      host_format.load_shader == kLoadShaderIndexDepthUnorm) ||
-                     (found_key.format == xenos::TextureFormat::k_24_8_FLOAT &&
-                      host_format.load_shader == kLoadShaderIndexDepthFloat);
+  const bool depth = found_key.format == xenos::TextureFormat::k_24_8 ||
+                     found_key.format == xenos::TextureFormat::k_24_8_FLOAT;
+  const bool plain =
+      depth ? resolve_depth_draw_ &&
+                  ((found_key.format == xenos::TextureFormat::k_24_8 &&
+                    host_format.load_shader == kLoadShaderIndexDepthUnorm) ||
+                   (found_key.format == xenos::TextureFormat::k_24_8_FLOAT &&
+                    host_format.load_shader == kLoadShaderIndexDepthFloat))
+            : resolve_fixed16_draw_ &&
+                  (found_key.format == xenos::TextureFormat::k_16_16_16_16_FLOAT ||
+                   found_key.format == xenos::TextureFormat::k_16_16_FLOAT) &&
+                  IsPlainResolveColor(host_format);
   if (!plain || host_format.format != format) {
     return ResolveCopy::kFormat;
   }
@@ -2419,13 +2449,16 @@ NativeTextureCache::ResolveCopy NativeTextureCache::DrawResolveIntoTexture(
   if (!MarkTextureUpToDate(texture)) {
     return ResolveCopy::kNotMarked;
   }
-  if (!(logged_ & kLogResolveDrawIntoTextures)) {
-    logged_ |= kLogResolveDrawIntoTextures;
-    REXGPU_INFO(
-        "Native renderer: depth resolves drawn straight into their textures "
-        "(native_resolve_depth_into_textures_direct), the first {}x{} {} at {:08X}",
-        found_key.GetWidth(), found_key.GetHeight(), FormatInfo::Get(found_key.format)->name,
-        destination.base);
+  const uint32_t log_bit = depth ? kLogResolveDrawIntoTextures : kLogResolveDrawFixed16;
+  if (!(logged_ & log_bit)) {
+    logged_ |= log_bit;
+    REXGPU_INFO("Native renderer: {} resolves drawn straight into their textures ({}), the "
+                "first {}x{} {} at {:08X}",
+                depth ? "depth" : "16-bit fixed",
+                depth ? "native_resolve_depth_into_textures_direct"
+                      : "native_resolve_fixed16_into_textures",
+                found_key.GetWidth(), found_key.GetHeight(),
+                FormatInfo::Get(found_key.format)->name, destination.base);
   }
   return ResolveCopy::kCopied;
 }
@@ -2724,6 +2757,46 @@ NativeTextureCache::SamplerParameters NativeTextureCache::GetSamplerParameters(
     }
   }
   return parameters;
+}
+
+uint32_t NativeTextureCache::GetLodZeroTextureMask(const SpirvShader& shader) const {
+  const uint32_t candidates = shader.GetLodZeroCandidateMaskAfterTranslation();
+  if (!candidates) {
+    return 0;
+  }
+  uint32_t views = 0;
+  for (const auto& texture : shader.GetTextureBindingsAfterTranslation()) {
+    if (texture.dimension != xenos::FetchOpDimension::k2D) {
+      continue;
+    }
+    const uint32_t index = texture.fetch_constant;
+    if (!(candidates & (UINT32_C(1) << index))) {
+      continue;
+    }
+    const TextureBinding* binding = GetValidTextureBinding(index);
+    if (binding && binding->key.dimension == xenos::DataDimension::k2DOrStacked &&
+        binding->key.GetDepthOrArraySize() == 1 &&
+        (binding->texture || binding->texture_signed) &&
+        (!binding->texture || binding->texture->GetHostLevelCount() == 1) &&
+        (!binding->texture_signed || binding->texture_signed->GetHostLevelCount() == 1)) {
+      views |= UINT32_C(1) << index;
+    }
+  }
+  uint32_t samplers = 0;
+  for (const auto& sampler : shader.GetSamplerBindingsAfterTranslation()) {
+    const uint32_t bit = UINT32_C(1) << sampler.fetch_constant;
+    if (!(views & bit)) {
+      continue;
+    }
+    const SamplerParameters parameters = GetSamplerParameters(sampler);
+    if (parameters.mag_linear != parameters.min_linear || parameters.mip_min_level != 0 ||
+        parameters.aniso_filter != xenos::AnisoFilter::kDisabled) {
+      views &= ~bit;
+    } else {
+      samplers |= bit;
+    }
+  }
+  return views & samplers;
 }
 
 namespace {

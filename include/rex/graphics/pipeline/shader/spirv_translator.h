@@ -114,6 +114,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
       // (FBO + occlusion_query_full_counters)
       // Count coverage before the depth/stencil test in the ZPD counter.
       uint32_t zpd_total : 1;
+      // The draw guarantees that every referenced texture's packed signs are zero.
+      uint32_t texture_signs_unsigned : 1;
+      // The draw guarantees zero exponent adjustment for every referenced texture.
+      uint32_t texture_exponents_zero : 1;
     } pixel;
     uint64_t value = 0;
 
@@ -486,7 +490,14 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // to, with spirv_subgroup_vote_control_flow: predicated control flow is
     // decided for the whole subgroup, as the console does for its vector.
     bool subgroup_vote = false;
+
+    // spirv_fast_zero_products when no config, environment, command line or
+    // runtime sets it: on for Intel GPUs, where the operand check costs most.
+    bool fast_zero_products_by_default = false;
   };
+
+  // Whether shaders translated with these features use spirv_fast_zero_products.
+  static bool FastZeroProducts(const Features& features);
 
   SpirvShaderTranslator(const Features& features, bool native_2x_msaa_with_attachments,
                         bool native_2x_msaa_no_attachments, bool edram_fragment_shader_interlock,
@@ -817,6 +828,9 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // replaces the value with +0 if the minimum of the two operands is 0. This
   // must be called with absolute values of operands - use GetAbsoluteOperand!
   spv::Id ZeroIfAnyOperandIsZero(spv::Id value, spv::Id operand_0_abs, spv::Id operand_1_abs);
+  // spirv_fast_zero_products: +0 where the product is +-0 or NaN (0 * Inf),
+  // instead of the operand check.
+  spv::Id ZeroIfProductZeroOrNaN(spv::Id product);
   // Pack/unpack two floats as Xbox 360 extended-range float16, where exponent
   // 31 is a large finite value (up to +-131008), not Inf/NaN.
   spv::Id PackFloat16x2ExtendedRange(spv::Id float2_value);
@@ -1154,6 +1168,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // maxPerStageDescriptorSampledImages, and for every fetch constant, there
   // are, for regular fetches, two bindings (unsigned and signed).
   std::vector<TextureBinding> texture_bindings_;
+  uint32_t lod_zero_candidate_mask_ = 0;
+  uint32_t texture_size_mask_ = 0;
   std::vector<SamplerBinding> sampler_bindings_;
 
   // VS as VS only - int, or VS as compute (kMemExportCompute) only - uint3.
@@ -1401,6 +1417,9 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // Whether the result of the ALU operation being translated is
   // rounding-sensitive (see Shader::IsAluVectorResultRoundingSensitive).
   bool alu_op_result_rounding_sensitive_ = false;
+
+  // spirv_fast_zero_products, for this translation.
+  bool fast_zero_products_ = false;
 };
 
 }  // namespace rex::graphics

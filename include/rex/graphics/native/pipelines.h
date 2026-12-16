@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -105,20 +106,35 @@ class Pipelines {
   // Tessellated: tessellation_vertex_shader and tessellation_control_shader
   // (GetTessellation*Shader) run before vertex_shader, the guest's translated
   // as the evaluation shader; VK_NULL_HANDLE both otherwise.
+  // With a variant budget, only enqueue low-priority background work, and
+  // consume the budget only for previously unseen pipelines. warmup: made
+  // ahead (stored pipelines at the start), after everything else unless a
+  // draw asks for it.
   VkPipeline GetPipeline(VkShaderModule vertex_shader, VkShaderModule pixel_shader,
                          VkShaderModule tessellation_vertex_shader,
                          VkShaderModule tessellation_control_shader,
                          const RenderPassKey& render_pass_key, const Layout& layout,
                          const PipelineState& state, bool allow_async, uint32_t wait_ms,
-                         bool& pending_out, bool* requested_first_out = nullptr);
+                         bool& pending_out, bool* requested_first_out = nullptr,
+                         uint32_t* variant_budget = nullptr, bool warmup = false);
 
   // Until no pipeline is being created or waits to be.
   void AwaitIdle();
   // Whether none is, now.
   bool IsIdle();
+  // Warm-up pipelines not created yet.
+  uint32_t warmup_left() const { return warmup_left_.load(std::memory_order_relaxed); }
+  // At exit: the warm-up not started is dropped, leaving the processor to the
+  // cache save. Its entries are forgotten (a later draw creates the pipeline
+  // again). On the thread calling GetPipeline.
+  void DropWarmup();
   // The driver's pipeline cache: its data, and a new one from stored data
   // (once no pipeline is being created; what the old one held is dropped).
-  bool GetPipelineCacheData(std::vector<uint8_t>& data_out);
+  // Without await_idle, what is created so far (Vulkan synchronizes the cache
+  // internally).
+  bool GetPipelineCacheData(std::vector<uint8_t>& data_out,
+                            size_t max_size = std::numeric_limits<size_t>::max(),
+                            size_t* cache_size_out = nullptr, bool await_idle = true);
   void ReplacePipelineCache(const std::vector<uint8_t>& data);
 
   // Tessellation (the device's tessellationShader): the host stages before the
@@ -161,14 +177,20 @@ class Pipelines {
   struct Entry {
     std::atomic<VkPipeline> pipeline{VK_NULL_HANDLE};
     std::atomic<bool> done{false};
+    // Waiting in warmup_jobs_ (under jobs_mutex_).
+    bool warmup_queued = false;
   };
   struct Job {
     PipelineKey key;
     RenderPassKey render_pass_key;
     Entry* entry;
+    bool warmup = false;
   };
   void WorkerMain();
   void StopWorkers();
+  // A draw needs a pipeline still waiting in the warm-up queue: ahead of the
+  // others needed now, or of the variants for a variant.
+  void PromoteWarmup(Entry* entry, bool variant);
 
   Submitter* submitter_ = nullptr;
   uint32_t shared_memory_binding_count_ = 1;
@@ -203,7 +225,13 @@ class Pipelines {
   std::vector<std::thread> workers_;
   std::mutex jobs_mutex_;
   std::condition_variable jobs_cv_;
+  // Taken in this order: what draws need, the variants, then the stored
+  // pipelines made ahead at the start (which a cold driver cache can keep busy
+  // for minutes).
   std::deque<Job> jobs_;
+  std::deque<Job> variant_jobs_;
+  std::deque<Job> warmup_jobs_;
+  std::atomic<uint32_t> warmup_left_{0};
   // Jobs taken by a worker and not done yet; idle_cv_ notified when a worker
   // finishes one.
   uint32_t jobs_running_ = 0;

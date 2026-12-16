@@ -17,6 +17,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <initializer_list>
 #include <iterator>
 #include <string>
 #include <vector>
@@ -174,12 +175,19 @@ void Pipelines::WorkerMain() {
     Job job;
     {
       std::unique_lock<std::mutex> lock(jobs_mutex_);
-      jobs_cv_.wait(lock, [this]() { return workers_exit_ || !jobs_.empty(); });
+      jobs_cv_.wait(lock, [this]() {
+        return workers_exit_ || !jobs_.empty() || !variant_jobs_.empty() ||
+               !warmup_jobs_.empty();
+      });
       if (workers_exit_) {
         return;
       }
-      job = jobs_.front();
-      jobs_.pop_front();
+      auto& queue = !jobs_.empty()           ? jobs_
+                    : !variant_jobs_.empty() ? variant_jobs_
+                                             : warmup_jobs_;
+      job = queue.front();
+      queue.pop_front();
+      job.entry->warmup_queued = false;
       ++jobs_running_;
     }
     VkPipeline pipeline = CreatePipeline(job.key, job.render_pass_key);
@@ -189,6 +197,9 @@ void Pipelines::WorkerMain() {
       job.entry->done.store(true, std::memory_order_release);
     }
     done_cv_.notify_all();
+    if (job.warmup) {
+      warmup_left_.fetch_sub(1, std::memory_order_relaxed);
+    }
     {
       std::lock_guard<std::mutex> lock(jobs_mutex_);
       --jobs_running_;
@@ -199,25 +210,78 @@ void Pipelines::WorkerMain() {
 
 void Pipelines::AwaitIdle() {
   std::unique_lock<std::mutex> lock(jobs_mutex_);
-  idle_cv_.wait(lock, [this]() { return workers_.empty() || (jobs_.empty() && !jobs_running_); });
+  idle_cv_.wait(lock, [this]() {
+    return workers_.empty() ||
+           (jobs_.empty() && variant_jobs_.empty() && warmup_jobs_.empty() && !jobs_running_);
+  });
 }
 
 bool Pipelines::IsIdle() {
   std::lock_guard<std::mutex> lock(jobs_mutex_);
-  return jobs_.empty() && !jobs_running_;
+  return jobs_.empty() && variant_jobs_.empty() && warmup_jobs_.empty() && !jobs_running_;
 }
 
-bool Pipelines::GetPipelineCacheData(std::vector<uint8_t>& data_out) {
+void Pipelines::PromoteWarmup(Entry* entry, bool variant) {
+  std::lock_guard<std::mutex> lock(jobs_mutex_);
+  if (!entry->warmup_queued) {
+    return;
+  }
+  entry->warmup_queued = false;
+  auto it = std::find_if(warmup_jobs_.begin(), warmup_jobs_.end(),
+                         [entry](const Job& job) { return job.entry == entry; });
+  if (it == warmup_jobs_.end()) {
+    return;
+  }
+  Job job = *it;
+  warmup_jobs_.erase(it);
+  if (variant) {
+    variant_jobs_.push_back(job);
+  } else {
+    jobs_.push_front(job);
+  }
+}
+
+void Pipelines::DropWarmup() {
+  std::deque<Job> dropped;
+  {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    dropped.swap(warmup_jobs_);
+  }
+  if (dropped.empty()) {
+    return;
+  }
+  warmup_left_.fetch_sub(uint32_t(dropped.size()), std::memory_order_relaxed);
+  // Not started, so no worker holds their entries, and only this thread looks
+  // the map up: forgotten, a draw that needs one later creates it again.
+  for (const Job& job : dropped) {
+    pipelines_.erase(job.key);
+  }
+  idle_cv_.notify_all();
+}
+
+bool Pipelines::GetPipelineCacheData(std::vector<uint8_t>& data_out, size_t max_size,
+                                     size_t* cache_size_out, bool await_idle) {
   data_out.clear();
+  if (cache_size_out) {
+    *cache_size_out = 0;
+  }
   if (!submitter_ || pipeline_cache_ == VK_NULL_HANDLE) {
     return false;
   }
-  AwaitIdle();
+  if (await_idle) {
+    AwaitIdle();
+  }
   const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   size_t size = 0;
   if (dfn.vkGetPipelineCacheData(vulkan_device->device(), pipeline_cache_, &size, nullptr) !=
       VK_SUCCESS) {
+    return false;
+  }
+  if (cache_size_out) {
+    *cache_size_out = size;
+  }
+  if (size > max_size) {
     return false;
   }
   data_out.resize(size);
@@ -267,7 +331,16 @@ void Pipelines::StopWorkers() {
     std::lock_guard<std::mutex> lock(jobs_mutex_);
     workers_exit_ = true;
     // Not started: their entries stay without a pipeline.
+    uint32_t warmup_dropped = uint32_t(warmup_jobs_.size());
+    for (const std::deque<Job>* queue : {&jobs_, &variant_jobs_}) {
+      for (const Job& job : *queue) {
+        warmup_dropped += uint32_t(job.warmup);  // Promoted from the warm-up.
+      }
+    }
+    warmup_left_.fetch_sub(warmup_dropped, std::memory_order_relaxed);
     jobs_.clear();
+    variant_jobs_.clear();
+    warmup_jobs_.clear();
   }
   jobs_cv_.notify_all();
   for (std::thread& worker : workers_) {
@@ -513,7 +586,8 @@ VkPipeline Pipelines::GetPipeline(VkShaderModule vertex_shader, VkShaderModule p
                                   VkShaderModule tessellation_control_shader,
                                   const RenderPassKey& render_pass_key, const Layout& layout,
                                   const PipelineState& state, bool allow_async, uint32_t wait_ms,
-                                  bool& pending_out, bool* requested_first_out) {
+                                  bool& pending_out, bool* requested_first_out,
+                                  uint32_t* variant_budget, bool warmup) {
   pending_out = false;
   if (requested_first_out) {
     *requested_first_out = false;
@@ -536,6 +610,12 @@ VkPipeline Pipelines::GetPipeline(VkShaderModule vertex_shader, VkShaderModule p
   if (it != pipelines_.end()) {
     entry = it->second.get();
   } else {
+    if (variant_budget) {
+      if (!*variant_budget || workers_.empty()) {
+        return VK_NULL_HANDLE;
+      }
+      --*variant_budget;
+    }
     // A failure is kept too: not tried again for every draw.
     if (requested_first_out) {
       *requested_first_out = true;
@@ -543,10 +623,17 @@ VkPipeline Pipelines::GetPipeline(VkShaderModule vertex_shader, VkShaderModule p
     auto new_entry = std::make_unique<Entry>();
     entry = new_entry.get();
     pipelines_.emplace(key, std::move(new_entry));
-    if (allow_async && !workers_.empty()) {
+    if ((allow_async || variant_budget) && !workers_.empty()) {
       {
         std::lock_guard<std::mutex> lock(jobs_mutex_);
-        jobs_.push_back(Job{key, render_pass_key, entry});
+        if (warmup) {
+          entry->warmup_queued = true;
+          warmup_left_.fetch_add(1, std::memory_order_relaxed);
+          warmup_jobs_.push_back(Job{key, render_pass_key, entry, true});
+        } else {
+          auto& queue = variant_budget ? variant_jobs_ : jobs_;
+          queue.push_back(Job{key, render_pass_key, entry});
+        }
       }
       jobs_cv_.notify_one();
     } else {
@@ -555,6 +642,13 @@ VkPipeline Pipelines::GetPipeline(VkShaderModule vertex_shader, VkShaderModule p
     }
   }
   if (!entry->done.load(std::memory_order_acquire)) {
+    if (!warmup) {
+      PromoteWarmup(entry, variant_budget != nullptr);
+    }
+    if (variant_budget) {
+      pending_out = true;
+      return VK_NULL_HANDLE;
+    }
     std::unique_lock<std::mutex> lock(done_mutex_);
     auto done = [entry]() { return entry->done.load(std::memory_order_acquire); };
     if (!allow_async) {

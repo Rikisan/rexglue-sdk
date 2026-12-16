@@ -50,6 +50,7 @@ class SnapshotMemory final : public rex::graphics::SharedMemory {
     EnableUploadHashing();
   }
   void MarkGpuWritten(uint32_t start, uint32_t length) { MakeRangeValid(start, length, true); }
+  using SharedMemory::IsHostPageGuestAccessible;
   uint32_t page_size() const { return uint32_t(1) << page_size_log2(); }
   uint32_t upload_calls = 0;
   uint32_t uploaded_pages = 0;

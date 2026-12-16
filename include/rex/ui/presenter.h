@@ -1010,6 +1010,16 @@ class Presenter {
   // connection as the next successful reconnection should be followed by a
   // repaint request anyway.
   std::atomic<bool> ui_thread_paint_requested_{false};
+  // Set by the requests that must paint now (a guest frame, a surface change), not by the
+  // repaints only the UI asked for; those wait while guest frames arrive (PaintFromUIThread).
+  std::atomic<bool> ui_thread_paint_urgent_{false};
+  // steady_clock time of the last published guest frame (0 before the first).
+  std::atomic<std::chrono::steady_clock::rep> last_guest_output_publish_{0};
+  std::mutex ui_only_paint_wait_mutex_;
+  std::condition_variable ui_only_paint_wait_condition_;
+  bool IsGuestOutputLiveNow() const;
+  // Up to one display refresh, or until an urgent paint request.
+  void WaitForUIOnlyPaintFromUIThread();
 
   std::mutex guest_output_paint_config_mutex_;
   // UI thread: writable, guest output thread: read-only.
@@ -1054,6 +1064,8 @@ class Presenter {
   // Accessible only by refreshing, whether the last refresh contained an image
   // rather than being blank.
   bool guest_output_active_last_refresh_ = false;
+  // Refreshing only: a widescreen video mode not 16:9 was shown 16:9 (logged once).
+  bool wide_video_mode_logged_ = false;
   GuestOutputPublishDeferrer guest_output_publish_deferrer_;
   GuestOutputPublishDeferrer guest_output_paint_deferrer_;
   // Mailbox ownership is advanced separately from potentially blocking paint.

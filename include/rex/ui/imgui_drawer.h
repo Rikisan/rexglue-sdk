@@ -47,10 +47,12 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
 
   void AddDialog(ImGuiDialog* dialog);
   void RemoveDialog(ImGuiDialog* dialog);
+  // Any thread: re-reads ImGuiDialog::IsActive on the UI thread.
+  void RequestActivityUpdate();
 
   // Whether Draw would render anything, so a caller that has to marshal to the
   // UI thread can skip the round trip entirely.
-  bool HasDialogs() const { return !dialogs_.empty(); }
+  bool HasDialogs() const { return HasActiveDialogs(); }
 
   // SetPresenter may be called from the destructor.
   void SetPresenter(Presenter* new_presenter);
@@ -87,7 +89,10 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
   void SwitchToPhysicalMouseAndUpdateMousePosition(const MouseEvent& e);
 
   bool IsDrawingDialogs() const { return dialog_loop_next_index_ != SIZE_MAX; }
-  void DetachIfLastDialogRemoved();
+  bool HasActiveDialogs() const;
+  // Attaches to the presenter and the window's input while a dialog is active, detaches when
+  // none is. Deferred to the end of Draw while drawing.
+  void UpdateAttachment();
 
   std::optional<ImGuiKey> VirtualKeyToImGuiKey(VirtualKey vkey);
 
@@ -101,6 +106,9 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
 
   // All currently-attached dialogs that get drawn.
   std::vector<ImGuiDialog*> dialogs_;
+  bool attached_ = false;
+  // Expires with the drawer, for RequestActivityUpdate's calls queued to the UI thread.
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
   // Using an index, not an iterator, because after the erasure, the adjustment
   // must be done for the vector element indices that would be in the iterator
   // range that would be invalidated.

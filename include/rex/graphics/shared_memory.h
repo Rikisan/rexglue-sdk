@@ -218,6 +218,10 @@ class SharedMemory {
   // since, so they are protected still.
   void MakeUploadRangeValid(uint32_t start, uint32_t length);
 
+  // Whether the guest can access any guest page of the host page `page`: a 16 KB host page
+  // (Apple Silicon) holds four, and its first may be free while the others hold data.
+  bool IsHostPageGuestAccessible(uint32_t page) const;
+
   // Hot pages (shared_memory_hot_pages, or shared_memory_hot_index_pages for
   // index requests only): pages the CPU rewrites every frame,
   // such as dynamic vertex data, are not write-protected. Whenever they are

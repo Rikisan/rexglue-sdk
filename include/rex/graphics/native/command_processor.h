@@ -71,6 +71,12 @@ class NativeCommandProcessor : public NullCommandProcessor {
                  uint32_t frontbuffer_height) override;
   void InvalidateGpuMemory() override;
   void TracePlaybackWroteMemory(uint32_t base_ptr, uint32_t length) override;
+  // For a host leaving through a hard process exit (rex_gpu_flush_caches): on
+  // the worker thread, the warm-up not started is dropped and the shader and
+  // pipeline storage is closed with the driver's cache saved; waits up to
+  // timeout_ms. Drawing may go on after it (pipelines are made on demand, no
+  // longer stored).
+  void FlushCachesBeforeExit(uint32_t timeout_ms);
 
  protected:
   bool SetupContext() override;
@@ -142,6 +148,15 @@ class NativeCommandProcessor : public NullCommandProcessor {
     kDrawLogResolvedFormat = 1u << 5,
     kDrawLogReadbackMode = 1u << 6,
     kDrawLogQueryPool = 1u << 7,
+    kDrawLogUnsignedTextureShader = 1u << 8,
+    kDrawLogTextureFormatShader = 1u << 9,
+    kDrawLogGeometryTextureFormatShader = 1u << 10,
+    kDrawLogLodZero = 1u << 11,
+    kDrawLogGeometryLodZero = 1u << 12,
+    kDrawLogBlendTextureFormatShader = 1u << 13,
+    kDrawLogDepthClear1x = 1u << 14,
+    kDrawLogFetchParameters = 1u << 15,
+    kDrawLogBlendFetchParameters = 1u << 16,
   };
   void LogDrawOnce(uint32_t reason_bit, const char* message);
 
@@ -186,6 +201,9 @@ class NativeCommandProcessor : public NullCommandProcessor {
 
   ui::vulkan::VulkanDevice* GetVulkanDevice() const;
   void ShutdownModules();
+  bool TryClearDepthRectangle(const RegisterFile& regs, const Shader& vertex_shader,
+                              RenderTarget& target, const Rect& scissor, const Rect& claim,
+                              reg::RB_DEPTHCONTROL depth);
   bool ExportSceneTarget(RenderTarget& target, uint32_t width, uint32_t height,
                          const std::filesystem::path& path);
   bool ProcessSceneFrameMarker(const title::SceneMarker& marker);
@@ -547,6 +565,8 @@ class NativeCommandProcessor : public NullCommandProcessor {
   // 2 / 3+ placed pieces, covered by one piece, covered only by several
   // together. Logged with native_profile_transfers.
   std::array<uint64_t, 6> stats_large_coverage_{};
+  // native_scaled_newest_resolve_covers: its first use logged.
+  bool logged_newest_resolve_covers_ = false;
   bool bound_dynamic_state_valid_ = false;
   DynamicState bound_dynamic_state_ = {};
   // The last draw's render targets from the surface registers and the colour
@@ -604,6 +624,7 @@ class NativeCommandProcessor : public NullCommandProcessor {
     VkPipeline pipeline = VK_NULL_HANDLE;
   };
   PipelineMemo pipeline_memo_;
+  uint32_t texture_format_pipeline_budget_[2] = {64, 256};
   // The views and samplers of the draw being recorded.
   DrawTextures draw_textures_;
 

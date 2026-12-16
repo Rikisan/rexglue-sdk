@@ -35,6 +35,7 @@
 #include <rex/perf/counter.h>
 #include <rex/thread/mutex.h>
 #include <rex/ui/d3d11/d3d11_presenter.h>
+#include <rex/ui/shader_compile_activity.h>
 
 REXCVAR_DEFINE_BOOL(d3d11_debug_white_textures, false, "GPU/D3D11",
                     "Bind white 1x1 textures in place of all guest textures, to tell texture "
@@ -503,6 +504,7 @@ void D3D11CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
                                       uint32_t frontbuffer_height) {
   EndZPDFrame();
   ui::Presenter* presenter = graphics_system_ ? graphics_system_->presenter() : nullptr;
+  ui::NoteShaderCompileActivity(pipeline_cache_->IsCreatingShaders());
   if (presenter) {
     system::X_VIDEO_MODE video_mode;
     kernel::xboxkrnl::VdQueryVideoMode(&video_mode);

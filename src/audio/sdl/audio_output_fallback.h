@@ -66,6 +66,24 @@ inline uint8_t SubmittedChannels(std::string_view mode, int device_channels) {
   return device_channels <= 2 ? 2 : 6;
 }
 
+// How many channels to open the device with for an attempt asking `requested`, on a device that
+// reported `device_channels` before it was opened (0: unknown). CoreAudio, PulseAudio and PipeWire
+// open a stereo device as 5.1 when asked and then report 5.1, so SubmittedChannels would never
+// pick the fold: a stereo device is opened as stereo, except for surround, which leaves the
+// downmix to SDL. WASAPI reports its mix format either way. After xenia-canary 7ba7acdbd.
+inline int OpenChannels(std::string_view mode, int requested, int device_channels) {
+  if (mode != "surround" && device_channels > 0 && device_channels <= 2 && requested > 2) {
+    return 2;
+  }
+  return requested;
+}
+
+// SDL3 sizes a device's period from its rate (1024 sample frames at 48 kHz, four guest frames):
+// a callback then takes four frames at once and plays silence where the queue runs short. SDL2
+// was asked for one frame. CoreAudio, PulseAudio and PipeWire follow the request. Not asked on
+// Windows: WASAPI keeps its 10 ms engine period, which IAudioClient3 could shorten.
+inline constexpr const char* kDevicePeriodFrames = "256";
+
 inline bool IsUsableDeviceFormat(const OutputRequest& format) {
   return format.freq >= 8000 && format.freq <= 768000 && format.channels >= 1 &&
          format.channels <= 8 && format.format != 0;

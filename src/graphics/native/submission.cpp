@@ -471,10 +471,13 @@ void Submitter::Shutdown() {
                                                    nullptr);
     gpu_time_pool_ = VK_NULL_HANDLE;
   }
-  for (auto& destruction : destructions_) {
-    destruction.second();
+  // Pop first, as DestroyCompleted: a destructor may queue another
+  // destruction (a resolve image's last release does), which runs here too.
+  while (!destructions_.empty()) {
+    std::function<void()> fn = std::move(destructions_.front().second);
+    destructions_.pop_front();
+    fn();
   }
-  destructions_.clear();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
   for (auto& submitted : submitted_buffers_) {

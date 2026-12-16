@@ -508,6 +508,13 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
     *out_old_access = PageAccess::kNoAccess;
   }
 
+  // VirtualProtect takes any address in the first page; mprotect refuses an unaligned one.
+  const uintptr_t host_page = page_size();
+  const uintptr_t unaligned = reinterpret_cast<uintptr_t>(base_address);
+  const uintptr_t aligned = unaligned & ~(host_page - 1);
+  length = (length + (unaligned - aligned) + host_page - 1) & ~(host_page - 1);
+  base_address = reinterpret_cast<void*>(aligned);
+
 #if REX_PLATFORM_MAC
   // mprotect doesn't report the previous protection. Query the Mach region
   // before changing it so this matches VirtualProtect's out parameter.

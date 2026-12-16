@@ -98,6 +98,8 @@ REXCVAR_DECLARE(bool, use_fuzzy_alpha_epsilon);
 REXCVAR_DECLARE(bool, mulsc_round_toward_zero);
 REXCVAR_DECLARE(bool, vulkan_exact_vertex_math);
 REXCVAR_DECLARE(bool, spirv_pixel_shader_no_contraction);
+REXCVAR_DECLARE(bool, spirv_fast_zero_products);
+REXCVAR_DECLARE(bool, spirv_signed_zero_inf_nan_preserve);
 
 // GPU Shader Translation
 REXCVAR_DECLARE(std::string, dump_shaders);

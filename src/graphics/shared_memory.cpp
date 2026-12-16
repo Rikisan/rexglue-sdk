@@ -852,6 +852,20 @@ void SharedMemory::MakeUploadRangeValid(uint32_t start, uint32_t length) {
   MakeRangeValid(start, length, false);
 }
 
+bool SharedMemory::IsHostPageGuestAccessible(uint32_t page) const {
+  auto* heap = memory().GetPhysicalHeap();
+  const uint32_t host_page_size = uint32_t(1) << page_size_log2_;
+  const uint32_t guest_page_size = std::max(heap->page_size(), uint32_t(1));
+  const uint32_t start = page << page_size_log2_;
+  for (uint32_t offset = 0; offset < host_page_size; offset += guest_page_size) {
+    if (heap->QueryRangeAccess(start + offset, start + offset) !=
+        rex::memory::PageAccess::kNoAccess) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void SharedMemory::UnlinkWatchRange(WatchRange* range) {
   uint32_t bucket = range->page_first << page_size_log2_ >> watch_bucket_size_log2_;
   WatchNode* node = range->node_first;

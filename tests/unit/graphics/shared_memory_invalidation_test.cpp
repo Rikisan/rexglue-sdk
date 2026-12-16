@@ -147,3 +147,23 @@ TEST_CASE("Narrow physical write invalidation keeps fresh uploads and range watc
   // Every range is valid again, regardless of hashing and expansion policy.
   CHECK(snapshot.IsRangeValid(start, 64 * page));
 }
+
+TEST_CASE("The upload range check reads the guest pages of a host page", "[graphics][memory]") {
+  auto& memory = rex::testing::GetTestMemory();
+  Allocation allocation{const_cast<rex::memory::BaseHeap*>(memory.LookupHeap(0xA0000000))};
+  REQUIRE(allocation.heap);
+  const uint32_t page = uint32_t(rex::memory::page_size());
+  const uint32_t size = 128 * page;
+  REQUIRE(allocation.heap->Alloc(
+      size, size, rex::memory::kMemoryAllocationReserve | rex::memory::kMemoryAllocationCommit,
+      rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite, false,
+      &allocation.address));
+  SnapshotMemory snapshot(memory);
+  const uint32_t first = (allocation.address - 0xA0000000) / page;
+  CHECK(snapshot.IsHostPageGuestAccessible(first));
+  CHECK(snapshot.IsHostPageGuestAccessible(first + 127));
+  REQUIRE(allocation.heap->Release(allocation.address, nullptr));
+  allocation.address = 0;
+  CHECK_FALSE(snapshot.IsHostPageGuestAccessible(first));
+  CHECK_FALSE(snapshot.IsHostPageGuestAccessible(first + 127));
+}

@@ -129,6 +129,9 @@ class PipelineCache {
   void Shutdown();
   void ClearCache();
 
+  // Shaders queued for or being created by the creation threads.
+  bool IsCreatingShaders();
+
   // For a draw resolution scale change while the game runs, as D3D12's: the
   // pipelines and the shader translations, which have the scale baked in, are
   // destroyed before the render target cache gets the new scale, and the

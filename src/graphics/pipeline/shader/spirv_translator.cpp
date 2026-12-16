@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -31,6 +32,7 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/string/buffer.h>
+#include <rex/ui/graphics_provider.h>
 
 REXCVAR_DEFINE_BOOL(
     spirv_disable_rounding_mode_rte, false, "GPU/Vulkan",
@@ -135,6 +137,25 @@ SpirvShaderTranslator::Features::Features(const ui::vulkan::VulkanDevice* const 
   // OpGroupNonUniformAll / Any are SPIR-V 1.3.
   subgroup_vote = REXCVAR_GET(spirv_subgroup_vote_control_flow) &&
                   vulkan_device->properties().subgroupVote && spirv_version >= spv::Spv_1_3;
+  fast_zero_products_by_default =
+      vulkan_device->properties().vendorID == uint32_t(ui::GraphicsProvider::GpuVendorID::kIntel);
+}
+
+bool SpirvShaderTranslator::FastZeroProducts(const Features& features) {
+  // true from anywhere, or false from a config, the environment, the command
+  // line or the runtime, is kept; left alone, the device decides.
+  const bool set = REXCVAR_GET(spirv_fast_zero_products) ||
+                   rex::cvar::GetFlagSource("spirv_fast_zero_products") !=
+                       rex::cvar::Source::kDefault;
+  const bool result =
+      set ? REXCVAR_GET(spirv_fast_zero_products) : features.fast_zero_products_by_default;
+  static std::atomic<int> logged{-1};
+  if (logged.exchange(int(result)) != int(result)) {
+    REXGPU_INFO("SPIR-V translator: spirv_fast_zero_products {} ({})", result ? "on" : "off",
+                set ? "set" : (features.fast_zero_products_by_default ? "default on Intel"
+                                                                      : "default"));
+  }
+  return result;
 }
 
 uint64_t SpirvShaderTranslator::GetDefaultVertexShaderModification(
@@ -208,6 +229,8 @@ void SpirvShaderTranslator::Reset() {
 
   sampler_bindings_.clear();
   texture_bindings_.clear();
+  lod_zero_candidate_mask_ = 0;
+  texture_size_mask_ = 0;
 
   main_interface_.clear();
   var_main_estimate_coefficients_.fill(spv::NoResult);
@@ -346,6 +369,7 @@ void SpirvShaderTranslator::StartTranslation() {
   // TODO(Triang3l): Logger.
   builder_ = std::make_unique<SpirvBuilder>(features_.spirv_version, (kSpirvMagicToolId << 16) | 1,
                                             nullptr);
+  fast_zero_products_ = FastZeroProducts(features_);
   // Vertex shaders always keep NoContraction for position invariance.
   builder_->setNoContraction(!is_pixel_shader() ||
                              !GetSpirvShaderModification().pixel.contraction_allowed);
@@ -1492,7 +1516,8 @@ std::vector<uint8_t> SpirvShaderTranslator::CompleteTranslation() {
     builder_->addCapability(spv::CapabilityDenormFlushToZero);
     builder_->addExecutionMode(function_main_, spv::ExecutionModeDenormFlushToZero, 32);
   }
-  if (features_.signed_zero_inf_nan_preserve_float32) {
+  if (features_.signed_zero_inf_nan_preserve_float32 &&
+      REXCVAR_GET(spirv_signed_zero_inf_nan_preserve)) {
     // Signed zero used to get VFACE from ps_param_gen, also special behavior
     // for infinity in certain instructions (such as logarithm, reciprocal,
     // muls_prev2).
@@ -1542,6 +1567,8 @@ void SpirvShaderTranslator::PostTranslation() {
   SpirvShader* spirv_shader = dynamic_cast<SpirvShader*>(&translation.shader());
   if (spirv_shader &&
       !spirv_shader->bindings_setup_entered_.test_and_set(std::memory_order_relaxed)) {
+    spirv_shader->lod_zero_candidate_mask_ = lod_zero_candidate_mask_;
+    spirv_shader->texture_size_mask_ = texture_size_mask_;
     spirv_shader->texture_bindings_.clear();
     spirv_shader->texture_bindings_.reserve(texture_bindings_.size());
     for (const TextureBinding& translator_binding : texture_bindings_) {

@@ -139,6 +139,11 @@ class VulkanDevice {
 
     bool scalarBlockLayout = false;
 
+    // VK_KHR_8bit_storage (promoted to 1.2)
+
+    bool storageBuffer8BitAccess = false;
+    bool uniformAndStorageBuffer8BitAccess = false;
+
     // VK_EXT_host_query_reset (promoted to 1.2)
 
     bool hostQueryReset = false;

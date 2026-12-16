@@ -10,6 +10,7 @@
 
 #include <string_view>
 
+#include <rex/graphics/native/command_processor.h>
 #include <rex/graphics/native/graphics_system.h>
 #include <rex/pgo.h>
 #include <rex/logging.h>
@@ -37,6 +38,16 @@ extern "C" REX_GPU_PLUGIN_EXPORT rex::system::IGraphicsSystem* rex_gpu_create(
     REXLOG_WARN("rexgpu-native: draws with Vulkan, backend '{}' is ignored", backend);
   }
   return new rex::graphics::native::NativeGraphicsSystem();
+}
+
+extern "C" REX_GPU_PLUGIN_EXPORT void rex_gpu_flush_caches(
+    rex::system::IGraphicsSystem* graphics, uint32_t timeout_ms) {
+  using namespace rex::graphics::native;
+  if (auto* system = dynamic_cast<NativeGraphicsSystem*>(graphics)) {
+    if (auto* processor = system->command_processor()) {
+      static_cast<NativeCommandProcessor*>(processor)->FlushCachesBeforeExit(timeout_ms);
+    }
+  }
 }
 
 // REXGLUE_PGO=GENERATE: this plugin's own profile, written at the app's exit.

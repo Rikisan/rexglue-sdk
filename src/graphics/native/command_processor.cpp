@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <future>
 #include <string>
 #include <utility>
 
@@ -45,6 +46,7 @@
 #include <rex/memory/utils.h>
 #include <rex/system/xvideo.h>
 #include <rex/ui/graphics_util.h>
+#include <rex/ui/shader_compile_activity.h>
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/provider.h>
 #include <rex/ui/vulkan/util.h>
@@ -52,6 +54,7 @@
 #include "../vulkan/submission_watch.h"
 REXCVAR_DECLARE(bool, native_scene_probe_tracking);
 REXCVAR_DECLARE(std::string, native_scene_probe_dir);
+REXCVAR_DECLARE(bool, native_resolve_uniform_stencil);
 
 // Diagnostics: each turns off one path of the native renderer, to find which
 // one a wrong picture comes from (not for playing).
@@ -100,6 +103,19 @@ REXCVAR_DEFINE_BOOL(native_defer_full_resolve_loads, true, "GPU",
                     "Keeps dirty data and eager fallback; disabled for the context after "
                     "memexport. Off: every such texture loaded from memory")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(native_scaled_newest_resolve_covers, true, "GPU",
+                    "Native renderer at a resolution scale: when the newest resolve over a "
+                    "sampled texture alone covers the whole of it (same layout and format), "
+                    "older resolves there, matching or not, are ignored: the texture is that "
+                    "resolve's scaled image (native_defer_full_resolve_loads, "
+                    "native_bind_full_scaled_resolve), without a 1x load from memory or a "
+                    "composite over it. Off: any older mismatching resolve there makes it a "
+                    "composite over the texture loaded from memory")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_bind_full_scaled_resolve, true, "GPU",
+                    "At 2x, sample full, exact-size RGBA8 and float depth resolve images "
+                    "directly when one image covers the whole view.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(native_batch_vertex_ranges, false, "GPU",
                     "Experimental Native vertex uploads: request all vertex and pixel shader "
                     "vertex-buffer ranges of a draw together, merging overlapping pages before "
@@ -128,6 +144,49 @@ REXCVAR_DEFINE_BOOL(native_keep_render_pass, true, "GPU",
                     "Native renderer: a draw writing some of the render targets of the open "
                     "render pass stays in it, the others attached unwritten (as the SDK's "
                     "backends keep their render targets); off: each draw's own targets only")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_fast_depth_clear_1x, true, "GPU",
+                    "Use native depth and stencil clears for proven full-coverage depth-only "
+                    "rectangle draws on integrated GPUs at 1x.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_specialize_unsigned_texture_shaders, true, "GPU",
+                    "On integrated GPUs, specialize eligible pixel shaders for large draws without "
+                    "depth or stencil attachments when all texture components are unsigned. "
+                    "Also specialize zero exponent adjustment when every used texture has it. "
+                    "Build the variant in the background and use the normal pipeline until ready.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_specialize_texture_formats, true, "GPU",
+                    "On integrated GPUs, specialize common exact texture formats for "
+                    "large pixel shader passes. Build variants in the background.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_specialize_texture_formats_2x, true, "GPU",
+                    "Also specialize exact texture formats, signs and guest sizes on integrated "
+                    "GPUs at 2x, keeping the resolved-texture mask and derivatives dynamic.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_specialize_texture_formats_geometry, false, "GPU",
+                    "Include repeated geometry draws with depth, stencil or multiple color "
+                    "outputs in native_specialize_texture_formats, including uniform texture "
+                    "signedness per fetch slot.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_specialize_texture_formats_blend, true, "GPU",
+                    "With geometry texture specialization enabled, include short repeated "
+                    "pixel shaders blending into one target with read-only depth.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_specialize_texture_fetch_sizes, true, "GPU",
+                    "Include exact guest texture sizes in the variants for full-screen and "
+                    "read-only depth blend draws.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_specialize_texture_fetch_parameters, true, "GPU",
+                    "Include exact guest layer, exponent and LOD parameters in selected "
+                    "native fragment shader variants on integrated GPUs at 1x.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_specialize_texture_lod_zero, true, "GPU",
+                    "Use explicit LOD 0 in qualified single-mip texture samples on integrated "
+                    "GPUs at 1x.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_specialize_texture_lod_zero_geometry, true, "GPU",
+                    "Include repeated geometry draws when texture format geometry and LOD-zero "
+                    "specialization are enabled.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(native_depth_bias, true, "GPU",
                     "Native renderer: the guest's polygon offset (depth bias); off: none")
@@ -404,10 +463,32 @@ void NativeCommandProcessor::ShutdownContext() {
   frame_used_pending_pipeline_ = false;
   incomplete_frames_held_ = false;
   draw_logged_ = 0;
+  texture_format_pipeline_budget_[0] = 64;
+  texture_format_pipeline_budget_[1] = 256;
   bound_serial_ = UINT64_MAX;
   bound_pipeline_ = VK_NULL_HANDLE;
   bound_dynamic_state_valid_ = false;
   NullCommandProcessor::ShutdownContext();
+}
+
+void NativeCommandProcessor::FlushCachesBeforeExit(uint32_t timeout_ms) {
+  // No worker to run it (already shut down, which has saved the caches): the
+  // call would only wait out the timeout.
+  if (!worker_running_ || !worker_thread_) {
+    return;
+  }
+  auto finished = std::make_shared<std::promise<void>>();
+  auto completion = finished->get_future();
+  CallInThread([this, finished] {
+    // The warm-up not started is left for the next start, which the save
+    // below lets begin where this one ended.
+    pipelines_.DropWarmup();
+    pipeline_storage_.Shutdown();
+    finished->set_value();
+  });
+  if (completion.wait_for(std::chrono::milliseconds(timeout_ms)) == std::future_status::timeout) {
+    REXGPU_WARN("Native renderer: timed out waiting for the pipeline cache at exit");
+  }
 }
 
 void NativeCommandProcessor::LogDrawOnce(uint32_t reason_bit, const char* message) {
@@ -902,6 +983,7 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   bool hold_frame = REXCVAR_GET(async_shader_compilation) &&
                     REXCVAR_GET(vulkan_async_skip_incomplete_frames) &&
                     frame_used_pending_pipeline_;
+  ui::NoteShaderCompileActivity(frame_used_pending_pipeline_);
   frame_used_pending_pipeline_ = false;
   if (hold_frame) {
     auto now = std::chrono::steady_clock::now();
@@ -1342,6 +1424,34 @@ VkImageView NativeCommandProcessor::ComputeScaledRenderTextureView(
                  clipped.bottom == int32_t(height);
     }
   }
+  // native_scaled_newest_resolve_covers: the newest resolve there (pieces in
+  // serial order), alone covering the texture, decides every texel; older ones
+  // under it, mismatched (Perfect Dark Zero: an RGBA16F resolve at a shadow
+  // map's address) or not, change none.
+  if (REXCVAR_GET(native_scaled_newest_resolve_covers) && !composite_pieces_.empty() &&
+      (composite_pieces_.size() > 1 || any_mismatch || any_not_placed) &&
+      composite_pieces_.back().texture == composite_overlapping_.back()) {
+    const Composites::Piece newest = composite_pieces_.back();
+    const Rect destination{newest.dest_x, newest.dest_y,
+                           newest.dest_x + newest.source.right - newest.source.left,
+                           newest.dest_y + newest.source.bottom - newest.source.top};
+    if (DeferredSingleResolveCovers(newest.source, destination, width, height,
+                                    newest.texture->host_width, newest.texture->host_height,
+                                    scale4)) {
+      composite_pieces_.clear();
+      composite_pieces_.push_back(newest);
+      any_mismatch = false;
+      any_not_placed = false;
+      all_hosts_valid = true;
+      covered = true;
+      if (!logged_newest_resolve_covers_) {
+        logged_newest_resolve_covers_ = true;
+        REXGPU_INFO("Native renderer: first texture covered by its newest resolve alone, older "
+                    "ones there ignored (native_scaled_newest_resolve_covers): {:08X} {}x{} {}",
+                    base, width, height, FormatInfo::Get(key.format)->name);
+      }
+    }
+  }
   // No single piece covers the texture, several may together: predicated
   // tiling resolves 1280x720 as 1280x512 at the texture's base and 1280x208
   // one macro tile row 16 further (RDR: depth, HDR colour and two colour
@@ -1386,6 +1496,44 @@ VkImageView NativeCommandProcessor::ComputeScaledRenderTextureView(
                                       : kScaledFetchOutside);
     return VK_NULL_HANDLE;
   }
+  const uint32_t host_swizzle = texture_cache_->GetActiveTextureHostSwizzle(fetch_constant);
+  if (full_coverage && scale4 == 2 * kScale4Min && REXCVAR_GET(native_bind_full_scaled_resolve)) {
+    const Composites::Piece& piece = composite_pieces_.front();
+    ResolvedTexture& texture = *piece.texture;
+    // The usual composite would copy every texel at the same coordinate
+    // without a base. Use the resolve image, whose contents and lifetime are
+    // tracked independently of the mutable render target that produced it.
+    // A resolve with copy_dest_swap holds red and blue swapped: its view swaps
+    // them back with the fetch's swizzle (GetSampledView, as the composite's
+    // copy does), which needs view swizzles.
+    const bool view_swizzles = submitter_.vulkan_device()->properties().imageViewFormatSwizzle;
+    if (piece.source == Rect{0, 0, int32_t(width), int32_t(height)} &&
+        texture.host_width == ScaleSize(width, scale4) &&
+        texture.host_height == ScaleSize(height, scale4) &&
+        (!texture.red_blue_swapped || view_swizzles) &&
+        (bound.format == VK_FORMAT_R8G8B8A8_UNORM ||
+         (bound.format == VK_FORMAT_R32_SFLOAT && texture.from_depth))) {
+      VkImageView view = resolver_.GetSampledView(texture, host_swizzle);
+      const uint32_t view_swizzle =
+          (texture.red_blue_swapped ? TextureCache::SwapRedAndBlueSources(host_swizzle)
+                                    : host_swizzle) &
+          0xFFF;
+      const bool needs_swizzle =
+          view_swizzles && view_swizzle != xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA;
+      if (view != VK_NULL_HANDLE && (!needs_swizzle || view != texture.array_view)) {
+        if (texture.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+          if (CommandRecorder* command_buffer =
+                  submitter_.OpenOutsideRenderPass(RenderPassEnd::kTargetLayout)) {
+            resolver_.Transition(command_buffer, texture, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+          }
+        }
+        if (texture.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+          CountScaledFetch(kScaledFetchServed);
+          return view;
+        }
+      }
+    }
+  }
   Composites::Key composite_key;
   composite_key.base = base;
   composite_key.width = width;
@@ -1393,8 +1541,7 @@ VkImageView NativeCommandProcessor::ComputeScaledRenderTextureView(
   composite_key.format = bound.format;
   VkImageView view =
       composites_.Get(composite_key, scale4, covered ? VK_NULL_HANDLE : bound.identity_view,
-                      composite_pieces_, resolver_,
-                      texture_cache_->GetActiveTextureHostSwizzle(fetch_constant), frame);
+                       composite_pieces_, resolver_, host_swizzle, frame);
   CountScaledFetch(view != VK_NULL_HANDLE ? kScaledFetchServed : kScaledFetchComposeFailed);
   return view;
 }
@@ -1901,6 +2048,78 @@ bool GetClearRectangleDepth(const RegisterFile& regs, const memory::Memory& memo
   return true;
 }
 
+// Match the native vertex epilogue for W = 1. Integral edges and endpoint
+// depth keep subpixel rounding and interpolation out of the clear result.
+std::optional<float> GetDepthClearRectangleValue(const RegisterFile& regs,
+                                                 const memory::Memory& memory,
+                                                 const Shader& vertex_shader,
+                                                 const draw_util::ViewportInfo& viewport,
+                                                 const Rect& rect) {
+  ClearRectangle raw;
+  if (!GetClearRectangle(regs, memory, vertex_shader, raw) ||
+      !ShaderInterpreter::CanInterpretShader(vertex_shader) ||
+      regs.Get<reg::VGT_INDX_OFFSET>().indx_offset || regs[XE_GPU_REG_VGT_MIN_VTX_INDX] ||
+      regs[XE_GPU_REG_VGT_MAX_VTX_INDX] < 2) {
+    return std::nullopt;
+  }
+  const double edges[2][2] = {{raw.left, raw.right}, {raw.top, raw.bottom}};
+  double pixels[2][2];
+  for (uint32_t axis = 0; axis < 2; ++axis) {
+    for (uint32_t side = 0; side < 2; ++side) {
+      const double scaled = edges[axis][side] * viewport.ndc_scale[axis];
+      const double clip = scaled + viewport.ndc_offset[axis];
+      const double pixel =
+          viewport.xy_offset[axis] + (clip + 1.0) * (viewport.xy_extent[axis] * 0.5);
+      if (float(scaled) != scaled || float(clip) != clip || !(clip >= -1.0 && clip <= 1.0) ||
+          pixel != std::trunc(pixel)) {
+        return std::nullopt;
+      }
+      pixels[axis][side] = pixel;
+    }
+    if (pixels[axis][0] >= pixels[axis][1]) {
+      return std::nullopt;
+    }
+  }
+  if (pixels[0][0] > rect.left || pixels[1][0] > rect.top || pixels[0][1] < rect.right ||
+      pixels[1][1] < rect.bottom) {
+    return std::nullopt;
+  }
+
+  uint32_t corners = 0;
+  float depth = 0.0f;
+  ShaderInterpreter interpreter(regs, memory);
+  interpreter.SetShader(vertex_shader);
+  PositionExportSink sink;
+  interpreter.SetExportSink(&sink);
+  for (uint32_t i = 0; i < 3; ++i) {
+    sink.Reset();
+    interpreter.temp_registers()[0] = float(i);
+    interpreter.Execute();
+    if (sink.killed || sink.written != 0b1111 || sink.position[3] != 1.0f) {
+      return std::nullopt;
+    }
+    uint32_t corner = 0;
+    for (uint32_t axis = 0; axis < 2; ++axis) {
+      if (sink.position[axis] != edges[axis][0] && sink.position[axis] != edges[axis][1]) {
+        return std::nullopt;
+      }
+      corner |= uint32_t(sink.position[axis] == edges[axis][1]) << axis;
+    }
+    corners |= uint32_t(1) << corner;
+    const double scaled = double(sink.position[2]) * viewport.ndc_scale[2];
+    const double clip = scaled + viewport.ndc_offset[2];
+    if (float(scaled) != scaled || (clip != 0.0 && clip != 1.0)) {
+      return std::nullopt;
+    }
+    const float vertex_depth = clip == 0.0 ? viewport.z_min : viewport.z_max;
+    if ((vertex_depth != 0.0f && vertex_depth != 1.0f) || (i && vertex_depth != depth)) {
+      return std::nullopt;
+    }
+    depth = vertex_depth;
+  }
+  return std::popcount(corners) == 3 ? std::optional<float>(depth) : std::nullopt;
+}
+
 // The interpolators a vertex shader exports.
 class InterpolatorExportSink : public ShaderInterpreter::ExportSink {
  public:
@@ -2050,6 +2269,82 @@ bool GetConstantPixelShaderColors(const RegisterFile& regs, const memory::Memory
 }
 
 }  // namespace
+
+bool NativeCommandProcessor::TryClearDepthRectangle(const RegisterFile& regs,
+                                                    const Shader& vertex_shader,
+                                                    RenderTarget& target, const Rect& scissor,
+                                                    const Rect& claim,
+                                                    reg::RB_DEPTHCONTROL depth) {
+  if (!vertex_shader.is_ucode_analyzed() || vertex_shader.vertex_bindings().size() != 1 ||
+      !depth.z_enable || !depth.z_write_enable || depth.zfunc != xenos::CompareFunction::kAlways ||
+      !depth.stencil_enable || depth.stencilfunc != xenos::CompareFunction::kAlways ||
+      !(depth.stencilzpass == xenos::StencilOp::kReplace ||
+        depth.stencilzpass == xenos::StencilOp::kZero) ||
+      (regs[XE_GPU_REG_PA_SC_AA_MASK] & 0xF) != 0xF) {
+    return false;
+  }
+  const auto clip_control = regs.Get<reg::PA_CL_CLIP_CNTL>();
+  const auto raster = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+  const auto color = regs.Get<reg::RB_COLORCONTROL>();
+  if (!clip_control.clip_disable || raster.cull_front || raster.cull_back ||
+      (raster.poly_mode == xenos::PolygonModeEnable::kDualMode &&
+       (raster.polymode_front_ptype != xenos::PolygonType::kTriangles ||
+        raster.polymode_back_ptype != xenos::PolygonType::kTriangles)) ||
+      raster.poly_offset_front_enable || raster.poly_offset_back_enable ||
+      (color.alpha_test_enable && color.alpha_func != xenos::CompareFunction::kAlways) ||
+      color.alpha_to_mask_enable) {
+    return false;
+  }
+  const auto stencil_face = regs.Get<reg::RB_STENCILREFMASK>();
+  const auto stencil_back = regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF);
+  if (stencil_face.stencilwritemask != 0xFF ||
+      (depth.backface_enable &&
+       (depth.stencilfunc_bf != depth.stencilfunc || depth.stencilzpass_bf != depth.stencilzpass ||
+        stencil_back.stencilwritemask != 0xFF || stencil_back.stencilref != stencil_face.stencilref))) {
+    return false;
+  }
+  const Rect written{std::max(scissor.left, 0), std::max(scissor.top, 0),
+                     std::min(scissor.right, int32_t(target.host_width)),
+                     std::min(scissor.bottom, int32_t(target.host_height))};
+  if (written.empty() || written.left < claim.left || written.top < claim.top ||
+      written.right > claim.right || written.bottom > claim.bottom) {
+    return false;
+  }
+  const auto fetch = regs.GetVertexFetch(vertex_shader.vertex_bindings()[0].fetch_constant);
+  const uint64_t address = uint64_t(fetch.address) * sizeof(uint32_t);
+  const uint32_t length = fetch.size * sizeof(uint32_t);
+  if (!length || address + length > SharedMemory::kBufferSize ||
+      shared_memory_->IsRangeWrittenByGpu(uint32_t(address), length)) {
+    return false;
+  }
+  draw_util::ViewportInfo viewport;
+  const auto& limits = GetVulkanDevice()->properties().maxViewportDimensions;
+  draw_util::GetHostViewportInfo(regs, 1, 1, false, limits[0], limits[1],
+                                 REXCVAR_GET(vulkan_reverse_depth_range), depth, false, true,
+                                 false, viewport);
+  const auto depth_value = GetDepthClearRectangleValue(regs, *memory_, vertex_shader, viewport,
+                                                       written);
+  if (!depth_value) {
+    return false;
+  }
+  constexpr uint32_t parts = kEdramPartMain | kEdramPartStencil;
+  const uint32_t stencil = depth.stencilzpass == xenos::StencilOp::kZero ? 0 : stencil_face.stencilref;
+  target.stencil_used = true;
+  render_targets_.Claim(target, written, parts, RenderTargets::ClaimCaller::kDrawClearRect);
+  if (!render_targets_.ClearDepthStencil(target, written, *depth_value, stencil)) {
+    return false;
+  }
+  render_targets_.edram().Cleared(target, written, parts,
+                                  (EncodeDepth24(*depth_value, xenos::DepthRenderTargetFormat::kD24S8)
+                                   << 8) | stencil);
+  if (!(draw_logged_ & kDrawLogDepthClear1x)) {
+    draw_logged_ |= kDrawLogDepthClear1x;
+    REXGPU_INFO("Native renderer: first depth-only rectangle cleared at 1x, {}x{}, depth {}, "
+                "stencil {}", written.right - written.left, written.bottom - written.top,
+                *depth_value, stencil);
+  }
+  return true;
+}
 
 bool NativeCommandProcessor::RedirectFastClear(
     const RegisterFile& regs, const Shader& vertex_shader, const Shader* pixel_shader,
@@ -2327,8 +2622,10 @@ bool NativeCommandProcessor::RedirectFastClear(
         aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
         depth_twin->stencil_used = true;
       }
-      render_targets_.ClearDepthStencil(*depth_twin, std::vector<Rect>{twin_rect}, host_depth,
-                                        stencil, aspects);
+      if (!render_targets_.ClearDepthStencil(*depth_twin, std::vector<Rect>{twin_rect}, host_depth,
+                                             stencil, aspects)) {
+        return false;
+      }
       render_targets_.edram().Cleared(*depth_twin, twin_rect, depth_parts,
                                       (depth24 << 8) | stencil);
       ++targets_cleared;
@@ -2484,6 +2781,13 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       draw_util::IsDepthTestNeverPassing(regs)) {
     return true;
   }
+  // Counted by the open occlusion query report: a draw writing nothing (no
+  // colour, depth and stencil tests off) still adds its samples to the report
+  // on the console. Lens flare probes are such draws: 4541096E divides the
+  // samples of its depth-tested probes by those of the same probes drawn
+  // with the test off, and with these skipped (0 samples) the flares of
+  // hidden lamps showed through walls.
+  const bool zpd_counted = rasterization_done && active_segment_.report_measuring();
   // A draw under a VIZ ID whose pixels may be rejected by the shader (kill,
   // alpha to coverage) counts at hi-Z on the console, before that: not
   // measurable here, the query falls back to visible.
@@ -2913,8 +3217,8 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     targets_from.fixed16_color_targets = fixed16_color_targets;
     draw_targets_memo_ = targets_from;
   }
-  if (!color_attachments && !depth_target && !memexport_used && !viz_survey) {
-    // Nothing is written.
+  if (!color_attachments && !depth_target && !memexport_used && !viz_survey && !zpd_counted) {
+    // Nothing is written, nor counted.
     return true;
   }
   // Scene consumer: the opaque/translucent boundary is the first blended draw
@@ -2980,6 +3284,20 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     end_at(depth_target);
     return rect;
   };
+  if (integrated_gpu_ && draw_scale4 == kScale4Min && depth_target && !color_attachments &&
+      !pixel_shader && !memexport_used && rasterization_done && !viz_survey &&
+      !trace_playback_ && !TraceWriter::active() && active_query_index_ == UINT32_MAX &&
+      !scene_jitter_.armed && !render_targets_.scene_interval() &&
+      depth_target->scale4 == kScale4Min && depth_target->samples == VK_SAMPLE_COUNT_1_BIT &&
+      depth_target->format == uint32_t(xenos::DepthRenderTargetFormat::kD24S8) &&
+      primitive_processing_result.index_buffer_type == PrimitiveProcessor::kHostBuiltinForAuto &&
+      primitive_processing_result.host_vertex_shader_type ==
+          Shader::HostVertexShaderType::kRectangleListAsTriangleStrip &&
+      REXCVAR_GET(native_fast_depth_clear_1x) &&
+      TryClearDepthRectangle(regs, *vertex_shader, *depth_target, draw_rect, claim_rect(*depth_target),
+                             normalized_depth_control)) {
+    return true;
+  }
   // The Direct3D library's fast clear (native_fast_clear_redirect): a clear
   // rectangle on a 4x MSAA surface at half the pitch, on the tiles of the
   // surface the game then draws to. Cleared there natively instead, so the
@@ -3061,50 +3379,50 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   }
   if (depth_target) {
     uint32_t depth_written = 0;
-    if (normalized_depth_control.z_enable && normalized_depth_control.z_write_enable) {
+    const auto& dc = normalized_depth_control;
+    if (dc.z_enable && dc.z_write_enable) {
       depth_written |= kEdramPartMain;
     }
-    if (normalized_depth_control.stencil_enable) {
+    auto stencil_may_change = [&](std::optional<uint8_t> known) {
+      auto face = [&](reg::RB_STENCILREFMASK mask, xenos::StencilOp fail,
+                      xenos::StencilOp zpass, xenos::StencilOp zfail) {
+        auto changes = [&](xenos::StencilOp op) {
+          if (op == xenos::StencilOp::kKeep || !mask.stencilwritemask) {
+            return false;
+          }
+          if (known && (op == xenos::StencilOp::kReplace || op == xenos::StencilOp::kZero)) {
+            const uint32_t next = op == xenos::StencilOp::kReplace ? mask.stencilref : 0;
+            return ((next ^ *known) & mask.stencilwritemask) != 0;
+          }
+          return true;
+        };
+        return changes(fail) || changes(zpass) || changes(zfail);
+      };
+      const auto front = regs.Get<reg::RB_STENCILREFMASK>();
+      if (face(front, dc.stencilfail, dc.stencilzpass, dc.stencilzfail)) {
+        return true;
+      }
+      if (!dc.backface_enable) {
+        return false;
+      }
+      // Either reference/mask register may be used for either set of ops on
+      // some hosts (see draw_state.cpp). Require all combinations to preserve
+      // the known byte.
+      const auto back = regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF);
+      return face(back, dc.stencilfail_bf, dc.stencilzpass_bf, dc.stencilzfail_bf) ||
+             face(back, dc.stencilfail, dc.stencilzpass, dc.stencilzfail) ||
+             face(front, dc.stencilfail_bf, dc.stencilzpass_bf, dc.stencilzfail_bf);
+    };
+    if (dc.stencil_enable) {
       // From now on its claims bring the stencil in too.
       depth_target->stencil_used = true;
-      // Written unless neither face can change it (a write mask of zero, or
-      // every op keeping): stencil tests alone leave other surfaces' copies
-      // of these tiles valid (EdramOwnership).
-      auto face_writes = [](uint32_t write_mask, xenos::StencilOp fail, xenos::StencilOp zpass,
-                            xenos::StencilOp zfail) {
-        return write_mask != 0 &&
-               (fail != xenos::StencilOp::kKeep || zpass != xenos::StencilOp::kKeep ||
-                zfail != xenos::StencilOp::kKeep);
-      };
-      bool stencil_written = face_writes(
-          regs.Get<reg::RB_STENCILREFMASK>().stencilwritemask, normalized_depth_control.stencilfail,
-          normalized_depth_control.stencilzpass, normalized_depth_control.stencilzfail);
-      if (normalized_depth_control.backface_enable) {
-        // Either register may be the front one (see draw_state.cpp): both.
-        stencil_written =
-            stencil_written ||
-            face_writes(regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF)
-                            .stencilwritemask,
-                        normalized_depth_control.stencilfail_bf,
-                        normalized_depth_control.stencilzpass_bf,
-                        normalized_depth_control.stencilzfail_bf) ||
-            face_writes(regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF)
-                            .stencilwritemask,
-                        normalized_depth_control.stencilfail, normalized_depth_control.stencilzpass,
-                        normalized_depth_control.stencilzfail) ||
-            face_writes(regs.Get<reg::RB_STENCILREFMASK>().stencilwritemask,
-                        normalized_depth_control.stencilfail_bf,
-                        normalized_depth_control.stencilzpass_bf,
-                        normalized_depth_control.stencilzfail_bf);
-      }
-      if (stencil_written) {
+      if (stencil_may_change(std::nullopt)) {
         depth_written |= kEdramPartStencil;
       }
     }
     const Rect depth_rect = claim_rect(*depth_target);
     uint32_t depth_overwrite = 0;
     if (clear_rectangle_draw) {
-      const reg::RB_DEPTHCONTROL& dc = normalized_depth_control;
       const bool depth_passes = !dc.z_enable || dc.zfunc == xenos::CompareFunction::kAlways;
       if (dc.z_enable && dc.z_write_enable && depth_passes) {
         depth_overwrite |= kEdramPartMain;
@@ -3128,7 +3446,12 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       }
     }
     claim_with_clear(*depth_target, depth_rect, depth_overwrite);
-    render_targets_.edram().Written(*depth_target, depth_rect, depth_written);
+    // The claim may have brought another stencil into the host image.
+    const bool stencil_keeps_value =
+        (depth_written & kEdramPartStencil) &&
+        depth_target->uniform_stencil && REXCVAR_GET(native_resolve_uniform_stencil) &&
+        !stencil_may_change(depth_target->uniform_stencil->value);
+    render_targets_.edram().Written(*depth_target, depth_rect, depth_written, stencil_keeps_value);
   }
   if (render_targets_.transfer_use_on()) {
     // native_log_transfer_use: how this draw uses what transfers brought into
@@ -3197,10 +3520,20 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     render_pass_key.depth = depth_target->vk_format;
     add_attachment(*depth_target);
   }
+  // Rasterized only for the occlusion query (nothing attached): counted with
+  // the surface's samples, as the console counts them (and as the draws of
+  // the report testing depth are).
+  const bool counted_only = !color_attachments && !depth_target && zpd_counted;
+  const VkSampleCountFlagBits counted_samples =
+      VkSampleCountFlagBits(uint32_t(1) << uint32_t(surface_info.msaa_samples));
   if (!color_attachments && !depth_target) {
-    // Memory export or a VIZ survey only: a render pass without attachments,
-    // rasterized over the scissor (one pixel when nothing is rasterized).
+    // Memory export, a VIZ survey or an occlusion query only: a render pass
+    // without attachments, rasterized over the scissor (one pixel when
+    // nothing is rasterized).
     const ui::vulkan::VulkanDevice::Properties& properties = GetVulkanDevice()->properties();
+    if (counted_only && (properties.framebufferNoAttachmentsSampleCounts & counted_samples)) {
+      render_pass_key.samples = counted_samples;
+    }
     extent.width = 1;
     extent.height = 1;
     if (rasterization_done) {
@@ -3222,7 +3555,20 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // and targets reach to the end of the EDRAM from their bases, so a draw
   // without the depth target may have a larger one of its own: nothing outside
   // its scissor is drawn anyway.
-  if ((color_attachments || depth_target) && open_pass_.render_pass != VK_NULL_HANDLE &&
+  // A draw only counted stays in the open pass too, with nothing attached of
+  // its own, when the pass has its samples and draw scale (it writes nothing).
+  auto open_pass_counts_alike = [&]() {
+    if (open_pass_.key.samples != counted_samples) {
+      return false;
+    }
+    const RenderTarget* any = open_pass_.depth;
+    for (uint32_t i = 0; !any && i < xenos::kMaxColorRenderTargets; ++i) {
+      any = open_pass_.color[i];
+    }
+    return any && any->scale4 == draw_scale4;
+  };
+  if ((color_attachments || depth_target || (counted_only && open_pass_counts_alike())) &&
+      open_pass_.render_pass != VK_NULL_HANDLE &&
       submitter_.render_pass() == open_pass_.render_pass &&
       submitter_.render_pass_framebuffer() == open_pass_.framebuffer &&
       REXCVAR_GET(native_keep_render_pass)) {
@@ -3338,11 +3684,8 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // In the background with async_shader_compilation, as the SDK's backends:
   // depth-only pipelines (shadows, depth prepasses) only with
   // async_depth_only_pipelines, since their draws would be missing until then.
-  bool async_pipeline =
-      REXCVAR_GET(async_shader_compilation) &&
-      (pixel_translation != nullptr || REXCVAR_GET(async_depth_only_pipelines));
-  bool pipeline_pending;
-  bool pipeline_requested_first;
+  bool async_pipeline = REXCVAR_GET(async_shader_compilation) &&
+                        (pixel_translation != nullptr || REXCVAR_GET(async_depth_only_pipelines));
   // Depth-only draws testing D24FS8 depth convert too (the translator's
   // depth-only shader), so the depth buffer holds one encoding, as on the
   // SDK's Vulkan backend.
@@ -3357,29 +3700,203 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   }
   // The last draw's pipeline for the same shaders, render pass, layout and
   // state (a created one; a new one may need storing, a pending one waiting).
-  const VkShaderModule pipeline_modules[4] = {vertex_translation->shader_module(),
-                                              pixel_shader_module, tessellation_vertex_shader,
-                                              tessellation_control_shader};
-  VkPipeline pipeline;
-  if (pipeline_memo_.pipeline != VK_NULL_HANDLE && pipeline_memo_.render_pass == render_pass &&
-      pipeline_memo_.pipeline_layout == layout->pipeline_layout &&
-      !std::memcmp(pipeline_memo_.modules, pipeline_modules, sizeof(pipeline_modules)) &&
-      !std::memcmp(&pipeline_memo_.state, &pipeline_state, sizeof(pipeline_state))) {
-    pipeline = pipeline_memo_.pipeline;
-    pipeline_pending = false;
-    pipeline_requested_first = false;
-  } else {
-    pipeline = pipelines_.GetPipeline(
-        vertex_translation->shader_module(), pixel_shader_module, tessellation_vertex_shader,
-        tessellation_control_shader, render_pass_key, *layout, pipeline_state, async_pipeline,
-        async_wait_ms, pipeline_pending, &pipeline_requested_first);
-    if (pipeline != VK_NULL_HANDLE) {
-      std::memcpy(pipeline_memo_.modules, pipeline_modules, sizeof(pipeline_modules));
+  auto get_pipeline = [&](VkShaderModule fragment, bool allow_async, uint32_t wait_ms,
+                          bool& pending, bool* requested_first, uint32_t* variant_budget = nullptr) {
+    const VkShaderModule modules[4] = {vertex_translation->shader_module(), fragment,
+                                       tessellation_vertex_shader, tessellation_control_shader};
+    if (pipeline_memo_.pipeline != VK_NULL_HANDLE && pipeline_memo_.render_pass == render_pass &&
+        pipeline_memo_.pipeline_layout == layout->pipeline_layout &&
+        !std::memcmp(pipeline_memo_.modules, modules, sizeof(modules)) &&
+        !std::memcmp(&pipeline_memo_.state, &pipeline_state, sizeof(pipeline_state))) {
+      pending = false;
+      if (requested_first) {
+        *requested_first = false;
+      }
+      return pipeline_memo_.pipeline;
+    }
+    VkPipeline result = pipelines_.GetPipeline(modules[0], modules[1], modules[2], modules[3],
+                                               render_pass_key, *layout, pipeline_state,
+                                               allow_async, wait_ms, pending, requested_first,
+                                               variant_budget);
+    if (result != VK_NULL_HANDLE) {
+      std::memcpy(pipeline_memo_.modules, modules, sizeof(modules));
       pipeline_memo_.render_pass = render_pass;
       pipeline_memo_.pipeline_layout = layout->pipeline_layout;
       pipeline_memo_.state = pipeline_state;
-      pipeline_memo_.pipeline = pipeline;
+      pipeline_memo_.pipeline = result;
     }
+    return result;
+  };
+
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  const bool texture_variant_1x = draw_scale4 == kScale4Min;
+  const bool texture_variant_2x =
+      draw_scale4 == 2 * kScale4Min && REXCVAR_GET(native_specialize_texture_formats_2x);
+  const bool texture_variant_candidate =
+      pixel_shader && integrated_gpu_ && (texture_variant_1x || texture_variant_2x) && async_pipeline &&
+      !memexport_used && color_attachments && primitive_polygonal &&
+      uint64_t(extent.width) * extent.height >= 256 * 256;
+  if (texture_variant_candidate) {
+    const uint32_t sampled = pixel_shader->GetUsedTextureMaskAfterTranslation();
+    const bool simple_pass =
+        !depth_target && primitive_processing_result.host_draw_vertex_count <= 6;
+    const bool long_shader = pixel_shader->ucode_dword_count() >= 96;
+    const bool large_scissor =
+        uint64_t(draw_scissor.extent[0]) * draw_scissor.extent[1] >= 256 * 256;
+    const bool geometry_formats =
+        !simple_pass && REXCVAR_GET(native_specialize_texture_formats_geometry);
+    const bool large_multitexture_draw =
+        large_scissor && std::popcount(sampled) >= (simple_pass ? 3 : 4);
+    const bool blend_pass = geometry_formats && large_scissor && sampled &&
+                            color_attachments == 1 && depth_target &&
+                            pipeline_state.color[0].blend && !pipeline_state.depth_write;
+    const bool short_blend = blend_pass && !long_shader && !large_multitexture_draw &&
+                             REXCVAR_GET(native_specialize_texture_formats_blend);
+    const bool specialize_formats =
+        render_pass_key.samples == VK_SAMPLE_COUNT_1_BIT &&
+        (long_shader || large_multitexture_draw || short_blend) &&
+        REXCVAR_GET(native_specialize_texture_formats) &&
+        (simple_pass || geometry_formats);
+    const bool specialize_lod =
+        texture_variant_1x && pixel_shader->GetLodZeroCandidateMaskAfterTranslation() &&
+        render_pass_key.samples == VK_SAMPLE_COUNT_1_BIT && !deferred_mask &&
+        !REXCVAR_GET(native_sample_resolved_images) &&
+        REXCVAR_GET(native_specialize_texture_lod_zero) &&
+        (simple_pass ? (long_shader || large_multitexture_draw)
+                     : (geometry_formats && large_scissor &&
+                        REXCVAR_GET(native_specialize_texture_lod_zero_geometry)));
+    auto variant_modification = pixel_shader_modification;
+    // The texture cache has already updated the same swizzled signs and
+    // format bits that this draw will upload in its system constants.
+    if (long_shader && sampled && simple_pass &&
+        REXCVAR_GET(native_specialize_unsigned_texture_shaders)) {
+      uint8_t signs = 0;
+      bool exponents_zero = true;
+      for (uint32_t remaining = sampled; remaining && !signs; remaining &= remaining - 1) {
+        uint32_t index = std::countr_zero(remaining);
+        signs = texture_cache_->GetActiveTextureSwizzledSigns(index);
+        exponents_zero = exponents_zero && regs.GetTextureFetch(index).exp_adjust == 0;
+      }
+      if (!signs) {
+        variant_modification.pixel.texture_signs_unsigned = 1;
+        variant_modification.pixel.texture_exponents_zero = exponents_zero;
+      }
+    }
+    if (specialize_formats || specialize_lod) {
+      SpirvShader::TextureFormatSpecialization formats;
+      if (specialize_lod) {
+        formats.lod_zero = texture_cache_->GetLodZeroTextureMask(*pixel_shader);
+        if (!simple_pass && !specialize_formats && std::popcount(formats.lod_zero) < 2) {
+          formats.lod_zero = 0;
+        }
+      }
+      if (specialize_formats) {
+        for (uint32_t remaining = sampled; remaining; remaining &= remaining - 1) {
+          uint32_t index = std::countr_zero(remaining);
+          formats.Set(index, texture_cache_->GetActiveIntegerScaleBits(index));
+          if (!simple_pass || !variant_modification.pixel.texture_signs_unsigned) {
+            formats.SetSigns(index, texture_cache_->GetActiveTextureSwizzledSigns(index));
+          }
+        }
+        // Full-screen shaders already have an all-unsigned variant. Per-slot
+        // signedness helps when at least one fetch uses a signed view.
+        if (simple_pass && !formats.signed_slots) {
+          formats.sign_slots = 0;
+        }
+        // The size constant describes the guest fetch. At 2x the shader still
+        // selects host dimensions per slot from the dynamic scaled-view mask.
+        if ((simple_pass || blend_pass) && large_scissor && (!deferred_mask || texture_variant_2x) &&
+            !REXCVAR_GET(native_sample_resolved_images) &&
+            REXCVAR_GET(native_specialize_texture_fetch_sizes)) {
+          uint32_t remaining = pixel_shader->GetTextureSizeMaskAfterTranslation() & sampled;
+          for (uint32_t i = 0; remaining && i < formats.size_words.size(); ++i) {
+            const uint32_t index = std::countr_zero(remaining);
+            formats.size_slots |= UINT32_C(1) << index;
+            formats.size_words[i] = regs.GetTextureFetch(index).dword_2;
+            remaining &= remaining - 1;
+          }
+        }
+        const auto& texture_bindings = pixel_shader->GetTextureBindingsAfterTranslation();
+        if (texture_variant_1x && long_shader && large_scissor && !deferred_mask &&
+            !REXCVAR_GET(native_sample_resolved_images) &&
+            REXCVAR_GET(native_specialize_texture_fetch_parameters) &&
+            ((simple_pass && formats.signed_slots) ||
+             (blend_pass && std::any_of(texture_bindings.begin(), texture_bindings.end(),
+                                       [](const auto& binding) {
+                                         return binding.dimension ==
+                                                xenos::FetchOpDimension::k3DOrStacked;
+                                       })))) {
+          uint32_t remaining = sampled;
+          for (size_t i = 0; remaining && i < formats.fetch_parameters.size(); ++i) {
+            const uint32_t index = std::countr_zero(remaining);
+            formats.AddFetchParameters(index, regs.GetTextureFetch(index));
+            remaining &= remaining - 1;
+          }
+        }
+      }
+      // Repeated blends can cover most of a target using one texture. The
+      // other geometry paths need two known slots to amortize a variant.
+      VkShaderModule module = VK_NULL_HANDLE;
+      if (simple_pass || (short_blend && formats.slots) || formats.fetch_parameter_slots ||
+          std::popcount(formats.slots | formats.lod_zero | formats.size_slots) >= 2) {
+        module = shaders_.GetTextureFormatVariant(
+            *pixel_shader, variant_modification.value, formats, !simple_pass);
+      }
+      if (module != VK_NULL_HANDLE) {
+        bool pending;
+        pipeline = get_pipeline(module, true, 0, pending, nullptr,
+                                &texture_format_pipeline_budget_[!simple_pass]);
+        const uint32_t fetch_log_bit = simple_pass ? kDrawLogFetchParameters
+                                                   : kDrawLogBlendFetchParameters;
+        if (pipeline != VK_NULL_HANDLE && formats.fetch_parameter_slots &&
+            !(draw_logged_ & fetch_log_bit)) {
+          draw_logged_ |= fetch_log_bit;
+          REXGPU_INFO("Native renderer: first {}fetch parameter pixel shader variant {:016X}, "
+                      "slots {:08X}",
+                      simple_pass ? "fullscreen " : "blend ", pixel_shader->ucode_data_hash(),
+                      formats.fetch_parameter_slots);
+        }
+        const uint32_t log_bit = simple_pass ? kDrawLogTextureFormatShader
+                                 : short_blend ? kDrawLogBlendTextureFormatShader
+                                               : kDrawLogGeometryTextureFormatShader;
+        if (pipeline != VK_NULL_HANDLE && formats.slots && !(draw_logged_ & log_bit)) {
+          draw_logged_ |= log_bit;
+          REXGPU_INFO("Native renderer: first {}texture format pixel shader variant {:016X}, "
+                      "fetch slots {:08X}, normalized {:08X}, point {:08X}, size {:08X}",
+                      simple_pass ? "" : short_blend ? "blend " : "geometry ",
+                      pixel_shader->ucode_data_hash(), formats.slots,
+                      formats.normalized, formats.point, formats.size_slots);
+        }
+        const uint32_t lod_log_bit = simple_pass ? kDrawLogLodZero : kDrawLogGeometryLodZero;
+        if (pipeline != VK_NULL_HANDLE && formats.lod_zero && !(draw_logged_ & lod_log_bit)) {
+          draw_logged_ |= lod_log_bit;
+          REXGPU_INFO("Native renderer: first {}LOD-zero pixel shader variant {:016X}, slots {:08X}",
+                      simple_pass ? "" : "geometry ", pixel_shader->ucode_data_hash(),
+                      formats.lod_zero);
+        }
+      }
+    }
+    if (pipeline == VK_NULL_HANDLE && variant_modification.value != pixel_shader_modification.value) {
+      if (auto* translation =
+              shaders_.Translate(*pixel_shader, variant_modification.value, true, 0, nullptr)) {
+        bool pending;
+        pipeline = get_pipeline(translation->shader_module(), true, 0, pending, nullptr);
+      }
+    }
+    if (pipeline != VK_NULL_HANDLE && variant_modification.pixel.texture_signs_unsigned &&
+        !(draw_logged_ & kDrawLogUnsignedTextureShader)) {
+      draw_logged_ |= kDrawLogUnsignedTextureShader;
+      REXGPU_INFO("Native renderer: first unsigned texture pixel shader variant {:016X}, "
+                  "zero exponent adjustment {}",
+                  pixel_shader->ucode_data_hash(),
+                  bool(variant_modification.pixel.texture_exponents_zero));
+    }
+  }
+  bool pipeline_pending = false;
+  bool pipeline_requested_first = false;
+  if (pipeline == VK_NULL_HANDLE) {
+    pipeline = get_pipeline(pixel_shader_module, async_pipeline, async_wait_ms, pipeline_pending,
+                            &pipeline_requested_first);
   }
   // A new pipeline and its shaders kept on disk (store_shaders), created at
   // the next start before the game draws.

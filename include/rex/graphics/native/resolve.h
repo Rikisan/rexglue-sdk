@@ -242,7 +242,9 @@ class Resolver {
                               VkFormat vk_format, uint32_t width, uint32_t height,
                               uint32_t scale4, bool complete_write);
   // Taken out of the placeable index too.
-  void DestroyLater(std::shared_ptr<ResolvedTexture> texture);
+  // keep_spare: into spare_images_ for a later write of its size, also without
+  // native_share_resolve_images.
+  void DestroyLater(std::shared_ptr<ResolvedTexture> texture, bool keep_spare = false);
   // A new generation, and its entry in changes_ (no memory yet).
   void BeginChange();
   // The guest memory [start, end) is affected by the current generation's
@@ -264,12 +266,21 @@ class Resolver {
     ResolveMemory::DeferredWrite write;
     ResolveDestination destination;
     std::shared_ptr<const void> snapshot;
+    // native_resolve_memory_lazy_scaled: instead of `snapshot`, the scaled
+    // resolve image a raw colour copy went into from the target's origin.
+    std::shared_ptr<ResolvedTexture> image;
     // Depth: the stencil kept with it (ResolveMemory::SnapshotStencil).
-    VkBuffer stencil = VK_NULL_HANDLE;
+    ResolveMemory::StencilSnapshot stencil;
     uint64_t frame = 0;
   };
-  // Records it; false (counted as lost) if its texture is gone.
-  bool RecordDeferredWrite(const DeferredMemoryWrite& deferred);
+  // Records it; false (counted as lost) if its texture is gone. retry: the
+  // caller keeps a failed write for another attempt (logged so); false, it
+  // drops it.
+  bool RecordDeferredWrite(const DeferredMemoryWrite& deferred, uint32_t first_row = 0,
+                           bool retry = true);
+  // native_resolve_memory_lazy_scaled: records the deferred writes made from
+  // `image` before something changes it.
+  void FlushDeferredWritesFromImage(const ResolvedTexture* image);
   void UpdateDeferredWritesPending();
   // Records the range the resolve writes and marks it in the shared memory
   // (unless marked_start / marked_length, what the memory pass marked, cover

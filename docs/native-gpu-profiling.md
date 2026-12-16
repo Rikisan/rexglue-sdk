@@ -94,7 +94,7 @@ pass. Up to 2046 timestamps a command buffer: `marks not written` in the `Render
 those dropped (their time goes to the last kind). The timestamps cost a little GPU and CPU time:
 compare frame times with both timing options off.
 
-EDRAM transfers and resolves are outside the draws' passes. When they are a large share (on
+NEDRAM transfers and resolves are outside the draws' passes. When they are a large share (on
 integrated graphics they can be close to half of the card's time), `native_gpu_time_by_operation`
 splits them by source and destination surface, rectangle and variant, so the expensive resolve
 chain or format reinterpretation can be named: [Native GPU operation diagnostics](native-gpu-operations.md).

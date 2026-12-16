@@ -53,7 +53,8 @@ layout(push_constant) uniform Constants {
   // copy_sample_select's samples.
   uint sample_mask;
   uint sample_count;
-  uint padding;
+  // 1: a 16-bit fixed source as its float16 guest memory value (no scale).
+  uint fixed16_to_float16;
   // Source pixel = destination pixel + this.
   ivec2 source_offset;
 } c;
@@ -91,6 +92,14 @@ void main() {
   vec4 color = sum / float(max(count, 1u));
 #else
   vec4 color = texelFetch(src, pixel, 0);
+  if (c.fixed16_to_float16 != 0u) {
+    // As ResolveMemory's texture write: the EDRAM's int16, / 1024, packed by
+    // packHalf2x16; exact in the float16 attachment once rounded so.
+    vec4 value = round(clamp(color, -1.0, 1.0) * 32767.0) * (1.0 / 1024.0);
+    out_color = vec4(unpackHalf2x16(packHalf2x16(value.xy)),
+                     unpackHalf2x16(packHalf2x16(value.zw)));
+    return;
+  }
 #endif
   out_color = color * c.scale;
 #endif
@@ -101,7 +110,7 @@ struct ResolveConstants {
   float scale;
   uint32_t sample_mask;
   uint32_t sample_count;
-  uint32_t padding;
+  uint32_t fixed16_to_float16;
   int32_t source_offset[2];  // std430: an ivec2 at offset 16.
 };
 static_assert(sizeof(ResolveConstants) == 24);
@@ -453,7 +462,10 @@ bool ResolvePass::Draw(RenderTarget& src, ResolvedTexture& dest, const Rect& hos
 
 bool ResolvePass::DrawInto(RenderTarget& src, const Target& dest, const Rect& host_rect,
                            float scale, uint32_t sample_mask, int32_t source_x,
-                           int32_t source_y) {
+                           int32_t source_y, bool fixed16_to_float16) {
+  if (fixed16_to_float16 && (src.depth || src.samples != VK_SAMPLE_COUNT_1_BIT)) {
+    return false;
+  }
   if (!submitter_ || host_rect.empty() || dest.image == VK_NULL_HANDLE ||
       dest.view == VK_NULL_HANDLE || !dest.framebuffer || !dest.layout || !dest.width ||
       !dest.height) {
@@ -514,6 +526,7 @@ bool ResolvePass::DrawInto(RenderTarget& src, const Target& dest, const Rect& ho
   constants.scale = scale;
   constants.sample_mask = sample_mask;
   constants.sample_count = uint32_t(src.samples);
+  constants.fixed16_to_float16 = fixed16_to_float16 ? 1u : 0u;
   constants.source_offset[0] = source_x;
   constants.source_offset[1] = source_y;
   command_buffer->CmdVkPushConstants(pipeline_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0,

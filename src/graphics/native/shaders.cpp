@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <vector>
 
 #include <rex/cvar.h>
@@ -72,12 +73,15 @@ void Shaders::WorkerMain() {
     TranslationJob job;
     {
       std::unique_lock<std::mutex> lock(jobs_mutex_);
-      jobs_cv_.wait(lock, [this]() { return worker_exit_ || !jobs_.empty(); });
+      jobs_cv_.wait(lock, [this]() {
+        return worker_exit_ || !jobs_.empty() || !texture_format_jobs_.empty();
+      });
       if (worker_exit_) {
         return;
       }
-      job = jobs_.front();
-      jobs_.pop_front();
+      auto& queue = jobs_.empty() ? texture_format_jobs_ : jobs_;
+      job = queue.front();
+      queue.pop_front();
       worker_busy_ = true;
     }
     job.state->succeeded = TranslateNow(*translator, *job.translation);
@@ -102,12 +106,16 @@ void Shaders::StopWorker() {
   worker_.join();
   // Not started: their translations stay not made (the shaders go next).
   jobs_.clear();
+  texture_format_jobs_.clear();
   worker_busy_ = false;
 }
 
 void Shaders::AwaitIdle() {
   std::unique_lock<std::mutex> lock(jobs_mutex_);
-  done_cv_.wait(lock, [this]() { return !worker_.joinable() || (jobs_.empty() && !worker_busy_); });
+  done_cv_.wait(lock, [this]() {
+    return !worker_.joinable() ||
+           (jobs_.empty() && texture_format_jobs_.empty() && !worker_busy_);
+  });
 }
 
 void Shaders::TranslateBatch(
@@ -187,6 +195,9 @@ void Shaders::Shutdown() {
     }
   }
   async_translations_.clear();
+  texture_format_variants_.clear();
+  texture_format_budget_[0] = 32;
+  texture_format_budget_[1] = 96;
   // The caller has waited for the GPU: the translations destroy their modules.
   for (auto& shaders : shaders_) {
     shaders.clear();
@@ -354,14 +365,60 @@ vulkan::VulkanShader::VulkanTranslation* Shaders::Translate(vulkan::VulkanShader
                                                            uint64_t modification,
                                                            bool allow_async, uint32_t wait_ms,
                                                            bool* pending_out) {
+  return Translate(static_cast<vulkan::VulkanShader::VulkanTranslation*>(
+                       shader.GetOrCreateTranslation(modification)),
+                   allow_async, wait_ms, pending_out);
+}
+
+VkShaderModule Shaders::GetTextureFormatVariant(
+    vulkan::VulkanShader& shader, uint64_t modification,
+    SpirvShader::TextureFormatSpecialization formats, bool geometry) {
+  if (formats.empty() || !worker_.joinable()) {
+    return VK_NULL_HANDLE;
+  }
+  auto existing = texture_format_variants_.find(&shader);
+  uint32_t& budget = texture_format_budget_[geometry];
+  if (existing == texture_format_variants_.end()) {
+    if (!budget) {
+      return VK_NULL_HANDLE;
+    }
+    existing = texture_format_variants_.try_emplace(&shader).first;
+  }
+  auto& variants = existing->second;
+  auto variant = std::find_if(variants.begin(), variants.end(), [&](const auto& candidate) {
+    return candidate.modification == modification && candidate.formats == formats;
+  });
+  if (variant == variants.end()) {
+    // Keep at most four observed combinations per shader. Wait for a format
+    // to repeat before investing in a geometry variant.
+    if (!budget || variants.size() >= 4) {
+      return VK_NULL_HANDLE;
+    }
+    variants.push_back({modification, formats});
+    variant = std::prev(variants.end());
+  }
+  if (!variant->translation) {
+    if (!budget || ++variant->observations < (geometry ? 8u : 2u)) {
+      return VK_NULL_HANDLE;
+    }
+    --budget;
+    variant->translation = std::make_unique<vulkan::VulkanShader::VulkanTranslation>(
+        shader, modification, formats);
+  }
+  auto* ready = Translate(variant->translation.get(), true, 0, nullptr);
+  return ready ? ready->shader_module() : VK_NULL_HANDLE;
+}
+
+vulkan::VulkanShader::VulkanTranslation* Shaders::Translate(
+    vulkan::VulkanShader::VulkanTranslation* translation, bool allow_async, uint32_t wait_ms,
+    bool* pending_out) {
   if (pending_out) {
     *pending_out = false;
   }
-  auto* translation = static_cast<vulkan::VulkanShader::VulkanTranslation*>(
-      shader.GetOrCreateTranslation(modification));
   if (!translation) {
     return nullptr;
   }
+  Shader& shader = translation->shader();
   // Queued to the background thread (now or before): only read once done.
   auto async_it = async_translations_.find(translation);
   if (async_it == async_translations_.end() && !translation->is_translated() && allow_async &&
@@ -372,7 +429,8 @@ vulkan::VulkanShader::VulkanTranslation* Shaders::Translate(vulkan::VulkanShader
     async_it = async_translations_.emplace(translation, std::make_unique<AsyncTranslation>()).first;
     {
       std::lock_guard<std::mutex> lock(jobs_mutex_);
-      jobs_.push_back(TranslationJob{translation, async_it->second.get()});
+      auto& queue = translation->texture_formats().empty() ? jobs_ : texture_format_jobs_;
+      queue.push_back(TranslationJob{translation, async_it->second.get()});
     }
     jobs_cv_.notify_one();
   }
@@ -401,7 +459,7 @@ vulkan::VulkanShader::VulkanTranslation* Shaders::Translate(vulkan::VulkanShader
     }
     if (!translator_->TranslateAnalyzedShader(*translation)) {
       REXGPU_ERROR("Native renderer: shader {:016X} (modification {:016X}) failed to translate",
-                   shader.ucode_data_hash(), modification);
+                   shader.ucode_data_hash(), translation->modification());
       return nullptr;
     }
   }

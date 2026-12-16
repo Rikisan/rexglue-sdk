@@ -74,9 +74,14 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
 
   // WindowListener
   void OnClosing(rex::ui::UIEvent& e) override;
+  void OnDestroying(rex::ui::UIEvent& e) override;
   void OnLostFocus(rex::ui::UISetupEvent& e) override;
   void OnGotFocus(rex::ui::UISetupEvent& e) override;
 
+  // Stops listening to the window and to SDL's events and closes the pads. A title that quits by
+  // itself destroys the input drivers before the window, and the window without closing it.
+  void DetachFromWindow();
+  static bool EventWatch(void* userdata, SDL_Event* event);
   void HandleEvent(const SDL_Event& event);
   std::unique_lock<std::mutex> DrainAndLock();
   void ProcessEventLocked(const SDL_Event& event);

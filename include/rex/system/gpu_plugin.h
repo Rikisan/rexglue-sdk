@@ -47,6 +47,10 @@ struct GpuCreateInfo {
 //                                                const GpuCreateInfo* info);
 using GpuAbiVersionFn = uint32_t (*)();
 using GpuCreateFn = IGraphicsSystem* (*)(uint32_t abi_version, const GpuCreateInfo* info);
+// Optional, for hosts leaving through a hard process exit. The plugin may
+// wait up to the supplied timeout to save its shader and pipeline caches.
+using GpuFlushCachesFn = void (*)(IGraphicsSystem* graphics, uint32_t timeout_ms);
+inline constexpr const char* kGpuFlushCachesSymbol = "rex_gpu_flush_caches";
 
 // Loads rexgpu-<name> from the executable's directory and constructs its
 // graphics system. Returns nullptr after logging a detailed error (missing
@@ -54,5 +58,8 @@ using GpuCreateFn = IGraphicsSystem* (*)(uint32_t abi_version, const GpuCreateIn
 // handle is retained for process lifetime; plugins are never unloaded.
 std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name,
                                                std::string_view backend = "any");
+// The flush function of the plugin that made `graphics` (a live system), or
+// nullptr. The function itself checks the system is of its plugin's type.
+GpuFlushCachesFn GetGpuPluginFlushCaches(const IGraphicsSystem* graphics);
 
 }  // namespace rex::system

@@ -15,6 +15,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include <rex/graphics/native/edram_tiles.h>
@@ -36,6 +37,15 @@ struct EdramTarget {
   // Component 0: the colour cell, or the depth bits (the stencil byte zero);
   // 1: the stencil byte. Reset to the EDRAM's tile count by the creator.
   UniformTiles uniform;
+  // A rectangle of the host image with a known stencil byte, including
+  // partially covered edge tiles. A resolve can use it even if the image's
+  // unused rows and columns lie outside the rectangle.
+  struct UniformStencil {
+    Rect rect;
+    uint8_t value;
+  };
+  std::optional<UniformStencil> uniform_stencil;
+  std::optional<uint8_t> GetUniformStencil(const Rect& rect) const;
   // Changes to this target's tiles by others (EdramOwnership): one is
   // counted when another target takes tiles it owned or held a copy of, or a
   // write makes its copy of a tile invalid. The fast paths below hold while
@@ -139,7 +149,10 @@ class EdramOwnership {
   // A draw wrote `parts` of `rect` (the target owns those tiles): its uniform
   // tiles there are forgotten, and other targets' copies of those parts are
   // no longer valid.
-  void Written(EdramTarget& target, const Rect& rect, uint32_t parts);
+  // If stencil_keeps_value, the draw's stencil operations preserve the
+  // stencil byte previously known in the host image.
+  void Written(EdramTarget& target, const Rect& rect, uint32_t parts,
+               bool stencil_keeps_value = false);
   // A clear of `parts` of `rect` to `raw` (as EdramOp::raw): the tiles it
   // covers completely become uniform (not for 64bpp surfaces or colour
   // formats without raw clears), the rest forgotten.

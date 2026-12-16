@@ -15,7 +15,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
-#include <thread>
+#include <future>
 #include <vector>
 
 #include <rex/graphics/native/draw_state.h>
@@ -86,26 +86,30 @@ class PipelineStorage {
   // A pipeline a draw has just requested for the first time.
   void StorePipeline(const NativePipelineDescription& description);
 
-  // At the end of a frame: the driver's cache saved (in the background) when
-  // pipelines were created since the last save, at most every 30 s and only
-  // while no pipeline is being created, and the storage files flushed. Titles
-  // usually end by exiting the process, without a shutdown.
+  // Flush shader and pipeline descriptions periodically. While the pipeline
+  // workers are idle, snapshot a bounded driver cache for background writing.
   void OnFrameEnd();
 
  private:
-  void SavePipelineCacheData();
   // Through a temporary file renamed over the old one, so an exit while
   // writing leaves the previous cache.
-  static void WriteCacheFile(const std::filesystem::path& path, const std::vector<uint8_t>& data);
-  void JoinSaver();
+  static bool WriteCacheFile(const std::filesystem::path& path, const std::vector<uint8_t>& data);
+  void FlushDriverCache();
+  void FinishSave();
 
   Shaders* shaders_ = nullptr;
   Pipelines* pipelines_ = nullptr;
   ShaderStorageWriter<NativePipelineStoredDescription> writer_;
   std::filesystem::path pipeline_cache_path_;
   std::chrono::steady_clock::time_point last_save_;
+  std::chrono::steady_clock::time_point last_description_flush_;
   uint32_t saved_pipeline_count_ = 0;
-  std::thread saver_;
+  uint32_t saving_pipeline_count_ = 0;
+  bool logged_large_cache_ = false;
+  // The stored pipelines queued at Load, logged once all are created.
+  uint32_t warmup_count_ = 0;
+  std::chrono::steady_clock::time_point warmup_start_;
+  std::future<bool> saver_;
 };
 
 }  // namespace rex::graphics::native

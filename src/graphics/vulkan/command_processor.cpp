@@ -57,6 +57,7 @@
 #include <rex/memory/utils.h>
 #include <rex/thread/mutex.h>
 #include <rex/ui/flags.h>
+#include <rex/ui/shader_compile_activity.h>
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
 
@@ -2865,6 +2866,8 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
     REXGPU_ERROR("XELOG_GPU PRESENT: NO PRESENTER");
     return;
   }
+  ui::NoteShaderCompileActivity(frame_used_pending_pipeline_ ||
+                                pipeline_cache_->IsCreatingPipelines());
 
   // Hot reload: switching off waits for the queued steps first.
   if (submission_thread_ && REXCVAR_GET(vulkan_present_on_submission_thread)) {

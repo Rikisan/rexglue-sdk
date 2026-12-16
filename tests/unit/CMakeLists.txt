@@ -18,6 +18,9 @@ add_executable(unit_tests
     graphics/gpu_breadcrumbs_test.cpp
     graphics/register_draw_test.cpp
     ui/present_rate_limiter_test.cpp
+    ui/guest_output_liveness_test.cpp
+    ui/shader_compile_filter_test.cpp
+    ui/display_aspect_test.cpp
     ui/deferred_call_test.cpp
     ui/window_dispatch_test.cpp
     ui/dxgi_present_mode_test.cpp
@@ -78,6 +81,7 @@ add_executable(unit_tests
     core/guest_tick_accumulator_test.cpp
     core/event_pulse_test.cpp
     core/logging_file_sink_test.cpp
+    core/memory_protect_test.cpp
     ppc/import_function_test.cpp
     ppc/hook_stub_test.cpp
     ppc/stack_test.cpp
@@ -176,6 +180,7 @@ add_executable(unit_tests
     graphics/native_transfer_filter_test.cpp
     graphics/native_resolve_rect_test.cpp
     graphics/native_resolve_placement_test.cpp
+    graphics/native_resolve_destination_test.cpp
     graphics/native_submission_jobs_test.cpp
     graphics/native_readback_completion_test.cpp
     graphics/shared_memory_ranges_test.cpp

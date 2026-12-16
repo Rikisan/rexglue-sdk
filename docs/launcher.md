@@ -92,7 +92,8 @@ required_files = ["assets/default.xex"] # relative to the game folder; Play need
 
 [common]
 hide = ["max_local_users"]              # common rows this title doesn't use
-# disabled common rows this title supports (the upscaler rows need a scene producer):
+# disabled common rows this title supports (the upscaler rows need a scene producer,
+# display_aspect the title's camera and HUD work):
 enable = ["native_temporal_upscaler", "native_scene_upscale", "native_fsr_sharpness", "native_frame_generation"]
 
 [theme]
@@ -159,7 +160,8 @@ Row kinds:
 `choice` and `select` rows may take their choices from the system instead of `choices`: `source = "displays"`
 (the monitors, numbered as the `monitor` setting counts them: 0 Default, 1 the first) and `source =
 "display_modes"` (the full-screen sizes of the monitor chosen in the `monitor` row, written as `"1920x1080"`). A
-value in the file that the list doesn't have stays as a choice of its own.
+value in the file that the list doesn't have, whether the list is the system's or `choices`, stays as a choice of
+its own.
 
 ## Key bindings
 
@@ -197,6 +199,10 @@ Conditions, on any row:
 Upscaler rows (`native_temporal_upscaler`, `native_scene_upscale`, `native_fsr_sharpness`, and frame generation's
 `native_frame_generation`, status `frame_generation.log`) are in common.toml with `disabled = true`: they need the
 title's scene data (docs/native-scene-contract.md), so a title with a scene producer lists them in `[common] enable`.
+The Display page's Aspect ratio row (`display_aspect`: Original, Match the screen, 21:9, 32:9) is disabled the
+same way: only a title whose camera and HUD follow `rex/ui/display_aspect.h` lists it in `[common] enable`. Match
+the screen draws for the Resolution row's shape (the monitor or window with Default). There is no row for
+`present_letterbox`: the picture keeps its shape, and stretching only distorts it.
 Upscaler is Off / FSR 3 / FSR 4 / XeSS / DLSS, Frame generation Off / FSR 3 / FSR 4 / DLSS (short labels keep
 the rows segmented; the vendors are in the help): FSR 4 is offered where
 the GPU has it, and the game itself falls back to FSR 3 when FSR 4 is unavailable or fails (the status line then says

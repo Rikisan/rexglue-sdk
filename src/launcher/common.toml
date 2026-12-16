@@ -52,6 +52,25 @@ label = "Resolution"
 source = "display_modes"  # the chosen monitor's full-screen sizes
 help = "The window's size, and the video mode the game is told about. The list is the chosen monitor's sizes; Default follows the game."
 
+# Aspect ratio: needs the title's camera and HUD work (rex/ui/display_aspect.h), so disabled
+# here; a title that supports it lists display_aspect in [common] enable. A ratio written by
+# hand ("43:18", "2.39") is shown as a choice of its own. The picture's fit to the window
+# (present_letterbox) has no row: keeping the shape is right with this, stretching only distorts.
+[[row]]
+page = "Display"
+key = "display_aspect"
+kind = "select"
+label = "Aspect ratio"
+choices = [
+  ["original", "Original"],
+  ["auto", "Match the screen"],
+  ["64:27", "21:9"],
+  ["32:9", "32:9"],
+]
+default = "original"
+disabled = true
+help = "How wide the game draws its world. Original is the console's 16:9 picture, with black bars at the sides on a wider screen. Match the screen draws for the Resolution above (Default: the monitor or the window), so an ultrawide monitor shows more at the sides instead of bars. 21:9 and 32:9 draw that shape whatever the screen, with black bars where the screen's shape differs. Needs the game's support: greyed out in games without it."
+
 [[row]]
 page = "Display"
 key = "vsync"

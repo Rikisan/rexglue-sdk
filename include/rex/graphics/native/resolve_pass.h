@@ -72,8 +72,12 @@ class ResolvePass {
     uint32_t height = 0;
   };
   // Draw into another image than a resolve's (the texture cache's, at 1x).
+  // fixed16_to_float16: a single-sampled 16-bit fixed source written as the
+  // guest memory gets it in a float16 destination (the EDRAM's int16 / 1024,
+  // rounded to float16 as the memory write's packHalf2x16), not times `scale`.
   bool DrawInto(RenderTarget& src, const Target& dest, const Rect& host_rect, float scale,
-                uint32_t sample_mask, int32_t source_x = 0, int32_t source_y = 0);
+                uint32_t sample_mask, int32_t source_x = 0, int32_t source_y = 0,
+                bool fixed16_to_float16 = false);
 
  private:
   struct Source {

@@ -246,6 +246,11 @@ RenderTarget* RenderTargets::Get(uint32_t base_tiles, uint32_t format, bool dept
   target->surface.width = pitch;
   target->surface.height = SurfaceHeightPixels(base_tiles, pitch, msaa, is_64bpp, tile_count_);
   target->uniform.Reset(tile_count_);
+  if (depth) {
+    // TransitionTrackedImage clears an undefined depth image to zero.
+    target->uniform_stencil = EdramTarget::UniformStencil{
+        {0, 0, int32_t(target->surface.width), int32_t(target->surface.height)}, 0};
+  }
   target->scale4 = scale4;
   target->host_width = ScaleSize(target->surface.width, target->scale4);
   target->host_height = ScaleSize(target->surface.height, target->scale4);
@@ -538,10 +543,10 @@ void RenderTargets::ClearColor(RenderTarget& target, const Rect& rect, const flo
   ClearColor(target, std::vector<Rect>{rect}, color);
 }
 
-void RenderTargets::ClearDepthStencil(RenderTarget& target, const Rect& rect, float depth,
+bool RenderTargets::ClearDepthStencil(RenderTarget& target, const Rect& rect, float depth,
                                       uint32_t stencil) {
-  ClearDepthStencil(target, std::vector<Rect>{rect}, depth, stencil,
-                    VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+  return ClearDepthStencil(target, std::vector<Rect>{rect}, depth, stencil,
+                           VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
 }
 
 void RenderTargets::ClearColor(RenderTarget& target, const std::vector<Rect>& rects,
@@ -574,11 +579,11 @@ void RenderTargets::ClearColor(RenderTarget& target, const std::vector<Rect>& re
   command_buffer->CmdVkEndRenderPass();
 }
 
-void RenderTargets::ClearDepthStencil(RenderTarget& target, const std::vector<Rect>& rects,
+bool RenderTargets::ClearDepthStencil(RenderTarget& target, const std::vector<Rect>& rects,
                                       float depth, uint32_t stencil, VkImageAspectFlags aspects) {
   aspects &= VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
   if (!target.depth || !aspects) {
-    return;
+    return false;
   }
   std::vector<VkClearRect> clear_rects;
   for (const Rect& rect : rects) {
@@ -588,11 +593,11 @@ void RenderTargets::ClearDepthStencil(RenderTarget& target, const std::vector<Re
     }
   }
   if (clear_rects.empty()) {
-    return;
+    return false;
   }
   CommandRecorder* command_buffer;
   if (!BeginClear(target, command_buffer, clear_rects)) {
-    return;
+    return false;
   }
   VkClearAttachment attachment = {};
   attachment.aspectMask = aspects;
@@ -603,6 +608,7 @@ void RenderTargets::ClearDepthStencil(RenderTarget& target, const std::vector<Re
   command_buffer->CmdVkClearAttachments(1, &attachment, uint32_t(clear_rects.size()),
                                         clear_rects.data());
   command_buffer->CmdVkEndRenderPass();
+  return true;
 }
 
 const char* RenderTargets::ClaimCallerName(ClaimCaller caller) {

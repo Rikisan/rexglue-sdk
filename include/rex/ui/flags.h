@@ -47,6 +47,10 @@ REXCVAR_DECLARE(int32_t, video_mode_height);
 REXCVAR_DECLARE(double, video_mode_refresh_rate);
 REXCVAR_DECLARE(std::string, resolution);
 
+// Aspect ratio for titles that support it, and the overlays' limit (src/ui/display_aspect.cpp)
+REXCVAR_DECLARE(std::string, display_aspect);
+REXCVAR_DECLARE(std::string, ui_overlay_max_aspect);
+
 #if REX_HAS_D3D12
 REXCVAR_DECLARE(bool, d3d12_debug);
 REXCVAR_DECLARE(bool, d3d12_break_on_error);

@@ -60,6 +60,14 @@ REXCVAR_DEFINE_BOOL(native_transfer_same_layout, true, "GPU",
                     "EDRAM's 32-bit cell as it is (8_8_8_8, 2_10_10_10, 16_16_FLOAT, 32_FLOAT) "
                     "are a plain image copy instead of a draw (COGBox same-layout transfers)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_transfer_specialize_1x, true, "GPU",
+                    "Specialize EDRAM transfers involving depth between 32-bit single-sample "
+                    "surfaces at 1x for their formats and use integer tile addressing.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_transfer_specialize_2x, true, "GPU",
+                    "Specialize EDRAM transfers involving depth between 32-bit single-sample "
+                    "surfaces at 2x for their formats and use integer tile addressing.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::native {
 
@@ -119,6 +127,11 @@ layout(push_constant) uniform Constants {
   uint msaa;
   uint tile_count;
 } c;
+
+// Low nibble: source format. Next nibble: destination format. Bit 8: 2x.
+layout(constant_id = 0) const uint transfer_variant = 0xFFFFFFFFu;
+#define SRC_FORMAT (transfer_variant == 0xFFFFFFFFu ? c.src_format : transfer_variant & 15u)
+#define DST_FORMAT (transfer_variant == 0xFFFFFFFFu ? c.dst_format : (transfer_variant >> 4u) & 15u)
 
 #if SRC_MS
 #define SRC_TEXTURE texture2DMS
@@ -269,6 +282,30 @@ void SourceTexel(uint dst_sample, out ivec2 src_pixel, out uint src_sample) {
   src_sample = HostSample(dst_sample, c.msaa & 3u);
   return;
 #endif
+  if (transfer_variant != 0xFFFFFFFFu) {
+    // Both surfaces have the same integer scale, so the subpixel within the
+    // guest pixel stays at the same host offset after the tile is moved.
+    const uint scale_shift = (transfer_variant >> 8u) & 1u;
+    const uint tile_width = 80u << scale_shift;
+    const uint half_width = 40u << scale_shift;
+    const uint tile_height_shift = 4u + scale_shift;
+    const uint tile_height_mask = (1u << tile_height_shift) - 1u;
+    uvec2 pixel = uvec2(gl_FragCoord.xy);
+    uint column = pixel.x / tile_width;
+    uint row = pixel.y >> tile_height_shift;
+    uint relative =
+        (c.dst_base + column + row * c.dst_pitch_tiles + c.tile_count - c.src_base) % c.tile_count;
+    uint source_row = relative / c.src_pitch_tiles;
+    uint source_column = relative - source_row * c.src_pitch_tiles;
+    uint x = pixel.x - column * tile_width;
+#if SRC_DEPTH != DST_DEPTH
+    x = x < half_width ? x + half_width : x - half_width;
+#endif
+    src_pixel = ivec2(source_column * tile_width + x,
+                      (source_row << tile_height_shift) + (pixel.y & tile_height_mask));
+    src_sample = 0u;
+    return;
+  }
   uint dst_scale4 = c.scales & 0xFFu;
   uint src_scale4 = c.scales >> 8;
   uint dst_msaa = c.msaa & 3u;
@@ -316,7 +353,7 @@ void main() {
 #if SRC_DEPTH
     uint raw = FETCH(src_stencil, src_pixel, src_sample).r & 0xFFu;
 #else
-    uint raw = PackColor(FETCH(src_color, src_pixel, src_sample), c.src_format);
+    uint raw = PackColor(FETCH(src_color, src_pixel, src_sample), SRC_FORMAT);
 #endif
     if ((raw & c.stencil_bit) != 0u) {
       mask |= int(1u << HostSample(dst_sample, dst_msaa));
@@ -348,7 +385,7 @@ void main() {
   // Float24 depth is held at half its value on the host (the draws'
   // viewport, GetHostViewportInfo full_float24_in_0_to_1).
   float depth = FETCH(src_depth, src_pixel, src_sample).r;
-  uint depth24 = c.src_format == 1u ? Encode20e4(depth * 2.0)
+  uint depth24 = SRC_FORMAT == 1u ? Encode20e4(depth * 2.0)
                                     : uint(round(clamp(depth, 0.0, 1.0) * 16777215.0));
   uint raw = (depth24 << 8) | (FETCH(src_stencil, src_pixel, src_sample).r & 0xFFu);
 #else
@@ -359,7 +396,7 @@ void main() {
     return;
   }
 #endif
-  uint raw = PackColor(color, c.src_format);
+  uint raw = PackColor(color, SRC_FORMAT);
 #endif
 
 #if DST_DEPTH
@@ -375,17 +412,17 @@ void main() {
   // draws write it at float32 (not 20e4 or unorm24) precision, and later
   // draws testing against it (equal, prepasses) must see what they wrote,
   // as xenos keeps the host depth across such transfers.
-  if (c.src_format == c.dst_format) {
+  if (SRC_FORMAT == DST_FORMAT) {
     gl_FragDepth = depth;
     return;
   }
 #endif
   // 20e4 reaches 2: held at half its value on the host.
   float dst_depth =
-      c.dst_format == 1u ? Decode20e4(raw >> 8) * 0.5 : float(raw >> 8) / 16777215.0;
+      DST_FORMAT == 1u ? Decode20e4(raw >> 8) * 0.5 : float(raw >> 8) / 16777215.0;
   gl_FragDepth = clamp(dst_depth, 0.0, 1.0);
 #else
-  out_color = UnpackColor(raw, c.dst_format);
+  out_color = UnpackColor(raw, DST_FORMAT);
 #endif
 }
 #endif  // STENCIL_SAMPLE_MASK
@@ -954,7 +991,8 @@ const EdramTransfers::Source* EdramTransfers::GetSource(RenderTarget& src) {
 
 VkPipeline EdramTransfers::GetPipeline(const RenderTarget& src, const RenderTarget& dst,
                                        PassKind kind, bool sample_shading,
-                                       bool stencil_sample_mask, bool same_layout) {
+                                       bool stencil_sample_mask, bool same_layout,
+                                       bool specialize) {
   const bool stencil_pass = kind == PassKind::kStencilBit;
   const bool stencil_export = kind == PassKind::kDepthStencilExport ||
                               kind == PassKind::kStencilExport;
@@ -970,10 +1008,26 @@ VkPipeline EdramTransfers::GetPipeline(const RenderTarget& src, const RenderTarg
                      (uint32_t(dst.depth) << 2) |
                      (uint32_t(src.samples != VK_SAMPLE_COUNT_1_BIT) << 1) |
                      uint32_t(dst.samples != VK_SAMPLE_COUNT_1_BIT);
+  const bool scale_2x = src.scale4 == 2 * kScale4Min && src.scale4 == dst.scale4;
+  const bool integer_tile_variant =
+      specialize && (src.depth || dst.depth) && !src.surface.is_64bpp && !dst.surface.is_64bpp &&
+      src.msaa == xenos::MsaaSamples::k1X && dst.msaa == xenos::MsaaSamples::k1X &&
+      src.samples == VK_SAMPLE_COUNT_1_BIT &&
+      dst.samples == VK_SAMPLE_COUNT_1_BIT && src.format < 16 && dst.format < 16 &&
+      ((src.scale4 == kScale4Min && dst.scale4 == kScale4Min &&
+        REXCVAR_GET(native_transfer_specialize_1x)) ||
+       (scale_2x && REXCVAR_GET(native_transfer_specialize_2x)));
+  const uint32_t transfer_variant = src.format | (dst.format << 4) | (uint32_t(scale_2x) << 8);
   uint64_t key = uint64_t(uint32_t(dst.vk_format)) | (uint64_t(variant) << 32) |
                  (uint64_t(kind) << 40) | (uint64_t(dst.samples) << 42);
+  if (integer_tile_variant) {
+    key |= uint64_t(1 + transfer_variant) << 49;
+  }
   auto it = pipelines_.find(key);
   if (it != pipelines_.end()) {
+    if (integer_tile_variant && it->second == VK_NULL_HANDLE) {
+      return GetPipeline(src, dst, kind, sample_shading, stencil_sample_mask, same_layout, false);
+    }
     return it->second;
   }
   VkRenderPass render_pass =
@@ -994,6 +1048,12 @@ VkPipeline EdramTransfers::GetPipeline(const RenderTarget& src, const RenderTarg
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = pixel_shader;
     stages[1].pName = "main";
+    const VkSpecializationMapEntry transfer_entry = {0, 0, sizeof(transfer_variant)};
+    const VkSpecializationInfo transfer_spec = {1, &transfer_entry, sizeof(transfer_variant),
+                                                &transfer_variant};
+    if (integer_tile_variant) {
+      stages[1].pSpecializationInfo = &transfer_spec;
+    }
     VkPipelineVertexInputStateCreateInfo vertex_input = {};
     vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
     VkPipelineInputAssemblyStateCreateInfo input_assembly = {};
@@ -1084,10 +1144,13 @@ VkPipeline EdramTransfers::GetPipeline(const RenderTarget& src, const RenderTarg
       pipeline = VK_NULL_HANDLE;
     }
   }
+  pipelines_.emplace(key, pipeline);
   if (pipeline == VK_NULL_HANDLE) {
+    if (integer_tile_variant) {
+      return GetPipeline(src, dst, kind, sample_shading, stencil_sample_mask, same_layout, false);
+    }
     LogOnce(kLogPipeline, "failed to create an EDRAM transfer pipeline");
   }
-  pipelines_.emplace(key, pipeline);
   return pipeline;
 }
 

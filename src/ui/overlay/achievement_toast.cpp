@@ -13,6 +13,7 @@
 
 #include <algorithm>
 
+#include <rex/ui/display_aspect.h>
 #include <rex/ui/immediate_drawer.h>
 
 namespace rex::ui {
@@ -20,14 +21,20 @@ namespace rex::ui {
 AchievementToastDialog::AchievementToastDialog(ImGuiDrawer* drawer,
                                                ImmediateDrawer* immediate_drawer,
                                                rex::Runtime* runtime)
-    : AchievementNotificationDialog(drawer), icon_cache_(immediate_drawer, runtime) {}
+    : AchievementNotificationDialog(drawer), icon_cache_(immediate_drawer, runtime) {
+  // AddDialog ran in the base constructor, when IsActive was still the base's.
+  drawer->RequestActivityUpdate();
+}
 
 AchievementToastDialog::~AchievementToastDialog() {}
 
 void AchievementToastDialog::Push(const rex::system::AchievementEvent& event) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  queue_.push_back({event, std::chrono::steady_clock::now()});
-  showing_.store(true, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    queue_.push_back({event, std::chrono::steady_clock::now()});
+    showing_.store(true, std::memory_order_relaxed);
+  }
+  imgui_drawer()->RequestActivityUpdate();
 }
 
 void AchievementToastDialog::OnDraw(ImGuiIO& io) {
@@ -64,8 +71,12 @@ void AchievementToastDialog::OnDraw(ImGuiIO& io) {
 
   const float pad = 16.0f;
   const float w = 320.0f;
-  ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - w - pad, io.DisplaySize.y - 80.0f - pad),
-                          ImGuiCond_Always);
+  // The corner of the centred 16:9 part of a wider screen (ui_overlay_max_aspect), not the edge.
+  const display_aspect::Region region =
+      display_aspect::OverlayRegion(io.DisplaySize.x, io.DisplaySize.y);
+  ImGui::SetNextWindowPos(
+      ImVec2(region.x + region.width - w - pad, region.y + region.height - 80.0f - pad),
+      ImGuiCond_Always);
   ImGui::SetNextWindowSize(ImVec2(w, 70.0f), ImGuiCond_Always);
   const ToastStyle& s = imgui_drawer()->style().toast;
   ImGui::SetNextWindowBgAlpha(s.background_alpha * alpha);

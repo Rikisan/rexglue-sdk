@@ -86,7 +86,7 @@ class EdramTransfers {
   // once per pixel, its samples by the sample mask (no sample shading).
   VkPipeline GetPipeline(const RenderTarget& src, const RenderTarget& dst, PassKind kind,
                          bool sample_shading, bool stencil_sample_mask = false,
-                         bool same_layout = false);
+                         bool same_layout = false, bool specialize = true);
   void LogOnce(uint32_t reason_bit, const char* message);
 
   // Stencil bit masks: 8 words a slot (one a bit, nonzero where the bit is set

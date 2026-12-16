@@ -29,6 +29,8 @@
 #include <rex/string/buffer.h>
 
 REXCVAR_DECLARE(bool, spirv_forward_control_flow);
+REXCVAR_DECLARE(bool, spirv_fast_zero_products);
+REXCVAR_DECLARE(bool, spirv_signed_zero_inf_nan_preserve);
 
 using namespace rex::graphics;
 
@@ -71,18 +73,31 @@ std::vector<uint32_t> Program(std::vector<Cf> cf, const std::vector<uint32_t>& i
 }
 
 // Translates a pixel shader; empty if the translation is not valid.
-std::vector<uint8_t> TranslatePixelShader(const std::vector<uint32_t>& ucode) {
+std::vector<uint8_t> TranslatePixelShader(
+    const std::vector<uint32_t>& ucode, bool image_view_format_swizzle = true,
+    SpirvShader::TextureFormatSpecialization texture_formats = {},
+    uint32_t* lod_zero_candidate_mask = nullptr, uint32_t* texture_size_mask = nullptr) {
   SpirvShader shader(xenos::ShaderType::kPixel, 0, ucode.data(), ucode.size(),
                      std::endian::native);
   rex::string::StringBuffer ucode_disasm_buffer;
   shader.AnalyzeUcode(ucode_disasm_buffer);
-  SpirvShaderTranslator translator(SpirvShaderTranslator::Features(true), false, false, false);
-  Shader::Translation* translation = shader.GetOrCreateTranslation(
-      translator.GetDefaultPixelShaderModification(shader.GetDynamicAddressableRegisterCount(0)));
-  if (!translator.TranslateAnalyzedShader(*translation) || !translation->is_valid()) {
+  SpirvShaderTranslator::Features features(true);
+  features.image_view_format_swizzle = image_view_format_swizzle;
+  SpirvShaderTranslator translator(features, false, false, false);
+  SpirvShader::SpirvTranslation translation(
+      shader,
+      translator.GetDefaultPixelShaderModification(shader.GetDynamicAddressableRegisterCount(0)),
+      texture_formats);
+  if (!translator.TranslateAnalyzedShader(translation) || !translation.is_valid()) {
     return {};
   }
-  return translation->translated_binary();
+  if (lod_zero_candidate_mask) {
+    *lod_zero_candidate_mask = shader.GetLodZeroCandidateMaskAfterTranslation();
+  }
+  if (texture_size_mask) {
+    *texture_size_mask = shader.GetTextureSizeMaskAfterTranslation();
+  }
+  return translation.translated_binary();
 }
 
 // Counts the SPIR-V instructions with the opcode.
@@ -150,18 +165,21 @@ namespace {
 
 // tfetch3D r1, r0.xyz, tf0 with the given volume filters, computed LOD and
 // fetch constant 2D filters, in one exece.
-std::vector<uint32_t> StackedFetchProgram(xenos::TextureFilter vol_filter) {
+std::vector<uint32_t> StackedFetchProgram(xenos::TextureFilter vol_filter,
+                                           uint32_t fetch_constant = 0,
+                                           xenos::FetchOpDimension dimension =
+                                               xenos::FetchOpDimension::k3DOrStacked) {
   constexpr uint32_t kFetchConst = uint32_t(xenos::TextureFilter::kUseFetchConst);
   uint32_t fetch[3];
-  // Opcode, source r0, destination r1, fetch constant 0, source swizzle xyz.
-  fetch[0] = uint32_t(ucode::FetchOpcode::kTextureFetch) | (1 << 12) | (0b10'01'00u << 26);
+  // Opcode, source r0, destination r1, fetch constant, source swizzle xyz.
+  fetch[0] = uint32_t(ucode::FetchOpcode::kTextureFetch) | (1 << 12) |
+             (fetch_constant << 20) | (0b10'01'00u << 26);
   // Destination swizzle xyzw, filters from the fetch constant, the volume
   // filters, computed LOD.
   fetch[1] = (0 | (1 << 3) | (2 << 6) | (3 << 9)) | (kFetchConst << 12) | (kFetchConst << 14) |
              (kFetchConst << 16) | (uint32_t(vol_filter) << 24) | (uint32_t(vol_filter) << 26) |
              (1u << 28);
-  // 3D or stacked.
-  fetch[2] = uint32_t(xenos::FetchOpDimension::k3DOrStacked) << 14;
+  fetch[2] = uint32_t(dimension) << 14;
   // One control flow pair, so the fetch is at slot 1 (sequence 0b01: fetch).
   return Program({Exec(1, 1, 0b01, true)}, {fetch[0], fetch[1], fetch[2]});
 }
@@ -177,6 +195,152 @@ TEST_CASE("Stacked texture fetches with layer filtering translate", "[graphics][
         xenos::TextureFilter::kUseFetchConst}) {
     CHECK_FALSE(TranslatePixelShader(StackedFetchProgram(vol_filter)).empty());
   }
+}
+
+TEST_CASE("Texture format specialization applies only to the exact fetch slot and common bits",
+          "[graphics][shader][spirv]") {
+  constexpr uint32_t kOpLoad = 61;
+  using Formats = SpirvShader::TextureFormatSpecialization;
+  auto program = StackedFetchProgram(xenos::TextureFilter::kPoint, 31);
+  const auto generic = TranslatePixelShader(program);
+  REQUIRE_FALSE(generic.empty());
+  Formats other_slot;
+  other_slot.Set(0, Formats::kNormalized | Formats::kPoint);
+  CHECK(TranslatePixelShader(program, true, other_slot) == generic);
+  Formats integer;
+  integer.Set(31, Formats::kNormalized | Formats::kPoint | 8);
+  CHECK(TranslatePixelShader(program, true, integer) == generic);
+  for (uint32_t bits : {0u, Formats::kNormalized, Formats::kPoint,
+                        Formats::kNormalized | Formats::kPoint}) {
+    Formats matching;
+    matching.Set(31, bits);
+    auto specialized = TranslatePixelShader(program, true, matching);
+    REQUIRE_FALSE(specialized.empty());
+    CHECK(CountSpirvOps(specialized, kOpLoad) < CountSpirvOps(generic, kOpLoad));
+  }
+}
+
+TEST_CASE("Explicit LOD zero replaces gradient samples only for the selected 2D fetch",
+          "[graphics][shader][spirv]") {
+  constexpr uint32_t kOpImageSampleExplicitLod = 88;
+  constexpr uint32_t kGrad = 4;
+  constexpr uint32_t kLod = 2;
+  auto count_image_operands = [](const std::vector<uint8_t>& binary, uint32_t operands) {
+    std::vector<uint32_t> words(binary.size() / sizeof(uint32_t));
+    std::memcpy(words.data(), binary.data(), binary.size());
+    size_t matches = 0;
+    for (size_t i = 5; i < words.size(); i += words[i] >> 16) {
+      if ((words[i] & 0xFFFF) == kOpImageSampleExplicitLod && (words[i] >> 16) >= 7 &&
+          words[i + 5] == operands) {
+        ++matches;
+      }
+    }
+    return matches;
+  };
+  const auto program = StackedFetchProgram(xenos::TextureFilter::kPoint, 31,
+                                            xenos::FetchOpDimension::k2D);
+  SpirvShader::TextureFormatSpecialization formats;
+  uint32_t candidates = 0;
+  const auto baseline = TranslatePixelShader(program, true, {}, &candidates);
+  REQUIRE_FALSE(baseline.empty());
+  CHECK(candidates == UINT32_C(1) << 31);
+  const auto grad_count = count_image_operands(baseline, kGrad);
+  REQUIRE(grad_count != 0);
+  formats.lod_zero = 1u;
+  CHECK(TranslatePixelShader(program, true, formats) == baseline);
+  formats.lod_zero = UINT32_C(1) << 31;
+  const auto specialized = TranslatePixelShader(program, true, formats, &candidates);
+  REQUIRE_FALSE(specialized.empty());
+  CHECK(candidates == UINT32_C(1) << 31);
+  CHECK(specialized.size() < baseline.size());
+  CHECK(count_image_operands(specialized, kGrad) == 0);
+  CHECK(count_image_operands(specialized, kLod) == grad_count);
+  const auto stacked = StackedFetchProgram(xenos::TextureFilter::kPoint, 31);
+  CHECK(TranslatePixelShader(stacked, true, formats, &candidates) == TranslatePixelShader(stacked));
+  CHECK(candidates == 0);
+}
+
+TEST_CASE("Known texture size replaces the exact fetch word", "[graphics][shader][spirv]") {
+  constexpr uint32_t kOpLoad = 61;
+  const auto program = StackedFetchProgram(xenos::TextureFilter::kPoint, 31);
+  const uint32_t slot = UINT32_C(1) << 31;
+  uint32_t candidates = 0;
+  const auto baseline = TranslatePixelShader(program, true, {}, nullptr, &candidates);
+  REQUIRE_FALSE(baseline.empty());
+  CHECK(candidates == slot);
+
+  SpirvShader::TextureFormatSpecialization formats;
+  formats.size_slots = 1;
+  formats.size_words[0] = 128 - 1;
+  CHECK(TranslatePixelShader(program, true, formats) == baseline);
+
+  formats.size_slots |= slot;
+  formats.size_words[1] = (256 - 1) | ((128 - 1) << 13);
+  const auto specialized = TranslatePixelShader(program, true, formats, nullptr, &candidates);
+  REQUIRE_FALSE(specialized.empty());
+  CHECK(candidates == slot);
+  CHECK(CountSpirvOps(specialized, kOpLoad) < CountSpirvOps(baseline, kOpLoad));
+  formats.size_words[0] = 0;
+  CHECK(TranslatePixelShader(program, true, formats) == specialized);
+}
+
+TEST_CASE("Known texture signedness is limited to the exact fetch slot",
+          "[graphics][shader][spirv]") {
+  using Formats = SpirvShader::TextureFormatSpecialization;
+  const auto program = StackedFetchProgram(xenos::TextureFilter::kPoint, 31);
+  const auto baseline = TranslatePixelShader(program);
+  REQUIRE_FALSE(baseline.empty());
+  Formats other;
+  other.SetSigns(30, Formats::kAllSigned);
+  CHECK(TranslatePixelShader(program, true, other) == baseline);
+  Formats mixed;
+  mixed.SetSigns(31, 0x11);
+  CHECK(TranslatePixelShader(program, true, mixed) == baseline);
+  Formats unsigned_format;
+  unsigned_format.SetSigns(31, 0);
+  Formats signed_format;
+  signed_format.SetSigns(31, Formats::kAllSigned);
+  const auto unsigned_shader = TranslatePixelShader(program, true, unsigned_format);
+  const auto signed_shader = TranslatePixelShader(program, true, signed_format);
+  REQUIRE_FALSE(unsigned_shader.empty());
+  REQUIRE_FALSE(signed_shader.empty());
+  CHECK(CountSpirvOps(unsigned_shader, 61) + 1 == CountSpirvOps(baseline, 61));
+  CHECK(CountSpirvOps(signed_shader, 61) + 1 == CountSpirvOps(baseline, 61));
+  CHECK(unsigned_shader != signed_shader);
+}
+
+TEST_CASE("Known layer and LOD parameters use only texture fetch fields read by the shader",
+          "[graphics][shader][spirv]") {
+  constexpr uint32_t kOpLoad = 61;
+  const auto program = StackedFetchProgram(xenos::TextureFilter::kPoint, 31);
+  const auto baseline = TranslatePixelShader(program);
+  REQUIRE_FALSE(baseline.empty());
+
+  xenos::xe_gpu_texture_fetch_t fetch{};
+  fetch.dimension = xenos::DataDimension::k2DOrStacked;
+  fetch.lod_bias = -16;
+  fetch.exp_adjust = 1;
+  SpirvShader::TextureFormatSpecialization formats;
+  formats.AddFetchParameters(0, fetch);
+  CHECK(TranslatePixelShader(program, true, formats) == baseline);
+  formats.AddFetchParameters(31, fetch);
+  const auto specialized = TranslatePixelShader(program, true, formats);
+  REQUIRE_FALSE(specialized.empty());
+  CHECK(CountSpirvOps(specialized, kOpLoad) < CountSpirvOps(baseline, kOpLoad));
+
+  SpirvShader::TextureFormatSpecialization relocated;
+  relocated.AddFetchParameters(0, fetch);
+  fetch.base_address = 17;
+  fetch.mip_address = 33;
+  fetch.swizzle = 4;
+  relocated.AddFetchParameters(31, fetch);
+  CHECK(relocated == formats);
+
+  SpirvShader::TextureFormatSpecialization changed_bias;
+  changed_bias.AddFetchParameters(0, fetch);
+  fetch.lod_bias = 4;
+  changed_bias.AddFetchParameters(31, fetch);
+  CHECK(TranslatePixelShader(program, true, changed_bias) != specialized);
 }
 
 namespace {
@@ -219,6 +383,68 @@ bool PhiParentsAreLabels(const std::vector<uint8_t>& binary) {
     }
   }
   return true;
+}
+
+bool HasUnsignedSignGuard(const std::vector<uint8_t>& binary, uint32_t mask) {
+  uint32_t mask_id = 0;
+  std::set<uint32_t> zero_ids;
+  uint32_t masked_id = 0;
+  uint32_t condition_id = 0;
+  uint32_t current_label = 0;
+  uint32_t fallback_label = 0;
+  uint32_t merge_label = 0;
+  bool fallback_has_switch = false;
+  const size_t word_count = binary.size() / sizeof(uint32_t);
+  const auto word = [&](size_t index) {
+    uint32_t value;
+    std::memcpy(&value, binary.data() + index * sizeof(value), sizeof(value));
+    return value;
+  };
+  for (size_t index = 5; index < word_count;) {
+    const uint32_t size = word(index) >> 16;
+    const uint32_t opcode = word(index) & 0xFFFF;
+    if (!size || index + size > word_count) {
+      return false;
+    }
+    if (opcode == spv::OpConstant && size == 4) {
+      if (word(index + 3) == mask) {
+        mask_id = word(index + 2);
+      } else if (word(index + 3) == 0) {
+        zero_ids.insert(word(index + 2));
+      }
+    } else if (opcode == spv::OpBitwiseAnd && size == 5 && mask_id && word(index + 4) == mask_id) {
+      masked_id = word(index + 2);
+    } else if (opcode == spv::OpINotEqual && size == 5 && masked_id &&
+               word(index + 3) == masked_id && zero_ids.contains(word(index + 4))) {
+      condition_id = word(index + 2);
+    } else if (opcode == spv::OpBranchConditional && size >= 4 && condition_id &&
+               word(index + 1) == condition_id) {
+      fallback_label = word(index + 2);
+      merge_label = word(index + 3);
+    } else if (opcode == spv::OpLabel) {
+      current_label = word(index + 1);
+    } else if (opcode == spv::OpSwitch && fallback_label && current_label == fallback_label) {
+      fallback_has_switch = true;
+    } else if (opcode == spv::OpPhi && merge_label && current_label == merge_label) {
+      return fallback_has_switch;
+    }
+    index += size;
+  }
+  return false;
+}
+
+TEST_CASE("Texture fetch guards sign decoding with its own packed sign byte",
+          "[graphics][shader][spirv]") {
+  constexpr uint32_t kSlot = 2;
+  for (bool view_swizzle : {false, true}) {
+    CAPTURE(view_swizzle);
+    const auto binary =
+        TranslatePixelShader(StackedFetchProgram(xenos::TextureFilter::kPoint, kSlot), view_swizzle);
+    REQUIRE_FALSE(binary.empty());
+    CHECK(HasUnsignedSignGuard(binary, UINT32_C(0xFF) << (8 * kSlot)));
+    CHECK(CountSpirvOps(binary, kOpSwitch) >= 4);
+    CHECK(PhiParentsAreLabels(binary));
+  }
 }
 
 // Counts OpExtInst of the GLSL.std.450 instruction (any set: the translator
@@ -276,6 +502,67 @@ TEST_CASE("max4, cube and muls_prev2 translate", "[graphics][shader][spirv]") {
     REQUIRE_FALSE(cube.empty());
     CHECK(PhiParentsAreLabels(cube));
   }
+}
+
+// spirv_fast_zero_products: a multiplication of different registers compares
+// its product (+-0 or NaN become +0) instead of min(|a|, |b|) with zero.
+TEST_CASE("Fast zero products check the product, not the operands", "[graphics][shader][spirv]") {
+  constexpr uint32_t kGlslStd450NMin = 79;
+  constexpr uint32_t kOpFOrdNotEqual = 182;
+  // mul r1, r0, r1 (the second operand register is 1).
+  std::vector<uint32_t> alu =
+      Alu(ucode::AluVectorOpcode::kMul, 0b1111, ucode::AluScalarOpcode::kRetainPrev);
+  alu[2] |= 1u << 8;
+  REXCVAR_SET(spirv_fast_zero_products, false);
+  std::vector<uint8_t> exact = TranslatePixelShader(AluProgram(alu));
+  REXCVAR_SET(spirv_fast_zero_products, true);
+  std::vector<uint8_t> fast = TranslatePixelShader(AluProgram(alu));
+  REXCVAR_SET(spirv_fast_zero_products, false);
+  REQUIRE_FALSE(exact.empty());
+  REQUIRE_FALSE(fast.empty());
+  CHECK(CountGlslExtInst(exact, kGlslStd450NMin) > 0);
+  CHECK(CountGlslExtInst(fast, kGlslStd450NMin) == 0);
+  CHECK(CountSpirvOps(fast, kOpFOrdNotEqual) > CountSpirvOps(exact, kOpFOrdNotEqual));
+}
+
+// spirv_fast_zero_products left alone: on for Intel GPUs only; true from
+// anywhere, or false set by a config or at runtime, is kept on every GPU.
+TEST_CASE("Fast zero products default on Intel only while not set", "[graphics][shader][spirv]") {
+  SpirvShaderTranslator::Features other(true);
+  SpirvShaderTranslator::Features intel(true);
+  intel.fast_zero_products_by_default = true;
+  rex::cvar::ResetToDefault("spirv_fast_zero_products");
+  CHECK_FALSE(SpirvShaderTranslator::FastZeroProducts(other));
+  CHECK(SpirvShaderTranslator::FastZeroProducts(intel));
+  REXCVAR_SET(spirv_fast_zero_products, true);
+  CHECK(SpirvShaderTranslator::FastZeroProducts(other));
+  CHECK(SpirvShaderTranslator::FastZeroProducts(intel));
+  REQUIRE(rex::cvar::SetFlagByName("spirv_fast_zero_products", "false"));
+  CHECK_FALSE(SpirvShaderTranslator::FastZeroProducts(other));
+  CHECK_FALSE(SpirvShaderTranslator::FastZeroProducts(intel));
+  rex::cvar::ResetToDefault("spirv_fast_zero_products");
+  // The device's own features: only an Intel vendor id sets the default.
+  CHECK_FALSE(SpirvShaderTranslator::Features(true).fast_zero_products_by_default);
+}
+
+// spirv_signed_zero_inf_nan_preserve false (experimental): only that
+// capability and execution mode go, the other float controls stay.
+TEST_CASE("Signed zero, Inf and NaN preservation can be left out alone",
+          "[graphics][shader][spirv]") {
+  constexpr uint32_t kOpExecutionMode = 16;
+  constexpr uint32_t kOpCapability = 17;
+  const std::vector<uint32_t> alu =
+      Alu(ucode::AluVectorOpcode::kMul, 0b1111, ucode::AluScalarOpcode::kRetainPrev);
+  REXCVAR_SET(spirv_signed_zero_inf_nan_preserve, true);
+  std::vector<uint8_t> preserved = TranslatePixelShader(AluProgram(alu));
+  REXCVAR_SET(spirv_signed_zero_inf_nan_preserve, false);
+  std::vector<uint8_t> left_out = TranslatePixelShader(AluProgram(alu));
+  REXCVAR_SET(spirv_signed_zero_inf_nan_preserve, true);
+  REQUIRE_FALSE(preserved.empty());
+  REQUIRE_FALSE(left_out.empty());
+  CHECK(CountSpirvOps(preserved, kOpCapability) == CountSpirvOps(left_out, kOpCapability) + 1);
+  CHECK(CountSpirvOps(preserved, kOpExecutionMode) ==
+        CountSpirvOps(left_out, kOpExecutionMode) + 1);
 }
 
 // edge 97f2e93ae: a conditional jump after an exece is in a block control

@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <bit>
 #include <climits>
 #include <cmath>
 #include <memory>
@@ -20,6 +21,7 @@
 
 #include <rex/assert.h>
 #include <rex/graphics/flags.h>
+#include <rex/graphics/pipeline/shader/spirv.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/math.h>
 
@@ -688,8 +690,32 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
 
     uint32_t fetch_constant_index = instr.operands[1].storage_index;
     uint32_t fetch_constant_word_0_index = 6 * fetch_constant_index;
+    const uint32_t fetch_mask = UINT32_C(1) << fetch_constant_index;
+    const auto& texture_formats =
+        static_cast<const SpirvShader::SpirvTranslation&>(current_translation()).texture_formats();
+    const auto* fetch_parameters = (texture_formats.fetch_parameter_slots & fetch_mask)
+                                       ? &texture_formats.GetFetchParameters(fetch_mask)
+                                       : nullptr;
     // Loads a word of the fetch constant (uses id_vector_temp_).
     auto load_fetch_constant_word = [&](uint32_t word) -> spv::Id {
+      if (fetch_parameters) {
+        switch (word) {
+          case 0:
+            return builder_->makeUintConstant(fetch_parameters->clamp);
+          case 3:
+            return builder_->makeUintConstant(fetch_parameters->exponent);
+          case 4:
+            return builder_->makeUintConstant(fetch_parameters->lod);
+          case 5:
+            return builder_->makeUintConstant(fetch_parameters->dimension);
+        }
+      }
+      if (word == 2) {
+        texture_size_mask_ |= fetch_mask;
+        if (texture_formats.size_slots & fetch_mask) {
+          return builder_->makeUintConstant(texture_formats.SizeWord(fetch_mask));
+        }
+      }
       id_vector_temp_.clear();
       id_vector_temp_.push_back(const_int_0_);
       id_vector_temp_.push_back(
@@ -982,16 +1008,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
     if (data_is_3d_needed) {
       // Get the data dimensionality from the bits 9:10 of the fetch constant
       // word 5.
-      id_vector_temp_.clear();
-      id_vector_temp_.push_back(const_int_0_);
-      id_vector_temp_.push_back(
-          builder_->makeIntConstant(int((fetch_constant_word_0_index + 5) >> 2)));
-      id_vector_temp_.push_back(
-          builder_->makeIntConstant(int((fetch_constant_word_0_index + 5) & 3)));
-      spv::Id fetch_constant_word_5 = builder_->createLoad(
-          builder_->createAccessChain(spv::StorageClassUniform, uniform_fetch_constants_,
-                                      id_vector_temp_),
-          spv::NoPrecision);
+      spv::Id fetch_constant_word_5 = load_fetch_constant_word(5);
       spv::Id data_dimension =
           builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_, fetch_constant_word_5,
                                 builder_->makeUintConstant(9), builder_->makeUintConstant(2));
@@ -1005,16 +1022,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
     spv::Id size_1d_width_minus_1_uint = spv::NoResult;
     if (size_needed_components) {
       // Get the size from the fetch constant word 2.
-      id_vector_temp_.clear();
-      id_vector_temp_.push_back(const_int_0_);
-      id_vector_temp_.push_back(
-          builder_->makeIntConstant(int((fetch_constant_word_0_index + 2) >> 2)));
-      id_vector_temp_.push_back(
-          builder_->makeIntConstant(int((fetch_constant_word_0_index + 2) & 3)));
-      spv::Id fetch_constant_word_2 = builder_->createLoad(
-          builder_->createAccessChain(spv::StorageClassUniform, uniform_fetch_constants_,
-                                      id_vector_temp_),
-          spv::NoPrecision);
+      spv::Id fetch_constant_word_2 = load_fetch_constant_word(2);
       switch (coordinate_dimension) {
         case xenos::FetchOpDimension::k1D: {
           if (size_needed_components & 0b1) {
@@ -1042,16 +1050,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
           }
           if (instr.dimension == xenos::FetchOpDimension::k1D) {
             assert_true((size_needed_components & 0b11) == 0b11);
-            id_vector_temp_.clear();
-            id_vector_temp_.push_back(const_int_0_);
-            id_vector_temp_.push_back(
-                builder_->makeIntConstant(int((fetch_constant_word_0_index + 5) >> 2)));
-            id_vector_temp_.push_back(
-                builder_->makeIntConstant(int((fetch_constant_word_0_index + 5) & 3)));
-            spv::Id fetch_constant_word_5 = builder_->createLoad(
-                builder_->createAccessChain(spv::StorageClassUniform, uniform_fetch_constants_,
-                                            id_vector_temp_),
-                spv::NoPrecision);
+            spv::Id fetch_constant_word_5 = load_fetch_constant_word(5);
             spv::Id data_is_1d = builder_->createBinOp(
                 spv::OpIEqual, type_bool_,
                 builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_, fetch_constant_word_5,
@@ -1124,16 +1123,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                                         instr.attributes.unnormalized_coordinates;
       if (selected_mip_grid_possible) {
         // Word 4 has MipMinLevel in bits 2:5 and MipMaxLevel in bits 6:9.
-        id_vector_temp_.clear();
-        id_vector_temp_.push_back(const_int_0_);
-        id_vector_temp_.push_back(
-            builder_->makeIntConstant(int((fetch_constant_word_0_index + 4) >> 2)));
-        id_vector_temp_.push_back(
-            builder_->makeIntConstant(int((fetch_constant_word_0_index + 4) & 3)));
-        spv::Id fetch_constant_word_4_mips = builder_->createLoad(
-            builder_->createAccessChain(spv::StorageClassUniform, uniform_fetch_constants_,
-                                        id_vector_temp_),
-            spv::NoPrecision);
+        spv::Id fetch_constant_word_4_mips = load_fetch_constant_word(4);
         selected_mip_level =
             builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_, fetch_constant_word_4_mips,
                                   builder_->makeUintConstant(2), builder_->makeUintConstant(4));
@@ -1335,16 +1325,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         // Check if the fetch constant's actual dimension is k1D (word 5, bits
         // 9-10). If not, skip wide 1D handling as size bits differ per
         // dimension.
-        id_vector_temp_.clear();
-        id_vector_temp_.push_back(const_int_0_);
-        id_vector_temp_.push_back(
-            builder_->makeIntConstant(int((fetch_constant_word_0_index + 5) >> 2)));
-        id_vector_temp_.push_back(
-            builder_->makeIntConstant(int((fetch_constant_word_0_index + 5) & 3)));
-        spv::Id fetch_constant_word_5_for_1d = builder_->createLoad(
-            builder_->createAccessChain(spv::StorageClassUniform, uniform_fetch_constants_,
-                                        id_vector_temp_),
-            spv::NoPrecision);
+        spv::Id fetch_constant_word_5_for_1d = load_fetch_constant_word(5);
         spv::Id data_dimension_1d =
             builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_, fetch_constant_word_5_for_1d,
                                   builder_->makeUintConstant(9), builder_->makeUintConstant(2));
@@ -1653,18 +1634,27 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         }
       }
 
-      id_vector_temp_.clear();
-      id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantTextureSwizzledSigns));
-      id_vector_temp_.push_back(builder_->makeIntConstant(fetch_constant_index >> 4));
-      id_vector_temp_.push_back(builder_->makeIntConstant((fetch_constant_index >> 2) & 3));
-      // All 32 bits containing the values for 4 fetch constants (use
-      // OpBitFieldUExtract to get the signednesses for the specific components
-      // of this texture).
-      spv::Id swizzled_signs_word = builder_->createLoad(
-          builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
-                                      id_vector_temp_),
-          spv::NoPrecision);
-      uint32_t swizzled_signs_word_offset = 8 * (fetch_constant_index & 3);
+      const bool all_unsigned =
+          is_pixel_shader() && GetSpirvShaderModification().pixel.texture_signs_unsigned;
+      const uint32_t swizzled_signs_word_offset = 8 * (fetch_constant_index & 3);
+      spv::Id swizzled_signs_word = const_uint_0_;
+      if (texture_formats.sign_slots & fetch_mask) {
+        if (texture_formats.signed_slots & fetch_mask) {
+          swizzled_signs_word = builder_->makeUintConstant(
+              uint32_t(SpirvShader::TextureFormatSpecialization::kAllSigned)
+              << swizzled_signs_word_offset);
+        }
+      } else if (!all_unsigned) {
+        id_vector_temp_.clear();
+        id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantTextureSwizzledSigns));
+        id_vector_temp_.push_back(builder_->makeIntConstant(fetch_constant_index >> 4));
+        id_vector_temp_.push_back(builder_->makeIntConstant((fetch_constant_index >> 2) & 3));
+        // All 32 bits containing the values for 4 fetch constants.
+        swizzled_signs_word = builder_->createLoad(
+            builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
+                                        id_vector_temp_),
+            spv::NoPrecision);
+      }
 
       spv::Builder::TextureParameters texture_parameters = {};
 
@@ -1738,25 +1728,34 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         // get which bindings (unsigned and signed) are needed.
         spv::Id swizzled_signs[4] = {};
         spv::Id result_is_signed[4] = {};
-        spv::Id is_all_signed = spv::NoResult;
-        spv::Id is_any_signed = spv::NoResult;
+        spv::Id is_any_unsigned;
+        spv::Id is_any_signed;
         spv::Id const_uint_2 = builder_->makeUintConstant(2);
         spv::Id const_uint_sign_signed =
             builder_->makeUintConstant(uint32_t(xenos::TextureSign::kSigned));
         if (get_border_color_frac) {
           // Both border colors are always sampled.
-          is_all_signed = builder_->makeBoolConstant(false);
+          is_any_unsigned = builder_->makeBoolConstant(true);
           is_any_signed = builder_->makeBoolConstant(true);
         } else {
+          const bool use_packed_signs = features_.image_view_format_swizzle &&
+                                        std::popcount(used_result_nonzero_components) > 1;
+          uint32_t signed_component_mask = 0;
+          spv::Id is_all_signed = spv::NoResult;
+          is_any_signed = spv::NoResult;
           uint32_t result_remaining_components = used_result_nonzero_components;
           uint32_t result_component_index;
           while (rex::bit_scan_forward(result_remaining_components, &result_component_index)) {
             result_remaining_components &= ~(UINT32_C(1) << result_component_index);
-            spv::Id result_component_sign = builder_->createTriOp(
-                spv::OpBitFieldUExtract, type_uint_, swizzled_signs_word,
-                builder_->makeUintConstant(swizzled_signs_word_offset + 2 * result_component_index),
-                const_uint_2);
+            uint32_t sign_offset = swizzled_signs_word_offset + 2 * result_component_index;
+            spv::Id result_component_sign =
+                builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_, swizzled_signs_word,
+                                      builder_->makeUintConstant(sign_offset), const_uint_2);
             swizzled_signs[result_component_index] = result_component_sign;
+            if (use_packed_signs) {
+              signed_component_mask |= UINT32_C(1) << sign_offset;
+              continue;
+            }
             spv::Id is_component_signed = builder_->createBinOp(
                 spv::OpIEqual, type_bool_, result_component_sign, const_uint_sign_signed);
             result_is_signed[result_component_index] = is_component_signed;
@@ -1773,37 +1772,38 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
               is_any_signed = is_component_signed;
             }
           }
+          if (use_packed_signs) {
+            // Each live sign occupies two bits. A signed component is encoded as 01.
+            static_assert(xenos::TextureSign::kSigned == xenos::TextureSign(1));
+            spv::Id high_bits =
+                builder_->createBinOp(spv::OpShiftRightLogical, type_uint_, swizzled_signs_word,
+                                      builder_->makeUintConstant(1));
+            spv::Id low_bits = builder_->createUnaryOp(spv::OpNot, type_uint_, high_bits);
+            spv::Id signed_bits =
+                builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, swizzled_signs_word, low_bits);
+            spv::Id mask = builder_->makeUintConstant(signed_component_mask);
+            spv::Id live_signed_bits =
+                builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, signed_bits, mask);
+            is_any_signed = builder_->createBinOp(spv::OpINotEqual, type_bool_, live_signed_bits,
+                                                  const_uint_0_);
+            is_any_unsigned =
+                builder_->createBinOp(spv::OpINotEqual, type_bool_, live_signed_bits, mask);
+          } else {
+            is_any_unsigned = builder_->createUnaryOp(spv::OpLogicalNot, type_bool_, is_all_signed);
+          }
         }
-        spv::Id is_any_unsigned =
-            builder_->createUnaryOp(spv::OpLogicalNot, type_bool_, is_all_signed);
 
         // Load the fetch constant word 3, needed for result exponent biasing.
         // exp_adjust is in word 3, bits 13:18 (6-bit signed).
-        id_vector_temp_.clear();
-        id_vector_temp_.push_back(const_int_0_);
-        id_vector_temp_.push_back(
-            builder_->makeIntConstant(int((fetch_constant_word_0_index + 3) >> 2)));
-        id_vector_temp_.push_back(
-            builder_->makeIntConstant(int((fetch_constant_word_0_index + 3) & 3)));
-        spv::Id fetch_constant_word_3_signed = builder_->createUnaryOp(
-            spv::OpBitcast, type_int_,
-            builder_->createLoad(
-                builder_->createAccessChain(spv::StorageClassUniform, uniform_fetch_constants_,
-                                            id_vector_temp_),
-                spv::NoPrecision));
+        spv::Id fetch_constant_word_3_signed = const_int_0_;
+        if (!is_pixel_shader() || !GetSpirvShaderModification().pixel.texture_exponents_zero) {
+          fetch_constant_word_3_signed = builder_->createUnaryOp(
+              spv::OpBitcast, type_int_, load_fetch_constant_word(3));
+        }
 
         // Load the fetch constant word 4, needed unconditionally for LOD
         // biasing, and conditionally for stacked texture filtering.
-        id_vector_temp_.clear();
-        id_vector_temp_.push_back(const_int_0_);
-        id_vector_temp_.push_back(
-            builder_->makeIntConstant(int((fetch_constant_word_0_index + 4) >> 2)));
-        id_vector_temp_.push_back(
-            builder_->makeIntConstant(int((fetch_constant_word_0_index + 4) & 3)));
-        spv::Id fetch_constant_word_4 = builder_->createLoad(
-            builder_->createAccessChain(spv::StorageClassUniform, uniform_fetch_constants_,
-                                        id_vector_temp_),
-            spv::NoPrecision);
+        spv::Id fetch_constant_word_4 = load_fetch_constant_word(4);
         spv::Id fetch_constant_word_4_signed =
             builder_->createUnaryOp(spv::OpBitcast, type_int_, fetch_constant_word_4);
 
@@ -1843,6 +1843,13 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         bool use_lod_bias = use_computed_lod && !instr.attributes.use_register_gradients &&
                             (instr.dimension == xenos::FetchOpDimension::kCube ||
                              instr.dimension == xenos::FetchOpDimension::k3DOrStacked);
+        const bool lod_zero_candidate = use_computed_lod &&
+                                        instr.opcode == ucode::FetchOpcode::kTextureFetch &&
+                                        instr.dimension == xenos::FetchOpDimension::k2D;
+        if (lod_zero_candidate) {
+          lod_zero_candidate_mask_ |= fetch_mask;
+        }
+        const bool sample_lod_zero = lod_zero_candidate && (texture_formats.lod_zero & fetch_mask);
 
         if (use_lod_bias) {
           // The per-axis gradient exponent biases can't be applied to the
@@ -1867,7 +1874,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         // k2D.
         // 3D vectors for k3DOrStacked, kCube.
         spv::Id gradients_h = spv::NoResult, gradients_v = spv::NoResult;
-        if (use_computed_lod && !use_lod_bias) {
+        if (use_computed_lod && !use_lod_bias && !sample_lod_zero) {
           // Per-axis gradient exponent biases (LodBiasH/V) from word 4: h in
           // bits 22:26, v in bits 27:31. Applied here in the sample path like
           // the fetch-constant LOD bias (getCompTexLOD returns the raw queried
@@ -2027,15 +2034,23 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
           }
         }
 
-        id_vector_temp_.clear();
-        id_vector_temp_.push_back(
-            builder_->makeIntConstant(kSystemConstantTextureIntegerScaleBits));
-        id_vector_temp_.push_back(builder_->makeIntConstant(int32_t(fetch_constant_index >> 2)));
-        id_vector_temp_.push_back(builder_->makeIntConstant(int32_t(fetch_constant_index & 3)));
-        spv::Id integer_scale_bits_packed = builder_->createLoad(
-            builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
-                                        id_vector_temp_),
-            spv::NoPrecision);
+        spv::Id integer_scale_bits_packed;
+        if (texture_formats.slots & fetch_mask) {
+          using Format = SpirvShader::TextureFormatSpecialization;
+          uint32_t bits = (texture_formats.normalized & fetch_mask) ? Format::kNormalized : 0;
+          bits |= (texture_formats.point & fetch_mask) ? Format::kPoint : 0;
+          integer_scale_bits_packed = builder_->makeUintConstant(bits);
+        } else {
+          id_vector_temp_.clear();
+          id_vector_temp_.push_back(
+              builder_->makeIntConstant(kSystemConstantTextureIntegerScaleBits));
+          id_vector_temp_.push_back(builder_->makeIntConstant(int32_t(fetch_constant_index >> 2)));
+          id_vector_temp_.push_back(builder_->makeIntConstant(int32_t(fetch_constant_index & 3)));
+          integer_scale_bits_packed = builder_->createLoad(
+              builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
+                                          id_vector_temp_),
+              spv::NoPrecision);
+        }
         if (point_snap) {
           // Point sampled fetch constant uses the texel center in host texels
           // for a resolution scaled texture (the size already is) instead of
@@ -2069,10 +2084,13 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         spv::ImageOperandsMask image_operands_mask =
             use_lod_bias
                 ? spv::ImageOperandsBiasMask
-                : (use_computed_lod ? spv::ImageOperandsGradMask : spv::ImageOperandsLodMask);
+                : (use_computed_lod && !sample_lod_zero ? spv::ImageOperandsGradMask
+                                                       : spv::ImageOperandsLodMask);
         spv::Id sample_result_unsigned, sample_result_signed;
         if (use_lod_bias) {
           texture_parameters.bias = lod;
+        } else if (sample_lod_zero) {
+          texture_parameters.lod = const_float_0_;
         } else if (!use_computed_lod) {
           texture_parameters.lod = lod;
         }
@@ -2410,7 +2428,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
           sample_result_signed =
               if_data_is_3d.createMergePhi(sample_result_signed_3d, sample_result_signed_stacked);
         } else {
-          if (use_computed_lod && !use_lod_bias) {
+          if (use_computed_lod && !use_lod_bias && !sample_lod_zero) {
             texture_parameters.gradX = gradients_h;
             texture_parameters.gradY = gradients_v;
           }
@@ -2534,16 +2552,32 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         // to gamma-correct.
         spv::Id const_float_2 = builder_->makeFloatConstant(2.0f);
         spv::Id const_float_minus_1 = builder_->makeFloatConstant(-1.0f);
+        static_assert(xenos::TextureSign::kUnsigned == xenos::TextureSign(0));
+        spv::Id non_unsigned = builder_->createBinOp(
+          spv::OpINotEqual, type_bool_,
+          builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, swizzled_signs_word,
+                      builder_->makeUintConstant(UINT32_C(0xFF)
+                                   << swizzled_signs_word_offset)),
+          const_uint_0_);
+        spv::Id unsigned_components[4];
+        for (uint32_t component = 0; component < 4; ++component) {
+          unsigned_components[component] =
+            features_.image_view_format_swizzle &&
+                (used_result_nonzero_components & (UINT32_C(1) << component))
+              ? builder_->createCompositeExtract(sample_result_unsigned, type_float_, component)
+              : result[component];
+        }
+        id_vector_temp_.assign(unsigned_components, unsigned_components + 4);
+        spv::Id unsigned_result = builder_->createCompositeConstruct(type_float4_, id_vector_temp_);
+        SpirvBuilder::IfBuilder if_non_unsigned(non_unsigned, spv::SelectionControlDontFlattenMask,
+                             *builder_);
+        spv::Id decoded_result;
         {
           uint32_t result_remaining_components = used_result_nonzero_components;
           uint32_t result_component_index;
           while (rex::bit_scan_forward(result_remaining_components, &result_component_index)) {
             result_remaining_components &= ~(UINT32_C(1) << result_component_index);
-            spv::Id sample_result_component_unsigned =
-                features_.image_view_format_swizzle
-                    ? builder_->createCompositeExtract(sample_result_unsigned, type_float_,
-                                                       result_component_index)
-                    : result[result_component_index];
+            spv::Id sample_result_component_unsigned = unsigned_components[result_component_index];
             spv::Block& block_sign_head = *builder_->getBuildPoint();
             spv::Block* block_sign_signed =
                 features_.image_view_format_swizzle ? &builder_->makeNewBlock() : nullptr;
@@ -2653,13 +2687,14 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
               builder_->getBuildPoint()->addInstruction(std::move(sign_phi_op));
             }
           }
+          id_vector_temp_.assign(result, result + 4);
+          decoded_result = builder_->createCompositeConstruct(type_float4_, id_vector_temp_);
         }
+        if_non_unsigned.makeEndIf();
 
         // Apply num_format after signs/gamma.
-        id_vector_temp_.clear();
-        id_vector_temp_.insert(id_vector_temp_.cend(), result, result + 4);
         spv::Id integer_scale_result =
-            builder_->createCompositeConstruct(type_float4_, id_vector_temp_);
+            if_non_unsigned.createMergePhi(decoded_result, unsigned_result);
         {
           // Uniform early out. Zero means leave the sample alone.
           // Bit 26 is the coordinate snap, not a scale.
@@ -2753,18 +2788,23 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
             rounded_result = builder_->createNoContractionBinOp(
                 spv::OpVectorTimesScalar, type_float4_, rounded_result,
                 builder_->makeFloatConstant(1.0f / 65536.0f));
-            id_vector_temp_.clear();
-            for (uint32_t i = 0; i < 4; ++i) {
-              id_vector_temp_.push_back(builder_->makeUintConstant(i * 6 + 4));
+            // TextureCache::GetIntegerScaleBits packs the same swizzled signs.
+            spv::Id lane_signs = const_uint4_0_;
+            if (!all_unsigned) {
+              id_vector_temp_.clear();
+              for (uint32_t i = 0; i < 4; ++i) {
+                id_vector_temp_.push_back(builder_->makeUintConstant(i * 6 + 4));
+              }
+              lane_signs = builder_->createBinOp(
+                  spv::OpBitwiseAnd, type_uint4_,
+                  builder_->createBinOp(
+                      spv::OpShiftRightLogical, type_uint4_,
+                      builder_->smearScalar(spv::NoPrecision, integer_scale_bits_packed,
+                                            type_uint4_),
+                      builder_->makeCompositeConstant(type_uint4_, id_vector_temp_)),
+                  builder_->smearScalar(spv::NoPrecision, builder_->makeUintConstant(3),
+                                        type_uint4_));
             }
-            spv::Id lane_signs = builder_->createBinOp(
-                spv::OpBitwiseAnd, type_uint4_,
-                builder_->createBinOp(
-                    spv::OpShiftRightLogical, type_uint4_,
-                    builder_->smearScalar(spv::NoPrecision, integer_scale_bits_packed, type_uint4_),
-                    builder_->makeCompositeConstant(type_uint4_, id_vector_temp_)),
-                builder_->smearScalar(spv::NoPrecision, builder_->makeUintConstant(3),
-                                      type_uint4_));
             normalized_result = builder_->createTriOp(
                 spv::OpSelect, type_float4_,
                 builder_->createBinOp(spv::OpIEqual, type_bool4_, lane_signs, const_uint4_0_),
@@ -2811,17 +2851,19 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                                           type_uint4_)),
                 const_uint4_1);
             // Signed (1) and biased (2) take one off the shift.
+            const spv::Id const_uint4_2 =
+                builder_->smearScalar(spv::NoPrecision, builder_->makeUintConstant(2), type_uint4_);
+            spv::Id scale_signs = const_uint4_0_;
+            if (!all_unsigned) {
+              scale_signs = builder_->createBinOp(
+                  spv::OpShiftRightLogical, type_uint4_, scale_bits,
+                  builder_->smearScalar(spv::NoPrecision, builder_->makeUintConstant(4),
+                                        type_uint4_));
+            }
             spv::Id scale_halved = builder_->createBinOp(
                 spv::OpULessThan, type_bool4_,
-                builder_->createBinOp(
-                    spv::OpISub, type_uint4_,
-                    builder_->createBinOp(
-                        spv::OpShiftRightLogical, type_uint4_, scale_bits,
-                        builder_->smearScalar(spv::NoPrecision, builder_->makeUintConstant(4),
-                                              type_uint4_)),
-                    const_uint4_1),
-                builder_->smearScalar(spv::NoPrecision, builder_->makeUintConstant(2),
-                                      type_uint4_));
+                builder_->createBinOp(spv::OpISub, type_uint4_, scale_signs, const_uint4_1),
+                const_uint4_2);
             scale_shift = builder_->createBinOp(
                 spv::OpISub, type_uint4_, scale_shift,
                 builder_->createTriOp(spv::OpSelect, type_uint4_, scale_halved, const_uint4_1,

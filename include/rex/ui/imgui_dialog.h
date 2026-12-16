@@ -45,6 +45,11 @@ class ImGuiDialog {
   // repainting in between only presents extra UI-only frames.
   virtual bool WantsContinuousRepaint() const { return true; }
 
+  // Whether the dialog shows anything now. While no dialog is active the drawer leaves the
+  // presenter, which then presents guest frames straight from the thread producing them. A dialog
+  // that becomes active from another thread calls ImGuiDrawer::RequestActivityUpdate.
+  virtual bool IsActive() const { return true; }
+
  protected:
   ImGuiDialog(ImGuiDrawer* imgui_drawer);
 

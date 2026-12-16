@@ -11,7 +11,9 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
+#include <rex/graphics/native/scale.h>
 #include <rex/graphics/xenos.h>
 
 namespace rex::graphics::native {
@@ -44,5 +46,41 @@ struct ResolveDestination {
   xenos::TextureFormat format = xenos::TextureFormat::k_8_8_8_8;
   xenos::Endian endianness = xenos::Endian::kNone;
 };
+
+// native_resolve_fixed16_into_textures: a 16-bit fixed target's converting
+// resolve into float16 of as many components, without exponent bias or swap,
+// gives the float16 EDRAM format whose plain write stores the same memory
+// (packHalf2x16 of the converted values); kNone for anything else.
+constexpr std::optional<xenos::ColorRenderTargetFormat> Fixed16ResolveFloat16Format(
+    xenos::ColorRenderTargetFormat source, xenos::ColorFormat dest, bool exp_bias, bool swap) {
+  using ColorRtFormat = xenos::ColorRenderTargetFormat;
+  if (exp_bias || swap) {
+    return std::nullopt;
+  }
+  if (source == ColorRtFormat::k_16_16_16_16 && dest == xenos::ColorFormat::k_16_16_16_16_FLOAT) {
+    return ColorRtFormat::k_16_16_16_16_FLOAT;
+  }
+  if (source == ColorRtFormat::k_16_16 && dest == xenos::ColorFormat::k_16_16_FLOAT) {
+    return ColorRtFormat::k_16_16_FLOAT;
+  }
+  return std::nullopt;
+}
+
+// The resolve memory write's EDRAM info constant with another EDRAM format
+// (bits 26-29), the rest kept.
+constexpr uint32_t WithResolveEdramFormat(uint32_t edram_info,
+                                          xenos::ColorRenderTargetFormat format) {
+  return (edram_info & ~(uint32_t(15) << 26)) | ((uint32_t(format) & 15) << 26);
+}
+
+// native_resolve_memory_lazy_scaled: a deferred memory write done later from
+// a resolve image at scale4 (raw, not converting, colour) needs the image's
+// host size to hold the write's guest rectangle scaled.
+constexpr bool DeferredWriteFitsImage(uint32_t width, uint32_t height, bool converting, bool depth,
+                                      uint32_t image_width, uint32_t image_height,
+                                      uint32_t scale4) {
+  return !depth && (scale4 == kScale4Min || !converting) && width && height &&
+         image_width >= ScaleSize(width, scale4) && image_height >= ScaleSize(height, scale4);
+}
 
 }  // namespace rex::graphics::native

@@ -169,3 +169,16 @@ TEST_CASE("audio_output_channels picks the stereo fold or the 5.1 mix", "[audio]
   // A value the cvar does not allow behaves as auto.
   CHECK(SubmittedChannels("", 8) == 6);
 }
+
+TEST_CASE("A stereo device is opened as stereo, its count read before opening", "[audio][fallback]") {
+  CHECK(OpenChannels("auto", 6, 2) == 2);
+  CHECK(OpenChannels("auto", 6, 1) == 2);
+  CHECK(OpenChannels("stereo", 6, 2) == 2);
+  // Surround leaves the downmix to SDL; a surround or unknown device gets what was asked.
+  CHECK(OpenChannels("surround", 6, 2) == 6);
+  CHECK(OpenChannels("auto", 6, 6) == 6);
+  CHECK(OpenChannels("auto", 6, 8) == 6);
+  CHECK(OpenChannels("auto", 6, 0) == 6);
+  // A stereo attempt stays stereo.
+  CHECK(OpenChannels("auto", 2, 2) == 2);
+}

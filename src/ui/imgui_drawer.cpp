@@ -101,7 +101,7 @@ ImGuiDrawer::ImGuiDrawer(rex::ui::Window* window, size_t z_order, FontSetupCallb
 ImGuiDrawer::~ImGuiDrawer() {
   SetPresenter(nullptr);
   SetWindowTextInputActive(false);
-  if (!dialogs_.empty()) {
+  if (attached_) {
     window_->RemoveInputListener(this);
     if (internal_state_) {
       ImGui::SetCurrentContext(internal_state_);
@@ -122,17 +122,8 @@ void ImGuiDrawer::AddDialog(ImGuiDialog* dialog) {
   if (std::find(dialogs_.cbegin(), dialogs_.cend(), dialog) != dialogs_.cend()) {
     return;
   }
-  if (dialogs_.empty() && !IsDrawingDialogs()) {
-    // First dialog added. !IsDrawingDialogs() is also checked because in a
-    // situation of removing the only dialog, then adding a dialog, from within
-    // a dialog's Draw function, re-registering the ImGuiDrawer may result in
-    // ImGui being drawn multiple times in the current frame.
-    window_->AddInputListener(this, z_order_);
-    if (presenter_) {
-      presenter_->AddUIDrawerFromUIThread(this, z_order_);
-    }
-  }
   dialogs_.push_back(dialog);
+  UpdateAttachment();
 }
 
 void ImGuiDrawer::RemoveDialog(ImGuiDialog* dialog) {
@@ -149,7 +140,21 @@ void ImGuiDrawer::RemoveDialog(ImGuiDialog* dialog) {
     }
   }
   dialogs_.erase(it);
-  DetachIfLastDialogRemoved();
+  UpdateAttachment();
+}
+
+void ImGuiDrawer::RequestActivityUpdate() {
+  std::weak_ptr<bool> alive = alive_;
+  window_->app_context().CallInUIThread([this, alive] {
+    if (alive.lock()) {
+      UpdateAttachment();
+    }
+  });
+}
+
+bool ImGuiDrawer::HasActiveDialogs() const {
+  return std::any_of(dialogs_.cbegin(), dialogs_.cend(),
+                     [](const ImGuiDialog* dialog) { return dialog->IsActive(); });
 }
 
 void ImGuiDrawer::Initialize() {
@@ -347,13 +352,13 @@ void ImGuiDrawer::SetPresenter(Presenter* new_presenter) {
     if (presenter_ == new_presenter) {
       return;
     }
-    if (!dialogs_.empty()) {
+    if (attached_) {
       presenter_->RemoveUIDrawerFromUIThread(this);
     }
   }
   presenter_ = new_presenter;
   if (presenter_) {
-    if (!dialogs_.empty()) {
+    if (attached_) {
       presenter_->AddUIDrawerFromUIThread(this, z_order_);
     }
   }
@@ -433,9 +438,9 @@ void ImGuiDrawer::Draw(UIDrawContext& ui_draw_context) {
     io.MousePos = ImVec2(-FLT_MAX, -FLT_MAX);
   }
 
-  // Detaching is deferred if the last dialog is removed during drawing, perform
-  // it now if needed.
-  DetachIfLastDialogRemoved();
+  // Detaching is deferred if the last dialog is removed (or no dialog is
+  // active any more) during drawing, perform it now if needed.
+  UpdateAttachment();
 
   // Repaint (and handle input) continuously while a dialog needs it. In
   // detached mode there is no presenter; the app drives repaint via its own
@@ -687,12 +692,24 @@ void ImGuiDrawer::SetWindowTextInputActive(bool active) {
   window->app_context().CallInUIThread([window, active] { window->SetTextInputActive(active); });
 }
 
-void ImGuiDrawer::DetachIfLastDialogRemoved() {
+void ImGuiDrawer::UpdateAttachment() {
   // IsDrawingDialogs() is also checked because in a situation of removing the
   // only dialog, then adding a dialog, from within a dialog's Draw function,
   // re-registering the ImGuiDrawer may result in ImGui being drawn multiple
   // times in the current frame.
-  if (!dialogs_.empty() || IsDrawingDialogs()) {
+  if (IsDrawingDialogs()) {
+    return;
+  }
+  const bool active = HasActiveDialogs();
+  if (active == attached_) {
+    return;
+  }
+  attached_ = active;
+  if (active) {
+    window_->AddInputListener(this, z_order_);
+    if (presenter_) {
+      presenter_->AddUIDrawerFromUIThread(this, z_order_);
+    }
     return;
   }
   // Detaching stops Draw, so there is no later frame to notice that the
@@ -707,6 +724,11 @@ void ImGuiDrawer::DetachIfLastDialogRemoved() {
   // which will be persistent until new events actualize individual input
   // properties.
   ClearInput();
+  // No NewFrame runs while detached to recompute them, and titles poll them (mouse look).
+  ImGuiIO& io = GetIO();
+  io.WantCaptureMouse = false;
+  io.WantCaptureKeyboard = false;
+  io.WantTextInput = false;
 }
 
 }  // namespace ui

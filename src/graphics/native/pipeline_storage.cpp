@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <rex/chrono/clock.h>
+#include <rex/cvar.h>
 #include <rex/filesystem.h>
 #include <rex/graphics/native/shaders.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
@@ -25,6 +26,12 @@
 #include <rex/logging.h>
 
 namespace rex::graphics::native {
+
+REXCVAR_DEFINE_INT32(native_pipeline_cache_save_max_mib, 64, "GPU",
+                     "Largest Vulkan driver cache to snapshot during gameplay, in MiB. "
+                     "Zero saves the driver cache only when closing the title.")
+    .range(0, 2047)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace {
 // 'NVKP', after the SDK's Vulkan backend's API magic.
@@ -43,25 +50,25 @@ void PipelineStorage::Initialize(Shaders& shaders, Pipelines& pipelines) {
 }
 
 void PipelineStorage::Shutdown() {
-  JoinSaver();
-  SavePipelineCacheData();
-  // Writes what is still queued (shaders a draw used, pipelines) first.
+  // Drain and close the description files before the potentially large driver cache save.
   writer_.ShutdownShaderStorage();
+  FlushDriverCache();
+  pipeline_cache_path_.clear();
 }
 
-void PipelineStorage::JoinSaver() {
-  if (saver_.joinable()) {
-    saver_.join();
+void PipelineStorage::FinishSave() {
+  if (saver_.valid() && saver_.get()) {
+    saved_pipeline_count_ = saving_pipeline_count_;
   }
 }
 
-void PipelineStorage::WriteCacheFile(const std::filesystem::path& path,
+bool PipelineStorage::WriteCacheFile(const std::filesystem::path& path,
                                      const std::vector<uint8_t>& data) {
   std::filesystem::path temporary_path = path;
   temporary_path += ".tmp";
   FILE* file = rex::filesystem::OpenFile(temporary_path, "wb");
   if (!file) {
-    return;
+    return false;
   }
   bool written = fwrite(data.data(), 1, data.size(), file) == data.size();
   written &= fclose(file) == 0;
@@ -71,45 +78,85 @@ void PipelineStorage::WriteCacheFile(const std::filesystem::path& path,
   }
   if (!written || error_code) {
     std::filesystem::remove(temporary_path, error_code);
-    return;
+    return false;
   }
   REXGPU_INFO("Native renderer: saved {} bytes of the driver's pipeline cache", data.size());
+  return true;
 }
 
-void PipelineStorage::SavePipelineCacheData() {
+void PipelineStorage::FlushDriverCache() {
+  FinishSave();
   if (!pipelines_ || pipeline_cache_path_.empty()) {
     return;
   }
+  // What is created so far, without waiting for the rest: with a cold driver
+  // cache the warm-up can outlast the session, and the exit waits briefly, so
+  // waiting would save nothing and the next start would compile it all again.
   std::vector<uint8_t> data;
-  if (pipelines_->pipeline_count() != saved_pipeline_count_ &&
-      pipelines_->GetPipelineCacheData(data) && !data.empty()) {
-    WriteCacheFile(pipeline_cache_path_, data);
+  const uint32_t pipeline_count = pipelines_->pipeline_count();
+  const bool idle = pipelines_->IsIdle();
+  if (pipeline_count != saved_pipeline_count_ &&
+      pipelines_->GetPipelineCacheData(data, std::numeric_limits<size_t>::max(), nullptr,
+                                       false) &&
+      !data.empty() && WriteCacheFile(pipeline_cache_path_, data) && idle) {
+    saved_pipeline_count_ = pipeline_count;
   }
-  pipeline_cache_path_.clear();
 }
 
 void PipelineStorage::OnFrameEnd() {
   if (!pipelines_ || pipeline_cache_path_.empty()) {
     return;
   }
-  uint32_t pipeline_count = pipelines_->pipeline_count();
   auto now = std::chrono::steady_clock::now();
-  if (pipeline_count == saved_pipeline_count_ || now - last_save_ < kCacheSaveInterval ||
-      !pipelines_->IsIdle()) {
+  if (warmup_count_ && !pipelines_->warmup_left()) {
+    // Until here a cold driver cache costs the frames processor time, and the
+    // variants made for them wait.
+    REXGPU_INFO("Native renderer: the {} stored pipelines created in {:.1f} s", warmup_count_,
+                std::chrono::duration<double>(now - warmup_start_).count());
+    warmup_count_ = 0;
+  }
+  if (now - last_description_flush_ >= kCacheSaveInterval) {
+    last_description_flush_ = now;
+    writer_.RequestFlush(true, true);
+  }
+  if (now - last_save_ < kCacheSaveInterval) {
+    return;
+  }
+  if (saver_.valid()) {
+    if (saver_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+      return;
+    }
+    FinishSave();
+  }
+  const uint32_t pipeline_count = pipelines_->pipeline_count();
+  const size_t max_mib = size_t(REXCVAR_GET(native_pipeline_cache_save_max_mib));
+  if (!max_mib || pipeline_count == saved_pipeline_count_ || !pipelines_->IsIdle()) {
     return;
   }
   last_save_ = now;
-  saved_pipeline_count_ = pipeline_count;
-  // The descriptions and shaders written so far reach the disk too.
-  writer_.RequestFlush(true, true);
+  const size_t max_size = max_mib * 1024 * 1024;
+  size_t cache_size;
   std::vector<uint8_t> data;
-  if (!pipelines_->GetPipelineCacheData(data) || data.empty()) {
+  const auto snapshot_start = std::chrono::steady_clock::now();
+  if (!pipelines_->GetPipelineCacheData(data, max_size, &cache_size) || data.empty()) {
+    if (cache_size > max_size && !logged_large_cache_) {
+      logged_large_cache_ = true;
+      REXGPU_INFO(
+          "Native renderer: driver's pipeline cache is {} bytes (limit {} MiB, size query {} us), "
+          "deferring its snapshot until title shutdown",
+          cache_size, max_mib, std::chrono::duration_cast<std::chrono::microseconds>(
+                                   std::chrono::steady_clock::now() - snapshot_start)
+                                   .count());
+    }
     return;
   }
-  // The previous save has long finished (30 s).
-  JoinSaver();
-  saver_ = std::thread([path = pipeline_cache_path_, data = std::move(data)]() {
-    WriteCacheFile(path, data);
+  REXGPU_INFO("Native renderer: snapshotted {} bytes of the driver's pipeline cache in {} ms",
+              data.size(), std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - snapshot_start)
+                               .count());
+  saving_pipeline_count_ = pipeline_count;
+  saver_ = std::async(std::launch::async, [path = pipeline_cache_path_, data = std::move(data)]() {
+    return WriteCacheFile(path, data);
   });
 }
 
@@ -163,7 +210,9 @@ void PipelineStorage::Load(const std::filesystem::path& cache_root, uint32_t tit
   }
   pipelines_->ReplacePipelineCache(cache_data);
   last_save_ = std::chrono::steady_clock::now();
+  last_description_flush_ = last_save_;
   saved_pipeline_count_ = 0;
+  logged_large_cache_ = false;
 
   // Their translations, in parallel.
   uint64_t start_ticks = rex::chrono::Clock::QueryHostTickCount();
@@ -250,9 +299,11 @@ void PipelineStorage::Load(const std::filesystem::path& cache_root, uint32_t tit
     pipelines_->GetPipeline(
         vertex_translation->shader_module(), pixel_shader_module,
         tessellation_vertex_shader, tessellation_control_shader, description.render_pass,
-        *layout, description.state, true, 0, pending);
+        *layout, description.state, true, 0, pending, nullptr, nullptr, true);
     ++queued;
   }
+  warmup_count_ = queued;
+  warmup_start_ = std::chrono::steady_clock::now();
   if (blocking) {
     pipelines_->AwaitIdle();
   }

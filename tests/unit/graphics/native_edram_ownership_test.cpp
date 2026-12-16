@@ -51,6 +51,43 @@ EdramOwnership Ownership() {
 
 }  // namespace
 
+TEST_CASE("Native EDRAM retains whole-surface stencil through matching partial clears",
+          "[graphics][native][edram]") {
+  EdramOwnership ownership = Ownership();
+  EdramTarget depth = Target(0, true);
+  EdramTarget color = Target(0);
+  depth.stencil_used = true;
+  const Rect whole{0, 0, 1280, 720};
+  const Rect partial{0, 0, 134, 20};
+  std::vector<EdramOp> ops;
+  ownership.Claim(depth, whole, 0, ops);
+  ownership.Cleared(depth, whole, kEdramPartStencil, 0x37);
+  REQUIRE(depth.GetUniformStencil(whole) == 0x37);
+  ownership.Cleared(depth, partial, kEdramPartStencil, 0x37);
+  ownership.Written(depth, partial, kEdramPartMain);
+  CHECK(depth.GetUniformStencil(whole) == 0x37);
+  ownership.Cleared(depth, partial, kEdramPartStencil, 0x38);
+  CHECK(depth.GetUniformStencil(partial) == 0x38);
+  CHECK_FALSE(depth.GetUniformStencil(whole).has_value());
+
+  // The repeated-write fast path must still forget a stencil that the
+  // previous draw preserved when this draw can change it.
+  ownership.Written(depth, partial, kEdramPartStencil, true);
+  CHECK(depth.GetUniformStencil(partial) == 0x38);
+  ownership.Written(depth, partial, kEdramPartStencil);
+  CHECK_FALSE(depth.GetUniformStencil(partial).has_value());
+
+  ownership.Cleared(depth, whole, kEdramPartStencil, 0);
+  ownership.Written(depth, partial, kEdramPartStencil);
+  CHECK_FALSE(depth.uniform_stencil.has_value());
+
+  ownership.Cleared(depth, whole, kEdramPartStencil, 0);
+  ownership.Claim(color, partial, 0, ops);
+  ownership.Written(color, partial, kEdramPartMain);
+  ownership.Claim(depth, partial, 0, ops);
+  CHECK_FALSE(depth.uniform_stencil.has_value());
+}
+
 TEST_CASE("Native EDRAM claims of free tiles need nothing", "[graphics][native][edram]") {
   EdramOwnership ownership = Ownership();
   EdramTarget a = Target(0);
@@ -61,6 +98,35 @@ TEST_CASE("Native EDRAM claims of free tiles need nothing", "[graphics][native][
   CHECK(ownership.Owner(1) == &a);
   CHECK(ownership.Owner(2) == nullptr);
   CHECK(ownership.Owner(16) == nullptr);
+}
+
+TEST_CASE("Native EDRAM keeps stencil proofs through disjoint and matching transfers",
+          "[graphics][native][edram]") {
+  EdramOwnership ownership = Ownership();
+  EdramTarget depth = Target(0, true);
+  EdramTarget color = Target(0);
+  depth.stencil_used = true;
+  const Rect whole{0, 0, 160, 16};
+  const Rect left{0, 0, 80, 16};
+  const Rect right{80, 0, 160, 16};
+  std::vector<EdramOp> ops;
+  ownership.Claim(depth, whole, 0, ops);
+  ownership.Cleared(depth, left, kEdramPartStencil, 0x37);
+
+  ownership.Claim(color, right, 0, ops);
+  ownership.Written(color, right, kEdramPartMain);
+  ownership.Claim(depth, right, 0, ops);
+  CHECK(depth.GetUniformStencil(left) == 0x37);
+
+  ownership.Claim(color, left, 0, ops);
+  ownership.Cleared(color, left, kEdramPartMain, 0x12345637);
+  ownership.Claim(depth, left, 0, ops);
+  CHECK(depth.GetUniformStencil(left) == 0x37);
+
+  ownership.Claim(color, left, 0, ops);
+  ownership.Cleared(color, left, kEdramPartMain, 0x12345638);
+  ownership.Claim(depth, left, 0, ops);
+  CHECK_FALSE(depth.GetUniformStencil(left).has_value());
 }
 
 TEST_CASE("Native EDRAM claims transfer whole tiles from the previous owner",

@@ -25,6 +25,7 @@
 
 #include <rex/audio/flags.h>
 #include <rex/logging.h>
+#include <rex/platform.h>
 #include <rex/thread.h>
 #include <SDL3/SDL.h>
 
@@ -35,10 +36,10 @@ static_assert(kOutputFormatF32 == SDL_AUDIO_F32LE);
 
 namespace {
 
-// The silent output takes its frames as SDL's devices do at 48 kHz: 1024 sample frames (four of
-// the game's frames) every 21.3 ms. A gap longer than kSilentMaxGap restarts its clock instead of
-// being caught up.
-constexpr int kSilentPeriodFrames = 1024;
+// The silent output takes its frames as a device does with the period asked of SDL
+// (kDevicePeriodFrames): 256 sample frames (one game frame) every 5.3 ms. A gap longer than
+// kSilentMaxGap restarts its clock instead of being caught up.
+constexpr int kSilentPeriodFrames = 256;
 constexpr std::chrono::milliseconds kSilentMaxGap{200};
 
 // REX_AUDIO_FAIL_OPEN (audio_output_fallback.h): a refused open, for tests.
@@ -74,6 +75,9 @@ FallbackAudioDriver::~FallbackAudioDriver() {
 void FallbackAudioDriver::Start() {
   // Set audio category for proper OS audio handling
   SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "playback");
+#if !REX_PLATFORM_WIN32
+  SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, kDevicePeriodFrames);
+#endif
 
   // Set app name for audio device identification
   SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING, "rexglue");
@@ -156,7 +160,9 @@ bool FallbackAudioDriver::OpenDeviceWith(const OutputAttempt& attempt, bool quie
   SDL_AudioSpec spec = {};
   spec.freq = request.freq;
   spec.format = static_cast<SDL_AudioFormat>(request.format);
-  spec.channels = request.channels;
+  const std::optional<OutputRequest> device = DefaultDeviceFormat();
+  spec.channels = OpenChannels(REXCVAR_GET(audio_output_channels), request.channels,
+                               device ? device->channels : 0);
   SDL_AudioStream* stream =
       SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, SDLCallback, this);
   if (!stream) {

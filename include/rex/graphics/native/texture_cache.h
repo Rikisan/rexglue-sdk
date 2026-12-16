@@ -217,6 +217,9 @@ class NativeTextureCache final : public TextureCache {
   // drawn, and the texture is marked up to date as CopyResolveIntoTexture
   // marks it.
   bool resolve_depth_draw_enabled() const { return resolve_depth_draw_; }
+  // native_resolve_fixed16_into_textures: float16 textures drawable too, for
+  // resolves of 16-bit fixed targets (ResolvePass fixed16_to_float16).
+  bool resolve_fixed16_draw_enabled() const { return resolve_fixed16_draw_; }
   using ResolveDrawFunction =
       std::function<bool(VkImage image, VkImageView view, VkFramebuffer* framebuffer,
                          VkImageLayout* layout, uint32_t width, uint32_t height)>;
@@ -236,6 +239,8 @@ class NativeTextureCache final : public TextureCache {
                                     uint32_t& height_out);
 
   SamplerParameters GetSamplerParameters(const SpirvShader::SamplerBinding& binding) const;
+  // After RequestTextures, only for draws using the normal texture cache views.
+  uint32_t GetLodZeroTextureMask(const SpirvShader& shader) const;
   // VK_NULL_HANDLE if it can't be created (or the device's sampler count is
   // used up: there is no eviction yet).
   VkSampler UseSampler(SamplerParameters parameters);
@@ -513,6 +518,8 @@ class NativeTextureCache final : public TextureCache {
   bool share_resolve_images_ = false;
   // native_resolve_depth_into_textures_direct, read at Initialize.
   bool resolve_depth_draw_ = false;
+  // native_resolve_fixed16_into_textures, read at Initialize.
+  bool resolve_fixed16_draw_ = false;
   ResolveSharingStats resolve_sharing_stats_;
   // Counted by BeginFrame, for RetiredViews::frame.
   uint64_t view_frame_ = 0;

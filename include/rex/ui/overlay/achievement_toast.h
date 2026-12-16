@@ -41,6 +41,8 @@ class AchievementToastDialog : public AchievementNotificationDialog {
   // window painted and presented UI-only frames on top of the game's own
   // frames all the time.
   bool WantsContinuousRepaint() const override { return showing_.load(std::memory_order_relaxed); }
+  // Not drawn between toasts, so the game's frames are presented without the UI thread.
+  bool IsActive() const override { return showing_.load(std::memory_order_relaxed); }
 
  protected:
   void OnDraw(ImGuiIO& io) override;

@@ -23,10 +23,31 @@
 
 namespace rex::graphics {
 
+spv::Id SpirvShaderTranslator::ZeroIfProductZeroOrNaN(spv::Id product) {
+  // spirv_fast_zero_products: one ordered comparison, false for +-0 and NaN,
+  // gives +0 for both: +-0 * finite and +-0 * +-Inf or NaN (NaN) are +0 as
+  // with the operand check. Differs from it only for a NaN operand times a
+  // non-zero one (+0, not NaN) and the sign of an underflowing product (+0,
+  // not -0). One compare and select a component, without the |a|, |b| and
+  // NaN-aware minimum (and no +0 addition, which costs as much on Intel).
+  EnsureBuildPointAvailable();
+  spv::Id type = builder_->getTypeId(product);
+  int component_count = builder_->getNumComponents(product);
+  spv::Id zero = const_float_vectors_0_[component_count - 1];
+  return builder_->createTriOp(
+      spv::OpSelect, type,
+      builder_->createBinOp(spv::OpFOrdNotEqual, type_bool_vectors_[component_count - 1], product,
+                            zero),
+      product, zero);
+}
+
 spv::Id SpirvShaderTranslator::ZeroIfAnyOperandIsZero(spv::Id value, spv::Id operand_0_abs,
                                                       spv::Id operand_1_abs) {
   EnsureBuildPointAvailable();
   assert_true(builder_->getNumComponents(value) == 1);
+  if (fast_zero_products_ && !alu_op_result_rounding_sensitive_) {
+    return ZeroIfProductZeroOrNaN(value);
+  }
   assert_true(builder_->getNumComponents(operand_0_abs) == 1);
   assert_true(builder_->getNumComponents(operand_1_abs) == 1);
   return builder_->createTriOp(
@@ -736,21 +757,26 @@ spv::Id SpirvShaderTranslator::ProcessVectorAluOperation(
                                                                 uint_vector_temp_[0]);
           }
         }
-        // Check if the different components in any of the operands are zero,
-        // even if the other is NaN - if min(|a|, |b|) is 0.
-        for (uint32_t i = 0; i < 2; ++i) {
-          different_operands[i] =
-              GetAbsoluteOperand(different_operands[i], instr.vector_operands[i]);
+        if (fast_zero_products_ && !alu_op_result_rounding_sensitive_) {
+          different_result = ZeroIfProductZeroOrNaN(different_result);
+        } else {
+          // Check if the different components in any of the operands are zero,
+          // even if the other is NaN - if min(|a|, |b|) is 0.
+          for (uint32_t i = 0; i < 2; ++i) {
+            different_operands[i] =
+                GetAbsoluteOperand(different_operands[i], instr.vector_operands[i]);
+          }
+          spv::Id different_zero = builder_->createBinOp(
+              spv::OpFOrdEqual, type_bool_vectors_[different_count - 1],
+              builder_->createBinBuiltinCall(different_type, ext_inst_glsl_std_450_,
+                                             GLSLstd450NMin, different_operands[0],
+                                             different_operands[1]),
+              const_float_vectors_0_[different_count - 1]);
+          // Replace with +0.
+          different_result =
+              builder_->createTriOp(spv::OpSelect, different_type, different_zero,
+                                    const_float_vectors_0_[different_count - 1], different_result);
         }
-        spv::Id different_zero = builder_->createBinOp(
-            spv::OpFOrdEqual, type_bool_vectors_[different_count - 1],
-            builder_->createBinBuiltinCall(different_type, ext_inst_glsl_std_450_, GLSLstd450NMin,
-                                           different_operands[0], different_operands[1]),
-            const_float_vectors_0_[different_count - 1]);
-        // Replace with +0.
-        different_result =
-            builder_->createTriOp(spv::OpSelect, different_type, different_zero,
-                                  const_float_vectors_0_[different_count - 1], different_result);
         // Insert the different components back to the result.
         if (multiplicands_different != used_result_components) {
           if (different_count > 1) {
@@ -1344,44 +1370,34 @@ spv::Id SpirvShaderTranslator::ReduceFloatPrecision(spv::Id value, uint32_t mant
   uint32_t truncate_mask = ~((1u << truncate_bits) - 1);
   uint32_t round_bit = 1u << (truncate_bits - 1);
 
+  // Adding the round bit carries into the kept bits exactly when the discarded
+  // ones are at least half an ulp (halfway away from zero, the sign aside).
   spv::Id truncated_bits = builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, value_bits,
                                                  builder_->makeUintConstant(truncate_mask));
+  spv::Id rounded_bits = builder_->createBinOp(
+      spv::OpBitwiseAnd, type_uint_,
+      builder_->createBinOp(spv::OpIAdd, type_uint_, value_bits,
+                            builder_->makeUintConstant(round_bit)),
+      builder_->makeUintConstant(truncate_mask));
 
-  // The discarded bits decide if the truncated value rounds up.
-  spv::Id discarded_bits = builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, value_bits,
-                                                 builder_->makeUintConstant(~truncate_mask));
-
-  spv::Id should_round_up = builder_->createBinOp(spv::OpUGreaterThanEqual, type_bool_,
-                                                  discarded_bits,
-                                                  builder_->makeUintConstant(round_bit));
-
-  spv::Id ulp = builder_->makeUintConstant(1u << truncate_bits);
-  spv::Id rounded_up_bits = builder_->createBinOp(spv::OpIAdd, type_uint_, truncated_bits, ulp);
-
-  spv::Id original_exp = builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, value_bits,
-                                               builder_->makeUintConstant(0x7F800000u));
-  spv::Id rounded_exp = builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, rounded_up_bits,
-                                              builder_->makeUintConstant(0x7F800000u));
-
-  // Don't let this rounding turn a finite host result into infinity. Keep the
-  // truncated value when it would.
-  spv::Id original_finite = builder_->createBinOp(spv::OpINotEqual, type_bool_, original_exp,
-                                                  builder_->makeUintConstant(0x7F800000u));
-  spv::Id rounded_inf = builder_->createBinOp(spv::OpIEqual, type_bool_, rounded_exp,
-                                              builder_->makeUintConstant(0x7F800000u));
-  spv::Id would_overflow =
-      builder_->createBinOp(spv::OpLogicalAnd, type_bool_, original_finite, rounded_inf);
-
-  spv::Id safe_rounded = builder_->createTriOp(spv::OpSelect, type_uint_, would_overflow,
-                                               truncated_bits, rounded_up_bits);
-
-  spv::Id result_bits = builder_->createTriOp(spv::OpSelect, type_uint_, should_round_up,
-                                              safe_rounded, truncated_bits);
-
-  // Keep Inf and NaN exactly as the host instruction gave them. This only
-  // reduces finite results and shouldn't make a nonfinite value look finite.
-  result_bits =
-      builder_->createTriOp(spv::OpSelect, type_uint_, original_finite, result_bits, value_bits);
+  // From the magnitude: Inf and NaN stay exactly as the host instruction gave
+  // them (this only reduces finite results); a finite magnitude from
+  // 0x7F800000 - round_bit up would round to infinity, keep it truncated. Below
+  // that the carry stays out of the sign. The same bits as comparing the
+  // exponents of the value and of the rounded-up value (12 instructions, now
+  // 8), checked over all 2^32 inputs.
+  spv::Id magnitude_bits = builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, value_bits,
+                                                 builder_->makeUintConstant(0x7FFFFFFFu));
+  spv::Id result_bits = builder_->createTriOp(
+      spv::OpSelect, type_uint_,
+      builder_->createBinOp(spv::OpUGreaterThanEqual, type_bool_, magnitude_bits,
+                            builder_->makeUintConstant(0x7F800000u - round_bit)),
+      truncated_bits, rounded_bits);
+  result_bits = builder_->createTriOp(
+      spv::OpSelect, type_uint_,
+      builder_->createBinOp(spv::OpUGreaterThanEqual, type_bool_, magnitude_bits,
+                            builder_->makeUintConstant(0x7F800000u)),
+      value_bits, result_bits);
 
   return builder_->createUnaryOp(spv::OpBitcast, type_float_, result_bits);
 }

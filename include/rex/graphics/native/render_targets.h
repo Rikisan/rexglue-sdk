@@ -196,10 +196,10 @@ class RenderTargets {
   // Into the submitter's open command buffer; `rect` in guest pixels, clipped
   // to the surface.
   void ClearColor(RenderTarget& target, const Rect& rect, const float color[4]);
-  void ClearDepthStencil(RenderTarget& target, const Rect& rect, float depth, uint32_t stencil);
+  bool ClearDepthStencil(RenderTarget& target, const Rect& rect, float depth, uint32_t stencil);
   void ClearColor(RenderTarget& target, const std::vector<Rect>& rects, const float color[4]);
   // `aspects`: depth, stencil or both.
-  void ClearDepthStencil(RenderTarget& target, const std::vector<Rect>& rects, float depth,
+  bool ClearDepthStencil(RenderTarget& target, const std::vector<Rect>& rects, float depth,
                          uint32_t stencil, VkImageAspectFlags aspects);
 
   // Moves the image to `layout` (a barrier even when it is already in it).

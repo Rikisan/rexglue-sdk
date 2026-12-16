@@ -74,6 +74,14 @@ REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_fifo_latest_ready, false, "UI/Vulk
                     "replaces it instead of being shown after it. Only when immediate, mailbox "
                     "and FIFO relaxed are not used");
 
+REXCVAR_DEFINE_STRING(vulkan_full_screen_exclusive, "disallowed", "UI/Vulkan",
+                      "VK_EXT_full_screen_exclusive mode of the swapchain (Windows): disallowed "
+                      "(the compositor keeps the display, safe with Windows HDR on), default "
+                      "(the driver may flip a fullscreen window directly, without the "
+                      "compositor's copy of every frame: faster on integrated GPUs at large "
+                      "outputs), auto (default unless Windows HDR is on for a display). Never "
+                      "with AMD FSR frame generation's swapchain");
+
 REXCVAR_DEFINE_BOOL(vulkan_semaphore_reuse_workaround, false, "UI/Vulkan",
                     "Wait for presentation queue idle before each frame to prevent semaphore "
                     "reuse. May fix rendering issues but causes significant performance loss.");
@@ -87,6 +95,60 @@ REXCVAR_DEFINE_DOUBLE(present_stats_interval, 0.0, "UI/Presenter",
 namespace rex {
 namespace ui {
 namespace vulkan {
+
+#if REX_PLATFORM_WIN32
+namespace {
+
+// Whether Windows HDR (advanced colour) is on for an active display path.
+bool AnyDisplayAdvancedColorEnabled() {
+  UINT32 path_count = 0, mode_count = 0;
+  if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) !=
+      ERROR_SUCCESS) {
+    return false;
+  }
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+  if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count,
+                         modes.data(), nullptr) != ERROR_SUCCESS) {
+    return false;
+  }
+  for (uint32_t i = 0; i < path_count; ++i) {
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO info = {};
+    info.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+    info.header.size = sizeof(info);
+    info.header.adapterId = paths[i].targetInfo.adapterId;
+    info.header.id = paths[i].targetInfo.id;
+    if (DisplayConfigGetDeviceInfo(&info.header) == ERROR_SUCCESS &&
+        info.advancedColorEnabled) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// vulkan_full_screen_exclusive for the swapchain (logged once a value).
+VkFullScreenExclusiveEXT GetFullScreenExclusive() {
+  const std::string mode = REXCVAR_GET(vulkan_full_screen_exclusive);
+  VkFullScreenExclusiveEXT result = VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
+  bool hdr = false;
+  if (mode == "default") {
+    result = VK_FULL_SCREEN_EXCLUSIVE_DEFAULT_EXT;
+  } else if (mode == "auto") {
+    hdr = AnyDisplayAdvancedColorEnabled();
+    result = hdr ? VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT : VK_FULL_SCREEN_EXCLUSIVE_DEFAULT_EXT;
+  }
+  static std::atomic<int> logged{-1};
+  if (logged.exchange(int(result)) != int(result)) {
+    REXLOG_INFO("VulkanPresenter: full screen exclusive {} (vulkan_full_screen_exclusive {}{})",
+                result == VK_FULL_SCREEN_EXCLUSIVE_DEFAULT_EXT ? "left to the driver"
+                                                                : "disallowed",
+                mode, mode == "auto" ? (hdr ? ", Windows HDR on" : ", Windows HDR off") : "");
+  }
+  return result;
+}
+
+}  // namespace
+#endif
 
 #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
 namespace {
@@ -1563,7 +1625,10 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   if (vulkan_device->extensions().ext_EXT_full_screen_exclusive) {
     full_screen_exclusive_info.sType = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT;
     full_screen_exclusive_info.pNext = nullptr;
-    full_screen_exclusive_info.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
+    // vulkan_full_screen_exclusive may leave it to the driver (no compositor
+    // copy a frame), never for AMD FSR frame generation's proxy swapchain.
+    full_screen_exclusive_info.fullScreenExclusive =
+        frame_generation ? VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT : GetFullScreenExclusive();
     swapchain_create_info.pNext = &full_screen_exclusive_info;
   }
 #endif

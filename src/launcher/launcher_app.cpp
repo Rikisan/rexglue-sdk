@@ -1202,9 +1202,6 @@ void LauncherApp::DrawFooter(ImDrawList* draw_list, const ImVec2& display) {
 //------------------------------------------------------------------------------
 
 std::vector<Choice> LauncherApp::ChoicesFor(const Row& row) const {
-  if (row.source.empty()) {
-    return row.choices;
-  }
   auto size_text = [](int width, int height) {
     return fmt::format("{} \xC3\x97 {}", width, height);
   };
@@ -1255,7 +1252,8 @@ std::vector<Choice> LauncherApp::ChoicesFor(const Row& row) const {
   } else {
     choices = row.choices;
   }
-  // A value the list doesn't have (written by hand, another monitor) stays a choice.
+  // A value the list doesn't have (written by hand, another monitor, a ratio such as "43:18" in
+  // display_aspect) stays a choice, in a fixed list as well.
   const size_t index = size_t(&row - manifest_.rows.data());
   if (index < states_.size()) {
     const ValueText& current = states_[index].current;

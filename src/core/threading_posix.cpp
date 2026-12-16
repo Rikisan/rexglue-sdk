@@ -30,6 +30,8 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 #include <cstdio>
 
 #include <fcntl.h>
+#include <mach/mach.h>
+#include <mach/thread_switch.h>
 #endif
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -186,7 +188,12 @@ uint32_t current_thread_system_id() {
 }
 
 void MaybeYield() {
+#if defined(__APPLE__)
+  // sched_yield on macOS also drops the caller's priority for a while.
+  thread_switch(MACH_PORT_NULL, SWITCH_OPTION_NONE, 0);
+#else
   sched_yield();
+#endif
   __sync_synchronize();
 }
 

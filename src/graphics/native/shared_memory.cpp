@@ -252,13 +252,8 @@ bool NativeSharedMemory::UploadRanges(
     uint32_t upload_range_length = upload_range.second;
     if (upload_range_length && !REXCVAR_GET(gpu_allow_invalid_upload_range)) {
       // Pages the guest can't access (an invalid fetch constant, for instance).
-      uint32_t range_start_address = upload_range_start << page_size_log2();
-      uint32_t range_last_address = (upload_range_start + upload_range_length - 1)
-                                    << page_size_log2();
-      if (memory().GetPhysicalHeap()->QueryRangeAccess(range_start_address, range_start_address) ==
-              rex::memory::PageAccess::kNoAccess ||
-          memory().GetPhysicalHeap()->QueryRangeAccess(range_last_address, range_last_address) ==
-              rex::memory::PageAccess::kNoAccess) {
+      if (!IsHostPageGuestAccessible(upload_range_start) ||
+          !IsHostPageGuestAccessible(upload_range_start + upload_range_length - 1)) {
         REXGPU_ERROR("Native renderer: invalid shared memory upload range {:08X} length {:08X}",
                      upload_range_start, upload_range_length);
         successful = false;

@@ -2,6 +2,7 @@
 
 # Core UI sources
 set(REXUI_CORE_SOURCES
+    display_aspect.cpp
     displays.cpp
     graphics_upload_buffer_pool.cpp
     gpu_trace_replay.cpp
@@ -15,6 +16,7 @@ set(REXUI_CORE_SOURCES
     presenter.cpp
     renderdoc_api.cpp
     sdl_virtual_key.cpp
+    shader_compile_activity.cpp
     window.cpp
     window_sdl.cpp
     windowed_app.cpp
@@ -31,6 +33,7 @@ set(REXUI_OVERLAY_SOURCES
     overlay/console_overlay.cpp
     overlay/console_commands.cpp
     overlay/settings_overlay.cpp
+    overlay/shader_compile_indicator.cpp
 )
 
 # Vulkan UI backend

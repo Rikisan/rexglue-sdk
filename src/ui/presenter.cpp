@@ -23,6 +23,9 @@
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/platform.h>
+#include <rex/ui/display_aspect.h>
+#include <rex/ui/flags.h>
+#include <rex/ui/guest_output_liveness.h>
 #include <rex/ui/image_decode.h>
 #include <rex/ui/presenter.h>
 #include <rex/ui/window.h>
@@ -528,6 +531,18 @@ void Presenter::PaintFromUIThread(bool force_paint) {
   if (ui_thread_paint_requested_.exchange(false, std::memory_order_relaxed)) {
     do_paint = true;
   }
+  const bool paint_urgent =
+      force_paint || ui_thread_paint_urgent_.exchange(false, std::memory_order_relaxed);
+  // A repaint only the UI asked for, while guest frames keep coming, would present the same guest
+  // frame again and run its whole output chain (upscalers too) once more; the next guest frame
+  // paints the UI with it.
+  bool ui_only_paint_waits = false;
+  if (do_paint && draw_ui && !paint_urgent && paint_mode_ == PaintMode::kUIThreadOnRequest &&
+      surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable &&
+      IsGuestOutputLiveNow()) {
+    do_paint = false;
+    ui_only_paint_waits = true;
+  }
   PaintResult paint_result = PaintResult::kNotPresented;
   bool request_repaint_at_tick = false;
   bool request_repaint_immediately = false;
@@ -632,6 +647,11 @@ void Presenter::PaintFromUIThread(bool force_paint) {
   if (request_repaint_at_tick || request_repaint_immediately) {
     RequestPaintOrConnectionRecoveryViaWindow(request_repaint_immediately);
   }
+  if (ui_only_paint_waits && paint_mode_ != PaintMode::kNone) {
+    // Asked again so the UI goes on alone once guest frames stop.
+    WaitForUIOnlyPaintFromUIThread();
+    window_->RequestPaint();
+  }
 }
 
 // present_screenshot_request: a changed value saves the latest guest output
@@ -673,6 +693,27 @@ bool Presenter::RefreshGuestOutput(
       guest_output_properties_[guest_output_mailbox_writable_];
   writable_properties.frontbuffer_width = frontbuffer_width;
   writable_properties.frontbuffer_height = frontbuffer_height;
+  // A title drawing its frames for another shape than the video mode's (display_aspect.h) is
+  // shown at that shape; the frame itself, and everything drawn into it, stays as it is.
+  const display_aspect::Ratio title_frame_aspect = display_aspect::GetTitleFrameAspect();
+  if (title_frame_aspect.valid()) {
+    display_aspect_ratio_x = title_frame_aspect.x;
+    display_aspect_ratio_y = title_frame_aspect.y;
+  } else if (uint64_t(display_aspect_ratio_x) * 3 > uint64_t(display_aspect_ratio_y) * 4 &&
+             uint64_t(display_aspect_ratio_x) * 9 != uint64_t(display_aspect_ratio_y) * 16) {
+    // A widescreen video mode of another shape (a wide `resolution` reports one, 3440x1440 as
+    // 1920x802): the game is only told it is widescreen and draws 16:9, as for every console mode.
+    // Shown at the mode's shape it would be stretched.
+    if (!wide_video_mode_logged_) {
+      wide_video_mode_logged_ = true;
+      REXLOG_INFO(
+          "Presenter: video mode {}x{} is widescreen but not 16:9; the game's picture is shown "
+          "16:9 (display_aspect widens games that support it)",
+          display_aspect_ratio_x, display_aspect_ratio_y);
+    }
+    display_aspect_ratio_x = 16;
+    display_aspect_ratio_y = 9;
+  }
   writable_properties.display_aspect_ratio_x = display_aspect_ratio_x;
   writable_properties.display_aspect_ratio_y = display_aspect_ratio_y;
   writable_properties.is_8bpc = false;
@@ -803,6 +844,33 @@ void Presenter::PublishGuestOutput() {
     // currently not accessible to the host presentation.
     guest_output_mailbox_writable_ = (3 - last_acquired - guest_output_mailbox_writable_) % 3;
   }
+  last_guest_output_publish_.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                                   std::memory_order_relaxed);
+}
+
+bool Presenter::IsGuestOutputLiveNow() const {
+  using Clock = std::chrono::steady_clock;
+  const Clock::time_point last(
+      Clock::duration(last_guest_output_publish_.load(std::memory_order_relaxed)));
+  return IsGuestOutputLive(Clock::now(), last);
+}
+
+void Presenter::WaitForUIOnlyPaintFromUIThread() {
+  using Clock = std::chrono::steady_clock;
+  double rate = window_ ? window_->GetDisplayRefreshRate() : 0.0;
+  if (!(rate > 0.0)) {
+    rate = 60.0;
+  }
+  Clock::time_point deadline =
+      Clock::now() + std::chrono::duration_cast<Clock::duration>(
+                         std::chrono::duration<double>(1.0 / std::max(rate, 1.0)));
+  const Clock::time_point stale =
+      Clock::time_point(Clock::duration(last_guest_output_publish_.load(std::memory_order_relaxed))) +
+      kGuestOutputLiveWindow;
+  deadline = std::min(deadline, stale);
+  std::unique_lock<std::mutex> lock(ui_only_paint_wait_mutex_);
+  ui_only_paint_wait_condition_.wait_until(
+      lock, deadline, [this] { return ui_thread_paint_urgent_.load(std::memory_order_relaxed); });
 }
 
 void Presenter::PaintGuestOutput() {
@@ -1533,6 +1601,10 @@ Presenter::PaintMode Presenter::GetDesiredPaintModeFromUIThread(bool is_paintabl
     // paint in the UI thread.
     return PaintMode::kUIThreadOnRequest;
   }
+  if (IsFrameGenerationActive()) {
+    // Frame generation has always been presented from the UI thread; keep it there.
+    return PaintMode::kUIThreadOnRequest;
+  }
   // Only the guest output needs to be drawn - let the guest output thread
   // present immediately for a lower latency.
   return PaintMode::kGuestOutputThreadImmediately;
@@ -1599,6 +1671,10 @@ void Presenter::UpdateSurfacePaintConnectionFromUIThread(bool* repaint_needed_ou
           surface_paint_connection_has_implicit_vsync_ = is_vsync_implicit;
           surface_width_in_paint_connection_ = surface_width;
           surface_height_in_paint_connection_ = surface_height;
+          // display_aspect = auto follows it (or `resolution` in borderless fullscreen).
+          display_aspect::SetOutputSize(
+              surface_width, surface_height,
+              window_ && window_->IsFullscreen() && !REXCVAR_GET(fullscreen_exclusive));
           if (!is_reconnect && repaint_needed_out) {
             *repaint_needed_out = true;
           }
@@ -1628,6 +1704,13 @@ bool Presenter::RequestPaintOrConnectionRecoveryViaWindow(bool force_ui_thread_p
   // theoretically. For safety, check whether the window exists unconditionally.
   assert_not_null(window_);
   assert_not_null(surface_);
+  if (force_ui_thread_paint_tick) {
+    {
+      std::lock_guard<std::mutex> lock(ui_only_paint_wait_mutex_);
+      ui_thread_paint_urgent_.store(true, std::memory_order_relaxed);
+    }
+    ui_only_paint_wait_condition_.notify_all();
+  }
   if (ui_thread_paint_requested_.exchange(true, std::memory_order_relaxed)) {
     // Invalidation pending already, no need to do it twice.
     return false;

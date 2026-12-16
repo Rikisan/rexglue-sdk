@@ -52,6 +52,7 @@ class FrameStats {
     double seconds = 0;
     double fps = 0;
     double average_ms = 0;
+    double p50_ms = 0;
     double p95_ms = 0;
     double p99_ms = 0;
     double max_ms = 0;
@@ -110,6 +111,8 @@ class FrameStats {
       size_t index = size_t(p * double(frame_ms_.size() - 1) + 0.5);
       return frame_ms_[std::min(index, frame_ms_.size() - 1)];
     };
+    const size_t middle = summary.frames / 2;
+    summary.p50_ms = (frame_ms_[(summary.frames - 1) / 2] + frame_ms_[middle]) * 0.5;
     summary.p95_ms = percentile(0.95);
     summary.p99_ms = percentile(0.99);
     summary.max_ms = frame_ms_.back();
@@ -137,9 +140,9 @@ class FrameStats {
   static std::string Format(const Summary& s) {
     return fmt::format(
         "{} frames in {:.1f} s, {:.1f} fps; frame time avg {:.2f} ms, p95 {:.2f}, p99 {:.2f}, "
-        "max {:.2f}; {} over 16.7 ms, {} over 33.3 ms",
+        "max {:.2f}; {} over 16.7 ms, {} over 33.3 ms; p50 {:.2f} ms",
         s.frames, s.seconds, s.fps, s.average_ms, s.p95_ms, s.p99_ms, s.max_ms, s.over_16_7_ms,
-        s.over_33_3_ms);
+        s.over_33_3_ms, s.p50_ms);
   }
 
   // The renderer's line: per frame, its graphics card time (and its share of

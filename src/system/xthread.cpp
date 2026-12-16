@@ -1191,7 +1191,8 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable, uint64_t in
     }
   } else {
     if (delay_us == 0) {
-      if (priority_ <= rex::thread::ThreadPriority::kBelowNormal) {
+      // Guest increment scale (0 = normal), not host ThreadPriority (kBelowNormal is 8 on POSIX).
+      if (priority_ < 0) {
         zero_delays_in_row = 0;
         rex::thread::Sleep(std::chrono::microseconds(100));
       } else {

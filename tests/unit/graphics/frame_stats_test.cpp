@@ -26,6 +26,7 @@ TEST_CASE("Frame stats summarize steady 60 fps", "[graphics][frame-stats]") {
   CHECK(s.frames == 600);
   CHECK(s.fps == Approx(60.0));
   CHECK(s.average_ms == Approx(16.667).epsilon(0.001));
+  CHECK(s.p50_ms == Approx(16.667).epsilon(0.001));
   CHECK(s.p99_ms == Approx(16.667).epsilon(0.001));
   // Jitter within a millisecond of a refresh is not a late frame.
   CHECK(s.over_16_7_ms == 0);
@@ -48,6 +49,7 @@ TEST_CASE("Frame stats count late frames and tail percentiles", "[graphics][fram
   CHECK(s.over_16_7_ms == 10);
   CHECK(s.over_33_3_ms == 1);
   CHECK(s.max_ms == 100.0);
+  CHECK(s.p50_ms == Approx(16.7));
   CHECK(s.p95_ms == Approx(33.3));
   CHECK(s.p99_ms == Approx(33.3));
   CHECK(FrameStats::Format(s).find("100 frames") == 0);

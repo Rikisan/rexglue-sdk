@@ -37,6 +37,7 @@
 #include <rex/thread/mutex.h>
 #include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/d3d12/d3d12_util.h>
+#include <rex/ui/shader_compile_activity.h>
 
 REXCVAR_DEFINE_BOOL(d3d12_bindless, true, "GPU/D3D12", "Use bindless resources where available")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -2058,6 +2059,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
     REXGPU_ERROR("IssueSwap: presenter is null");
     return;
   }
+  ui::NoteShaderCompileActivity(pipeline_cache_->IsCreatingPipelines());
 
   // In case the swap command is the only one in the frame.
   if (!BeginSubmission(true)) {

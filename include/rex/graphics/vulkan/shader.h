@@ -24,6 +24,9 @@ class VulkanShader : public SpirvShader {
    public:
     explicit VulkanTranslation(VulkanShader& shader, uint64_t modification)
         : SpirvTranslation(shader, modification) {}
+    VulkanTranslation(VulkanShader& shader, uint64_t modification,
+                      TextureFormatSpecialization texture_formats)
+        : SpirvTranslation(shader, modification, texture_formats) {}
     ~VulkanTranslation() override;
 
     VkShaderModule GetOrCreateShaderModule();

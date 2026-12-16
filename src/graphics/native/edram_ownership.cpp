@@ -26,6 +26,11 @@ Rect SurfaceRect(const EdramTarget& target) {
   return {0, 0, int32_t(target.surface.width), int32_t(target.surface.height)};
 }
 
+bool Intersects(const Rect& a, const Rect& b) {
+  return std::max(a.left, b.left) < std::min(a.right, b.right) &&
+         std::max(a.top, b.top) < std::min(a.bottom, b.bottom);
+}
+
 // Whether the target's cells can be told by one raw value (clears instead of
 // transfers).
 bool HasRawCells(const EdramTarget& target) {
@@ -167,9 +172,24 @@ EdramTarget* EdramOwnership::CopyWith(uint32_t tile, uint32_t parts, const Edram
   return nullptr;
 }
 
-void EdramOwnership::Written(EdramTarget& target, const Rect& rect, uint32_t parts) {
+std::optional<uint8_t> EdramTarget::GetUniformStencil(const Rect& rect) const {
+  if (uniform_stencil && !rect.empty() && rect.left >= uniform_stencil->rect.left &&
+      rect.top >= uniform_stencil->rect.top && rect.right <= uniform_stencil->rect.right &&
+      rect.bottom <= uniform_stencil->rect.bottom) {
+    return uniform_stencil->value;
+  }
+  return std::nullopt;
+}
+
+void EdramOwnership::Written(EdramTarget& target, const Rect& rect, uint32_t parts,
+                              bool stencil_keeps_value) {
   const uint32_t edram_tile_count = tile_count();
   const uint32_t cell_parts = CellParts(target, parts);
+  const bool writes_stencil = target.depth && (parts & kEdramPartStencil);
+  if (writes_stencil && !stencil_keeps_value && target.uniform_stencil &&
+      Intersects(target.uniform_stencil->rect, rect)) {
+    target.uniform_stencil.reset();
+  }
   // Nothing changed hands since a write of these parts over a rectangle
   // containing this one: the copies are as that write left them, and its
   // uniform tiles there are already forgotten (Cleared, the only other
@@ -185,7 +205,7 @@ void EdramOwnership::Written(EdramTarget& target, const Rect& rect, uint32_t par
   if (parts & kEdramPartMain) {
     target.uniform.Forget(0, target.surface, rect, edram_tile_count);
   }
-  if (target.depth && (parts & kEdramPartStencil)) {
+  if (writes_stencil) {
     target.uniform.Forget(1, target.surface, rect, edram_tile_count);
   }
   if (!cell_parts || !edram_tile_count) {
@@ -229,8 +249,22 @@ void EdramOwnership::Written(EdramTarget& target, const Rect& rect, uint32_t par
 
 void EdramOwnership::Cleared(EdramTarget& target, const Rect& rect, uint32_t parts,
                              uint32_t raw) {
+  const bool clears_stencil = target.depth && (parts & kEdramPartStencil);
+  const uint8_t stencil = uint8_t(raw & 0xFF);
+  const auto previous_stencil = target.uniform_stencil;
   // Partly covered tiles hold mixed values: only whole ones become uniform.
   Written(target, rect, parts);
+  if (clears_stencil) {
+    const Rect surface = SurfaceRect(target);
+    Rect known{std::max(surface.left, rect.left), std::max(surface.top, rect.top),
+               std::min(surface.right, rect.right), std::min(surface.bottom, rect.bottom)};
+    if (!known.empty()) {
+      if (previous_stencil && previous_stencil->value == stencil) {
+        known = RememberedRect(previous_stencil->rect, known);
+      }
+      target.uniform_stencil = EdramTarget::UniformStencil{known, stencil};
+    }
+  }
   // The uniform tiles set below: the next write must forget them, not take
   // Written's fast path.
   target.written_generation = UINT64_MAX;
@@ -436,6 +470,14 @@ void EdramOwnership::TransferOrClear(EdramTarget& dst, const EdramTarget& src,
   // A colour destination takes the whole cell.
   const bool want_high = !dst.depth || (needed & kEdramPartMain);
   const bool want_low = !dst.depth || (needed & kEdramPartStencil);
+  auto forget_stencil = [&](const std::vector<Rect>& rects, std::optional<uint8_t> value) {
+    if (dst.depth && want_low && dst.uniform_stencil && value != dst.uniform_stencil->value &&
+        std::any_of(rects.begin(), rects.end(), [&](const Rect& rect) {
+          return Intersects(rect, dst.uniform_stencil->rect);
+        })) {
+      dst.uniform_stencil.reset();
+    }
+  };
   clear_tiles_.clear();
   pass_tiles_.clear();
   for (uint32_t tile : tiles) {
@@ -454,6 +496,7 @@ void EdramOwnership::TransferOrClear(EdramTarget& dst, const EdramTarget& src,
     op.parts = dst.depth ? needed : kEdramPartMain;
     op.raw = raw;
     TileRects(dst.surface, clear_tiles_, clip, edram_tile_count, op.rects);
+    forget_stencil(op.rects, uint8_t(raw & 0xFF));
     if (!dst.depth) {
       dst.uniform.Set(0, clear_tiles_, raw);
     } else {
@@ -504,6 +547,8 @@ void EdramOwnership::TransferOrClear(EdramTarget& dst, const EdramTarget& src,
   }
   if (needed & kEdramPartStencil) {
     (low_all ? clear_parts : pass_parts) |= kEdramPartStencil;
+    forget_stencil(transfer.rects, low_all ? std::optional<uint8_t>(uint8_t(raw & 0xFF))
+                                          : std::nullopt);
   }
   std::vector<Rect> rects = transfer.rects;
   if (pass_parts) {

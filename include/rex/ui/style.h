@@ -65,6 +65,15 @@ struct DebugOverlayStyle {
   ImVec4 muted_text{1.00f, 1.00f, 1.00f, 0.50f};
 };
 
+/// The shader compilation indicator's text, centred near the bottom. A title may translate label.
+struct ShaderCompileStyle {
+  const char* label = "Compiling shaders...";
+  ImVec4 text{1.00f, 1.00f, 1.00f, 0.65f};
+  ImVec4 shadow{0.00f, 0.00f, 0.00f, 0.55f};
+  /// Gap below the text, as a fraction of the screen height.
+  float bottom_margin = 0.05f;
+};
+
 struct SettingsStyle {
   ImVec4 warning{1.00f, 0.80f, 0.20f, 1.00f};
   /// Cvar lifecycle badges: [live], [restart], [init-only].
@@ -80,6 +89,7 @@ struct Style {
   ConsoleStyle console;
   DebugOverlayStyle debug;
   SettingsStyle settings;
+  ShaderCompileStyle shader_compile;
 };
 
 }  // namespace rex::ui

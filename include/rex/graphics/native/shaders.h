@@ -98,6 +98,11 @@ class Shaders {
                                                     bool allow_async = false,
                                                     uint32_t wait_ms = 0,
                                                     bool* pending_out = nullptr);
+  // Runtime-only variants with exact per-fetch formats. Their modules use the
+  // original shader's binding layout and are kept alive with its translations.
+  VkShaderModule GetTextureFormatVariant(vulkan::VulkanShader& shader, uint64_t modification,
+                                         SpirvShader::TextureFormatSpecialization formats,
+                                         bool geometry);
   // Translations made in parallel now, one thread per shader at a time (each
   // with its own translator), as the SDK's backends do with stored ones.
   void TranslateBatch(const std::vector<std::pair<vulkan::VulkanShader*, uint64_t>>& translations);
@@ -112,6 +117,9 @@ class Shaders {
   // Translates and creates the module, with the given translator.
   static bool TranslateNow(SpirvShaderTranslator& translator,
                            vulkan::VulkanShader::VulkanTranslation& translation);
+  vulkan::VulkanShader::VulkanTranslation* Translate(
+      vulkan::VulkanShader::VulkanTranslation* translation, bool allow_async, uint32_t wait_ms,
+      bool* pending_out);
   void WorkerMain();
   void StopWorker();
 
@@ -139,11 +147,22 @@ class Shaders {
   std::mutex jobs_mutex_;
   std::condition_variable jobs_cv_;
   std::deque<TranslationJob> jobs_;
+  std::deque<TranslationJob> texture_format_jobs_;
   bool worker_busy_ = false;
   bool worker_exit_ = false;
   std::condition_variable done_cv_;
   // Per xenos::ShaderType (vertex, pixel), by the XXH3 of the microcode.
   std::unordered_map<uint64_t, std::unique_ptr<vulkan::VulkanShader>> shaders_[2];
+  struct TextureFormatVariant {
+    uint64_t modification;
+    SpirvShader::TextureFormatSpecialization formats;
+    uint32_t observations = 0;
+    std::unique_ptr<vulkan::VulkanShader::VulkanTranslation> translation;
+  };
+  std::unordered_map<const vulkan::VulkanShader*, std::vector<TextureFormatVariant>>
+      texture_format_variants_;
+  // Keep capacity for full-screen passes even when a title has many materials.
+  uint32_t texture_format_budget_[2] = {32, 96};
   // The last load from each microcode address; cleared with shaders_.
   ShaderLoadMemo<vulkan::VulkanShader> load_memo_;
   string::StringBuffer ucode_disasm_buffer_;

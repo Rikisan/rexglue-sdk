@@ -303,6 +303,11 @@ void PipelineCache::AwaitCreationQueue() {
       lock, [this]() { return creation_queue_.empty() && !creation_threads_busy_; });
 }
 
+bool PipelineCache::IsCreatingShaders() {
+  std::lock_guard<std::mutex> lock(creation_mutex_);
+  return !creation_queue_.empty() || creation_threads_busy_;
+}
+
 void PipelineCache::CreationThread() {
   while (true) {
     CreationJob job;

@@ -1044,6 +1044,11 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       XE_UI_VULKAN_FEATURE_2(features_1_2, scalarBlockLayout);
       XE_UI_VULKAN_FEATURE_2(features_1_2, hostQueryReset);
       XE_UI_VULKAN_FEATURE_2(features_1_2, shaderFloat16);
+      if (properties.vendorID == 0x8086 &&
+          properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+        XE_UI_VULKAN_FEATURE_2(features_1_2, storageBuffer8BitAccess);
+        XE_UI_VULKAN_FEATURE_2(features_1_2, uniformAndStorageBuffer8BitAccess);
+      }
     }
   } else {
     if (ext_1_2_KHR_sampler_mirror_clamp_to_edge) {

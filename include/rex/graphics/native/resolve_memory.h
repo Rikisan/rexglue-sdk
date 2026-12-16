@@ -110,17 +110,26 @@ class ResolveMemory {
   // Records a prepared copy reading `view` (a 2D view of a single-sampled
   // image of the target's host format, the copy's pixel (x, y) at its texel
   // (x, y), at least the copy's size, in the shader read-only layout).
+  // scale4 above kScale4Min (a raw colour copy only): the image at that
+  // resolution scale, the copy's pixel (x, y) at host texel (x, y) scaled, as
+  // the target held it (a resolve image the copy went into from the origin).
   bool ExecuteDeferred(const DeferredWrite& write, VkImageView view, uint32_t view_width,
-                       uint32_t view_height);
+                       uint32_t view_height, uint32_t scale4 = kScale4Min);
+  struct StencilSnapshot {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    // Zero for a buffered snapshot, otherwise one plus the known byte.
+    uint32_t uniform_byte_plus_one = 0;
+    explicit operator bool() const { return buffer != VK_NULL_HANDLE || uniform_byte_plus_one; }
+  };
   // Depth: the target's stencil over a prepared copy (from its (0, 0), one
-  // sample, at 1x) kept for later, in a buffer of the destination's (kept
-  // between resolves there; the previous snapshot is done with). Outside the
-  // draws' render pass; VK_NULL_HANDLE if it can't be.
-  VkBuffer SnapshotStencil(RenderTarget& source, const DeferredWrite& write, uint32_t dest_base);
+  // sample, at 1x) kept for later. The previous snapshot at this destination
+  // has been consumed or superseded.
+  StencilSnapshot SnapshotStencil(RenderTarget& source, const DeferredWrite& write,
+                                  uint32_t dest_base);
   // A prepared depth copy from the texture the resolve pass drew it into
   // (`view`, R32 float, in the shader read layout) and that snapshot.
   bool ExecuteDeferredDepth(const DeferredWrite& write, VkImageView view, uint32_t view_width,
-                            uint32_t view_height, VkBuffer stencil);
+                            uint32_t view_height, StencilSnapshot stencil, uint32_t first_row = 0);
 
  private:
   // The direct shader over the copy (8x8 pixels a group) into the shared
@@ -129,6 +138,7 @@ class ResolveMemory {
   bool RecordDirect(const uint32_t (&constants)[12], uint32_t groups_x, uint32_t groups_y,
                     VkDescriptorSet source_set, VkDescriptorSet dest_set, VkPipeline pipeline,
                     uint32_t written_start, uint32_t written_length);
+  VkPipeline GetTextureWritePipeline(const DeferredWrite& write);
   struct Source {
     VkImageView depth_view = VK_NULL_HANDLE;
     VkImageView stencil_view = VK_NULL_HANDLE;
@@ -178,20 +188,24 @@ class ResolveMemory {
   // native_resolve_memory_lazy: converting copies from an image (the direct
   // layout).
   VkPipeline texture_write_pipeline_ = VK_NULL_HANDLE;
+  // Vector RGBA16F stores from the fixed16 and 7e3 EDRAM formats.
+  std::array<VkPipeline, 2> texture_write_rgba16f_pipelines_{};
   // native_resolve_memory_lazy, depth: the snapshot pipeline (the direct
   // layout); the write's set (texture, snapshot), layout, pipeline and pool;
   // the snapshot buffers by destination base.
   VkPipeline stencil_snapshot_pipeline_ = VK_NULL_HANDLE;
+  VkPipeline stencil_snapshot_byte_store_pipeline_ = VK_NULL_HANDLE;
   VkDescriptorSetLayout depth_write_set_layout_ = VK_NULL_HANDLE;
   VkPipelineLayout depth_write_layout_ = VK_NULL_HANDLE;
   VkPipeline depth_write_pipeline_ = VK_NULL_HANDLE;
+  VkPipeline uniform_stencil_depth_write_pipeline_ = VK_NULL_HANDLE;
   VkDescriptorPool depth_write_pool_ = VK_NULL_HANDLE;
-  struct StencilSnapshot {
+  struct StencilSnapshotBuffer {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkDeviceSize size = 0;
   };
-  std::unordered_map<uint32_t, StencilSnapshot> stencil_snapshots_;
+  std::unordered_map<uint32_t, StencilSnapshotBuffer> stencil_snapshots_;
   uint64_t direct_resolves_ = 0;
   // The SDK's copy shaders: set 0 the EDRAM buffer, set 1 the destination.
   VkPipelineLayout copy_layout_ = VK_NULL_HANDLE;

@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -41,6 +42,7 @@
 #include <rex/ui/vulkan/util.h>
 
 REXCVAR_DECLARE(bool, native_sample_resolved_images);
+REXCVAR_DECLARE(bool, native_bind_full_scaled_resolve);
 
 REXCVAR_DEFINE_BOOL(native_resolve_into_textures, true, "GPU",
                     "Native renderer at resolution scale 1: a resolve is also copied into the "
@@ -74,6 +76,30 @@ REXCVAR_DEFINE_BOOL(native_resolve_memory_lazy, false, "GPU",
                     "(a texture load, vertices, "
                     "memexport), before another resolve over it, or a few frames on; not at "
                     "all when the next resolve writes the same range again. Off: written at once")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_resolve_trim_overwritten_depth, true, "GPU",
+                    "With lazy resolve writes, skip fully overwritten tiled rows when an "
+                    "RGBA16F resolve from a fixed16 target replaces the start of a deferred "
+                    "depth resolve.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_resolve_drop_covered_writes, true, "GPU",
+                    "With lazy resolve writes, drop any deferred write that lies inside the "
+                    "range a later 1x resolve writes completely (whole pitch rows from the "
+                    "start, 32-row multiples), in any format; and keep a 1x RGBA8 resolve that "
+                    "replaces a deferred depth write deferred too, instead of writing it at once.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_resolve_memory_lazy_scaled, true, "GPU",
+                    "With native_resolve_memory_lazy, at a resolution scale above 1: a raw "
+                    "single-sampled colour resolve into its own format writes the guest memory "
+                    "later, from the scaled resolve image it went into (the same pixels the "
+                    "target held), on the same terms as at 1x (when something requests that "
+                    "memory, before another resolve over it, or after three frames; not at all "
+                    "when a later resolve writes the same range or all of it). Other resolves "
+                    "are written at once, as before. Off: all at once")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_resolve_skip_overwritten_depth, true, "GPU",
+                    "Drop a deferred depth write when a 1x RGBA8 resolve replaces every byte "
+                    "of the same full tiled range.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(native_resolve_front_buffer_present, true, "GPU",
                     "With native_resolve_into_textures: once the present has found a resolve at "
@@ -109,6 +135,13 @@ enum LogReason : uint32_t {
   kLogFrontBufferPresent = 1u << 9,
   // native_resolve_memory_lazy: a deferred write couldn't be done.
   kLogLazyLost = 1u << 10,
+  kLogTrimmedDepth = 1u << 11,
+  kLogOverwrittenDepth = 1u << 12,
+  kLogCoveredWrite = 1u << 13,
+  kLogLazyScaled = 1u << 14,
+  // native_resolve_memory_lazy_scaled: a deferred write from a resolve image
+  // about to change couldn't be done, and was dropped.
+  kLogLazyDropped = 1u << 15,
 };
 
 // Frames the present may go without finding a resolve at the front buffer
@@ -140,6 +173,21 @@ uint32_t HostSampleMask(uint32_t guest_mask, xenos::MsaaSamples msaa) {
 constexpr uint32_t kMaxDestSize = 8192;
 // CPU writes queued between two drops; past it, one range covers them.
 constexpr size_t kMaxQueuedCpuWrites = 256;
+
+// For 32/64 bpp tiled 2D copies, a full row of 32x32 macro tiles covers a
+// contiguous byte interval. Require the extent to begin at the encoded base.
+bool IsFullTiledResolveRange(const ResolveWriteCoverage& coverage, uint32_t start,
+                             uint32_t length, uint32_t bytes_per_pixel) {
+  const reg::RB_COPY_DEST_INFO dest_info{.value = coverage.dest_info};
+  draw_util::ResolveCopyDestCoordinateInfo coordinates;
+  coordinates.packed = coverage.pitch_and_offset;
+  return start == coverage.base && !(start & (xenos::kTextureSubresourceAlignmentBytes - 1)) &&
+         !dest_info.copy_dest_array && !coordinates.offset_x_div_8 &&
+         !coordinates.offset_y_div_8 && coverage.width_div_8 &&
+         coverage.width_div_8 == uint32_t(coordinates.pitch_aligned_div_32) * 4 &&
+         coverage.height_div_8 && !(coverage.height_div_8 & 3) &&
+         uint64_t(coverage.width_div_8) * coverage.height_div_8 * 64 * bytes_per_pixel == length;
+}
 
 }  // namespace
 
@@ -304,7 +352,38 @@ bool Resolver::IsPresentCandidate(uint32_t dest_base, uint64_t frame) const {
   return false;
 }
 
-bool Resolver::RecordDeferredWrite(const DeferredMemoryWrite& deferred) {
+bool Resolver::RecordDeferredWrite(const DeferredMemoryWrite& deferred, uint32_t first_row,
+                                   bool retry) {
+  const auto lost = [&]() {
+    ++stats_.lazy_lost;
+    if (retry) {
+      LogOnce(kLogLazyLost,
+              "a deferred resolve memory write failed; retained for retry "
+              "(native_resolve_memory_lazy)");
+    } else {
+      LogOnce(kLogLazyDropped,
+              "a deferred resolve memory write failed before its resolve image changed; "
+              "dropped (native_resolve_memory_lazy_scaled)");
+    }
+  };
+  if (deferred.image) {
+    // native_resolve_memory_lazy_scaled: from the scaled resolve image.
+    ResolvedTexture& image = *deferred.image;
+    bool recorded = false;
+    if (CommandRecorder* command_buffer =
+            submitter_->OpenOutsideRenderPass(RenderPassEnd::kResolve, GpuKind::kResolveMemory)) {
+      Transition(command_buffer, image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+      recorded = memory_pass_.ExecuteDeferred(deferred.write, image.view, image.host_width,
+                                              image.host_height, image.scale4);
+    }
+    if (!recorded) {
+      lost();
+      return false;
+    }
+    // The image needs no hold here: its last release destroys it only after
+    // the current submission, which has this write (MakeResolvedImage).
+    return true;
+  }
   uint32_t width = 0, height = 0;
   VkImageView view = texture_cache_ ? texture_cache_->PrepareResolveSnapshot(
                                           deferred.snapshot.get(), width, height)
@@ -313,19 +392,36 @@ bool Resolver::RecordDeferredWrite(const DeferredMemoryWrite& deferred) {
       view != VK_NULL_HANDLE &&
       (deferred.write.depth
            ? memory_pass_.ExecuteDeferredDepth(deferred.write, view, width, height,
-                                              deferred.stencil)
+                                              deferred.stencil, first_row)
            : memory_pass_.ExecuteDeferred(deferred.write, view, width, height));
   if (!recorded) {
-    ++stats_.lazy_lost;
-    LogOnce(kLogLazyLost,
-            "a deferred resolve memory write failed; retained for retry "
-            "(native_resolve_memory_lazy)");
+    lost();
     return false;
   }
   // A retired texture is no longer tracked by MarkAsUsed. Hold the lease
   // through GPU completion too, so eviction cannot destroy its recorded view.
   submitter_->DestroyAfter([snapshot = deferred.snapshot]() {});
   return true;
+}
+
+void Resolver::FlushDeferredWritesFromImage(const ResolvedTexture* image) {
+  bool any = false;
+  for (size_t i = 0; i < deferred_writes_.size();) {
+    if (deferred_writes_[i].image.get() != image) {
+      ++i;
+      continue;
+    }
+    // The image is about to change: a write that can't be made now would
+    // read other pixels later, so it goes either way.
+    if (RecordDeferredWrite(deferred_writes_[i], 0, false)) {
+      ++stats_.lazy_flushed_partial;
+    }
+    deferred_writes_.erase(deferred_writes_.begin() + ptrdiff_t(i));
+    any = true;
+  }
+  if (any) {
+    UpdateDeferredWritesPending();
+  }
 }
 
 void Resolver::UpdateDeferredWritesPending() {
@@ -671,12 +767,12 @@ VkImageView Resolver::GetSampledView(ResolvedTexture& texture, uint32_t host_swi
   return view;
 }
 
-void Resolver::DestroyLater(std::shared_ptr<ResolvedTexture> texture) {
+void Resolver::DestroyLater(std::shared_ptr<ResolvedTexture> texture, bool keep_spare) {
   // Lookups in its memory change (the caller began the change).
   NoteChange(texture->written_start, texture->written_end);
   Unindex(texture.get());
   // Dropping the map's lease does not destroy an image sampled by the cache.
-  if (texture_cache_ && texture_cache_->resolve_image_sharing_enabled())
+  if (keep_spare || (texture_cache_ && texture_cache_->resolve_image_sharing_enabled()))
     spare_images_.Keep(std::move(texture));
 }
 
@@ -693,19 +789,28 @@ ResolvedTexture* Resolver::GetTexture(uint32_t address, xenos::ColorFormat guest
   // the newest texels, which the guest memory holds too; barriers on the shared
   // image's tracked layout order the earlier readers.
   const bool leased = slot && slot.use_count() > 1;
+  // native_bind_full_scaled_resolve samples a complete 2x write's image as the
+  // texture itself, which needs the image's exact size: an address resolved at
+  // two sizes (a shadow map, then a smaller depth) keeps both in the pool
+  // instead of the larger one serving the smaller write.
+  const bool exact_size = complete_write && scale4 == 2 * kScale4Min &&
+                          (vk_format == VK_FORMAT_R8G8B8A8_UNORM ||
+                           vk_format == VK_FORMAT_R32_SFLOAT) &&
+                          REXCVAR_GET(native_bind_full_scaled_resolve);
   if (slot && (!leased || !complete_write) && (slot->serial || complete_write) &&
       slot->vk_format == vk_format && slot->scale4 == scale4 && slot->width >= width &&
-      slot->height >= height) {
+      slot->height >= height &&
+      (!exact_size || (slot->width == width && slot->height == height))) {
     slot->guest_format = guest_format;
     return slot.get();
   }
   if (slot) {
     if (leased) ++stats_.sharing_cow;
     // Recorded commands (this frame's draws, the present) may still use it.
-    DestroyLater(std::move(slot));
+    DestroyLater(std::move(slot), exact_size);
   }
   const bool sharing = texture_cache_ && texture_cache_->resolve_image_sharing_enabled();
-  auto texture = sharing ? spare_images_.Take(complete_write, [&](const ResolvedTexture& candidate) {
+  auto texture = (sharing || exact_size) ? spare_images_.Take(complete_write, [&](const ResolvedTexture& candidate) {
     return candidate.vk_format == vk_format && candidate.scale4 == scale4 &&
            candidate.width == width && candidate.height == height &&
            candidate.attachment == (pass_ready_ && pass_.CanDrawInto(vk_format));
@@ -925,6 +1030,27 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
   // recorded first (its other bytes stay). Traces read the memory as it is:
   // all first.
   size_t superseded_index = SIZE_MAX;
+  // native_resolve_drop_covered_writes: deferred writes inside this one's
+  // range, dropped once it is prepared.
+  std::vector<size_t> covered_indices;
+  const bool drop_covered = REXCVAR_GET(native_resolve_drop_covered_writes);
+  // native_resolve_fixed16_into_textures: a 16-bit fixed target converted into
+  // float16 of as many components (no exponent bias, swap or MSAA), which the
+  // pass may draw straight into its texture as the memory gets it.
+  bool fixed16_candidate = false;
+  std::optional<xenos::ColorRenderTargetFormat> fixed16_float16_format;
+  if (!is_depth && source->fixed16 && source->samples == VK_SAMPLE_COUNT_1_BIT &&
+      source->scale4 == kScale4Min && texture_cache_ &&
+      texture_cache_->resolve_fixed16_draw_enabled() &&
+      copy_control.copy_command == xenos::CopyCommand::kConvert) {
+    const auto candidate_dest = regs.Get<reg::RB_COPY_DEST_INFO>();
+    fixed16_float16_format = Fixed16ResolveFloat16Format(
+        xenos::ColorRenderTargetFormat(source->format), candidate_dest.copy_dest_format,
+        candidate_dest.copy_dest_exp_bias != 0, candidate_dest.copy_dest_swap != 0);
+    fixed16_candidate = fixed16_float16_format.has_value();
+  }
+  uint32_t trimmed_depth_rows = 0;
+  bool overwrites_depth = false;
   const bool trace_active = TraceWriter::active() != nullptr;
   const bool writes_memory =
       memory_pass_ready_ && (copy_control.copy_command == xenos::CopyCommand::kRaw ||
@@ -944,6 +1070,31 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
             overlap_info.copy_dest_base, overlap_info.copy_dest_coordinate_info.packed,
             uint32_t(overlap_info.coordinate_info.width_div_8), overlap_info.height_div_8,
             overlap_info.copy_dest_info.value};
+        const bool may_trim_depth =
+            !is_depth && copy_control.copy_command == xenos::CopyCommand::kConvert &&
+            source->scale4 == kScale4Min && source->samples == VK_SAMPLE_COUNT_1_BIT &&
+            source->fixed16 &&
+            source->format == uint32_t(xenos::ColorRenderTargetFormat::k_16_16_16_16) &&
+            overlap_info.copy_dest_info.copy_dest_format == ColorFormat::k_16_16_16_16_FLOAT &&
+            REXCVAR_GET(native_resolve_trim_overwritten_depth) &&
+            IsFullTiledResolveRange(coverage, new_start, overlap_info.copy_dest_extent_length, 8);
+        const bool may_overwrite_depth =
+            !is_depth && copy_control.copy_command != xenos::CopyCommand::kConvertTo1111 &&
+            source->scale4 == kScale4Min && source->samples == VK_SAMPLE_COUNT_1_BIT &&
+            source->vk_format == VK_FORMAT_R8G8B8A8_UNORM &&
+            overlap_info.copy_dest_info.copy_dest_format == ColorFormat::k_8_8_8_8 &&
+            REXCVAR_GET(native_resolve_skip_overwritten_depth) &&
+            IsFullTiledResolveRange(coverage, new_start, overlap_info.copy_dest_extent_length, 4);
+        // Every byte of its range written (from the start, whole rows of the
+        // pitch, whole 32-row tiles), so any older write inside it is dead.
+        const FormatInfo* dest_format_info =
+            FormatInfo::Get(uint32_t(overlap_info.copy_dest_info.copy_dest_format));
+        const bool covers_range =
+            drop_covered && dest_format_info &&
+            dest_format_info->block_width == 1 && dest_format_info->block_height == 1 &&
+            !(dest_format_info->bits_per_pixel & 7) &&
+            IsFullTiledResolveRange(coverage, new_start, overlap_info.copy_dest_extent_length,
+                                    dest_format_info->bits_per_pixel / 8);
         for (size_t i = 0; i < deferred_writes_.size();) {
           const ResolveMemory::DeferredWrite& write = deferred_writes_[i].write;
           const uint64_t write_end = uint64_t(write.written_start) + write.written_length;
@@ -958,6 +1109,37 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
             superseded_index = i++;
             continue;
           }
+          if (covers_range && write.written_start >= new_start && write_end <= new_end &&
+              !(may_overwrite_depth && write.depth) &&
+              !(may_trim_depth && write.depth)) {
+            covered_indices.push_back(i++);
+            continue;
+          }
+          if (may_overwrite_depth && write.depth && write.written_start == new_start &&
+              write_end == new_end &&
+              IsFullTiledResolveRange(write.coverage, write.written_start, write.written_length,
+                                      4)) {
+            overwrites_depth = true;
+            superseded_index = i++;
+            continue;
+          }
+          if (may_trim_depth && write.depth && write.written_start == new_start &&
+              write_end > new_end &&
+              IsFullTiledResolveRange(write.coverage, write.written_start, write.written_length,
+                                      4)) {
+            const uint32_t first_row =
+                (overlap_info.copy_dest_extent_length / (write.width * 4)) & ~31u;
+            if (first_row) {
+              // Keep the full snapshot until the replacement is recorded. Any
+              // overlap left at the start of the tail is written by both in order.
+              if (!RecordDeferredWrite(deferred_writes_[i], first_row)) {
+                return;
+              }
+              trimmed_depth_rows = first_row;
+              superseded_index = i++;
+              continue;
+            }
+          }
           if (!RecordDeferredWrite(deferred_writes_[i])) {
             return;  // Do not overwrite the retained pixels on failure.
           }
@@ -965,6 +1147,11 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
           deferred_writes_.erase(deferred_writes_.begin() + ptrdiff_t(i));
           if (superseded_index != SIZE_MAX && superseded_index > i) {
             --superseded_index;
+          }
+          for (size_t& covered_index : covered_indices) {
+            if (covered_index > i) {
+              --covered_index;
+            }
           }
         }
         UpdateDeferredWritesPending();
@@ -974,24 +1161,51 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
   ResolveMemory::DeferredWrite deferred_memory;
   // Depth too when the resolve pass draws it into its texture (the depth the
   // write is made from later; the stencil is kept aside).
+  // native_resolve_memory_lazy_scaled: at a resolution scale, a single-sampled
+  // colour copy too, later from its scaled resolve image (only a raw one into
+  // its own format gets one; the others are written at once, as before).
+  const bool may_defer_scaled =
+      source->scale4 != kScale4Min && !is_depth &&
+      source->samples == VK_SAMPLE_COUNT_1_BIT &&
+      REXCVAR_GET(native_resolve_memory_lazy_scaled) && !REXCVAR_GET(native_sample_resolved_images);
   const bool may_defer_memory =
       REXCVAR_GET(native_resolve_memory_lazy) && deferred_writes_allowed_ && !trace_active &&
-      texture_cache_ && (!is_depth || texture_cache_->resolve_depth_draw_enabled()) &&
-      source->scale4 == kScale4Min &&
-      REXCVAR_GET(native_resolve_into_textures) && !REXCVAR_GET(native_sample_resolved_images) &&
+      ((texture_cache_ && (!is_depth || texture_cache_->resolve_depth_draw_enabled()) &&
+        source->scale4 == kScale4Min && REXCVAR_GET(native_resolve_into_textures) &&
+        !REXCVAR_GET(native_sample_resolved_images)) ||
+       may_defer_scaled) &&
       (copy_control.copy_command == xenos::CopyCommand::kRaw ||
        copy_control.copy_command == xenos::CopyCommand::kConvert);
+  // The scaled resolve image the copy went into exactly from the origin, for
+  // a deferred write at a resolution scale.
+  std::shared_ptr<ResolvedTexture> scaled_snapshot_image;
+  uint32_t scaled_snapshot_right = 0, scaled_snapshot_bottom = 0;
   // The copy into the texture this resolve made as the target holds it (for
   // a deferred memory write to be done from it later).
   NativeTextureCache::ResolveCopy exact_copy_result = NativeTextureCache::ResolveCopy::kCount;
   NativeTextureCache::ResolveDestination exact_copy_destination;
+  // native_resolve_fixed16_into_textures: drawn into its float16 texture.
+  bool fixed16_drawn = false;
+  VkFormat fixed16_dest_format = VK_FORMAT_UNDEFINED;
   if (memory_pass_ready_ && (copy_control.copy_command == xenos::CopyCommand::kRaw ||
                              copy_control.copy_command == xenos::CopyCommand::kConvert ||
                              copy_control.copy_command == xenos::CopyCommand::kConvertTo1111)) {
     uint32_t written_start, written_length;
-    if (memory_pass_.Resolve(regs, memory, *source, written_start, written_length,
-                             may_defer_memory ? &deferred_memory : nullptr)) {
-      written_to_memory = true;
+    written_to_memory = memory_pass_.Resolve(
+        regs, memory, *source, written_start, written_length,
+        may_defer_memory ? &deferred_memory : nullptr);
+    if (written_to_memory &&
+        ((trimmed_depth_rows && !fixed16_candidate) || (overwrites_depth && !drop_covered)) &&
+        deferred_memory.valid) {
+      // Commit the replacement now, so a failed deferred write can still
+      // retry the old snapshot. The direct converting path remains available.
+      // (A 16-bit fixed one into float16 is written after its texture is
+      // drawn: deferred from the texture, or at once from the target, which
+      // holds the pixels until the clears below.)
+      written_to_memory = memory_pass_.ExecuteDeferred(deferred_memory, *source);
+      deferred_memory.valid = false;
+    }
+    if (written_to_memory) {
       // Valid and watched; textures loaded from it outdated.
       shared_memory_->RangeWrittenByGpu(written_start, written_length);
       // frame_stats_interval: whether anything reads these bytes.
@@ -1000,11 +1214,39 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
       memory_written_length_out = written_length;
     }
   }
+  if (!covered_indices.empty() && written_to_memory) {
+    // Last first, keeping the others' and superseded_index's positions.
+    std::sort(covered_indices.begin(), covered_indices.end(), std::greater<size_t>());
+    for (size_t covered_index : covered_indices) {
+      deferred_writes_.erase(deferred_writes_.begin() + ptrdiff_t(covered_index));
+      ++stats_.lazy_superseded;
+      if (superseded_index != SIZE_MAX && superseded_index > covered_index) {
+        --superseded_index;
+      }
+    }
+    UpdateDeferredWritesPending();
+    if (!(logged_ & kLogCoveredWrite)) {
+      logged_ |= kLogCoveredWrite;
+      REXGPU_INFO(
+          "Native renderer: first deferred resolve write dropped inside a later complete one "
+          "(native_resolve_drop_covered_writes)");
+    }
+  }
   if (superseded_index != SIZE_MAX) {
     if (written_to_memory) {
       deferred_writes_.erase(deferred_writes_.begin() + ptrdiff_t(superseded_index));
       ++stats_.lazy_superseded;
       UpdateDeferredWritesPending();
+      if (trimmed_depth_rows && !(logged_ & kLogTrimmedDepth)) {
+        logged_ |= kLogTrimmedDepth;
+        REXGPU_INFO("Native renderer: first deferred depth resolve trimmed by {} rows",
+                    trimmed_depth_rows);
+      }
+      if (overwrites_depth && !(logged_ & kLogOverwrittenDepth)) {
+        logged_ |= kLogOverwrittenDepth;
+        REXGPU_INFO("Native renderer: first completed colour resolve replaced a deferred depth "
+                    "write over the whole tiled range");
+      }
     } else {
       // A failed / unsupported new copy cannot supersede the old contents.
       return;
@@ -1121,8 +1363,13 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
       // normalized one), nor a raw copy into another format (memory: the
       // render target's bits; the image: its values converted).
       const xenos::ColorFormat dest_color_format = dest_info.copy_dest_format;
+      // native_resolve_fixed16_into_textures: a 16-bit fixed target converted
+      // into float16 of as many components, drawn by the pass straight into
+      // the texture as the memory write converts it (ResolvePass
+      // fixed16_to_float16), so the texture needn't be loaded from memory.
+      const bool fixed16_float16 = fixed16_candidate;
       const bool image_bits_match =
-          is_depth ||
+          is_depth || fixed16_float16 ||
           (!source->fixed16 && dest_color_format != ColorFormat::k_16 &&
            dest_color_format != ColorFormat::k_16_16 &&
            dest_color_format != ColorFormat::k_16_16_16_16 &&
@@ -1209,8 +1456,12 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
       // takes as the pass converts it is drawn by the pass straight into the
       // texture, without an image in between (at 1x nothing else reads a depth
       // one).
-      if (!drop && into_textures && written_to_memory && destination_sampled && is_depth &&
-          use_pass && pass_possible && texture_cache_->resolve_depth_draw_enabled()) {
+      // native_resolve_fixed16_into_textures: likewise for a 16-bit fixed
+      // colour resolve into float16 (not one the present may show).
+      if (!drop && into_textures && written_to_memory && destination_sampled &&
+          ((is_depth && texture_cache_->resolve_depth_draw_enabled()) ||
+           (fixed16_float16 && !present_candidate)) &&
+          use_pass && pass_possible) {
         const Rect draw_rect = ScaleRect(source_rect, source->scale4);
         const uint32_t draw_sample_mask = HostSampleMask(
             kSampleMasks[uint32_t(copy_control.copy_sample_select) & 7], source->msaa);
@@ -1226,15 +1477,32 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
               target.format = dest_format;
               target.width = image_width;
               target.height = image_height;
-              return pass_.DrawInto(*source, target, draw_rect, scale, draw_sample_mask);
+              return pass_.DrawInto(*source, target, draw_rect, scale, draw_sample_mask, 0, 0,
+                                    fixed16_float16);
             });
         if (result == NativeTextureCache::ResolveCopy::kCopied ||
             result == NativeTextureCache::ResolveCopy::kNotMarked) {
           exact_copy_result = result;
           exact_copy_destination = destination;
           drop = true;
-          ++stats_.depth_drawn;
+          if (is_depth) {
+            ++stats_.depth_drawn;
+          } else {
+            fixed16_drawn = true;
+            fixed16_dest_format = dest_format;
+          }
           ++stats_.into_textures[size_t(result)];
+          drop_earlier_image();
+        }
+      }
+      if (fixed16_float16 && !drop && destination_sampled) {
+        // Not drawn exactly: the texture is loaded from the memory, as before
+        // (the image the pass makes holds the values times the scale).
+        destination_sampled = false;
+        if (into_textures && written_to_memory && !present_candidate &&
+            !REXCVAR_GET(native_resolve_unsampled_images)) {
+          drop = true;
+          ++stats_.images_skipped;
           drop_earlier_image();
         }
       }
@@ -1267,6 +1535,10 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
       }
       bool copied = false;
       if (texture && !host.empty()) {
+        // A deferred write still to be made from this image first (a write
+        // over the same memory has flushed or dropped it already; this is for
+        // a copy whose memory write failed or was skipped).
+        FlushDeferredWritesFromImage(texture);
         if (use_pass) {
           copied = pass_.Draw(
               *source, *texture, host, scale,
@@ -1318,6 +1590,15 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
         texture->shareable_exact_copy = !is_depth && !use_pass && same_format && !multisampled &&
             source->scale4 == kScale4Min && host.left == 0 && host.top == 0 &&
             uint32_t(host.right) == texture->host_width && uint32_t(host.bottom) == texture->host_height;
+        if (may_defer_scaled && !is_depth && !use_pass && same_format && !multisampled &&
+            host.left == 0 && host.top == 0) {
+          if (auto found = textures_.find(ResolveImageKey(dest_base, dest_format));
+              found != textures_.end() && found->second.get() == texture) {
+            scaled_snapshot_image = found->second;
+            scaled_snapshot_right = uint32_t(host.right);
+            scaled_snapshot_bottom = uint32_t(host.bottom);
+          }
+        }
         texture->source_format = source->format;
         texture->source_fixed16 = !is_depth && source->fixed16;
         texture->dest_number = uint32_t(dest_info.copy_dest_number);
@@ -1376,21 +1657,65 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
   // native_resolve_memory_lazy: the memory write kept for later when the
   // texture now holds the target's pixels as they are, else done now (the
   // target still holds them: the clears come below).
+  if (deferred_memory.valid && source->scale4 != kScale4Min) {
+    // native_resolve_memory_lazy_scaled: a raw colour copy whose scaled image
+    // holds every pixel the write reads (from the origin, the write's whole
+    // size scaled), else at once from the target, as before.
+    if (scaled_snapshot_image && !deferred_memory.converting && !deferred_memory.depth &&
+        scaled_snapshot_right >= ScaleSize(deferred_memory.width, source->scale4) &&
+        scaled_snapshot_bottom >= ScaleSize(deferred_memory.height, source->scale4)) {
+      DeferredMemoryWrite deferred;
+      deferred.write = deferred_memory;
+      deferred.image = std::move(scaled_snapshot_image);
+      deferred.frame = frame;
+      deferred_writes_.push_back(std::move(deferred));
+      ++stats_.lazy_deferred;
+      UpdateDeferredWritesPending();
+      if (!(logged_ & kLogLazyScaled)) {
+        logged_ |= kLogLazyScaled;
+        REXGPU_INFO("Native renderer: first deferred resolve memory write from a scaled resolve "
+                    "image (native_resolve_memory_lazy_scaled), {}x{}",
+                    deferred_memory.width, deferred_memory.height);
+      }
+    } else {
+      memory_pass_.ExecuteDeferred(deferred_memory, *source);
+      ++stats_.lazy_written_at_once;
+    }
+    deferred_memory.valid = false;
+  }
   if (deferred_memory.valid) {
+    // native_resolve_fixed16_into_textures: the texture holds the float16
+    // values the memory gets; written from it as a float16 target's would be
+    // (the texture write's EDRAM format, bits 26-29, without the 16-bit fixed
+    // conversion: packHalf2x16 of exact float16 values).
+    const bool float16_snapshot = fixed16_drawn && deferred_memory.converting &&
+                                  !deferred_memory.depth;
+    const uint32_t original_edram_info = deferred_memory.constants[0];
+    if (float16_snapshot) {
+      deferred_memory.constants[0] =
+          WithResolveEdramFormat(deferred_memory.constants[0], *fixed16_float16_format);
+    }
     // Depth: the texture holds it as floats (R32); the stencil kept aside.
     std::shared_ptr<const void> snapshot =
         exact_copy_result == NativeTextureCache::ResolveCopy::kCopied &&
-                deferred_memory.depth == is_depth
+                deferred_memory.depth == is_depth &&
+                (!fixed16_drawn || float16_snapshot)
             ? texture_cache_->GetResolveSnapshot(
                   exact_copy_destination,
-                  deferred_memory.depth ? VK_FORMAT_R32_SFLOAT : source->vk_format,
+                  deferred_memory.depth ? VK_FORMAT_R32_SFLOAT
+                  : float16_snapshot    ? fixed16_dest_format
+                                        : source->vk_format,
                   deferred_memory.width, deferred_memory.height)
             : nullptr;
-    VkBuffer stencil = VK_NULL_HANDLE;
+    if (float16_snapshot && !snapshot) {
+      // Back to the target's own conversion for the write now.
+      deferred_memory.constants[0] = original_edram_info;
+    }
+    ResolveMemory::StencilSnapshot stencil;
     if (snapshot && deferred_memory.depth) {
       stencil = memory_pass_.SnapshotStencil(*source, deferred_memory,
                                              exact_copy_destination.base);
-      if (stencil == VK_NULL_HANDLE) {
+      if (!stencil) {
         snapshot = nullptr;
       }
     }
@@ -1432,12 +1757,13 @@ void Resolver::Resolve(const RegisterFile& regs, const memory::Memory& memory, u
       uint32_t depth_clear = regs[XE_GPU_REG_RB_DEPTH_CLEAR];
       render_targets_->Claim(*depth, rect, kEdramPartMain | kEdramPartStencil,
                              RenderTargets::ClaimCaller::kResolveClear);
-      render_targets_->ClearDepthStencil(
-          *depth, rect, DecodeDepth24(depth_clear >> 8, depth_info.depth_format),
-          depth_clear & 0xFF);
-      // Depth24 << 8 | stencil, as the cell.
-      render_targets_->edram().Cleared(*depth, rect, kEdramPartMain | kEdramPartStencil,
-                                       depth_clear);
+      if (render_targets_->ClearDepthStencil(
+              *depth, rect, DecodeDepth24(depth_clear >> 8, depth_info.depth_format),
+              depth_clear & 0xFF)) {
+        // Depth24 << 8 | stencil, as the cell.
+        render_targets_->edram().Cleared(*depth, rect, kEdramPartMain | kEdramPartStencil,
+                                         depth_clear);
+      }
     }
   }
 }

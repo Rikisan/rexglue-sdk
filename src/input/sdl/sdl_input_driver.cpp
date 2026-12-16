@@ -166,6 +166,7 @@ SDLInputDriver::SDLInputDriver(rex::ui::Window* window, size_t window_z_order)
       controllers_mutex_() {}
 
 SDLInputDriver::~SDLInputDriver() {
+  DetachFromWindow();
   StopHidWorker();
 }
 
@@ -192,27 +193,7 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
 
       // With an event watch we will always get notified, even if the event queue
       // is full, which can happen if another subsystem does not clear its events.
-      SDL_AddEventWatch(
-          [](void* userdata, SDL_Event* event) -> bool {
-            if (!userdata || !event) {
-              assert_always();
-              return false;
-            }
-
-            const auto type = event->type;
-            if (type < SDL_EVENT_JOYSTICK_AXIS_MOTION || type >= SDL_EVENT_FINGER_DOWN) {
-              return false;
-            }
-
-            // If another part of rex uses another SDL subsystem that generates
-            // events, this may seem like a bad idea. They will however not
-            // subscribe to controller events so we get away with that.
-            const auto driver = static_cast<SDLInputDriver*>(userdata);
-            driver->HandleEvent(*event);
-
-            return false;
-          },
-          this);
+      SDL_AddEventWatch(EventWatch, this);
 
       // Initialize game controller subsystem
       if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
@@ -245,12 +226,50 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
   }
 }
 
+bool SDLInputDriver::EventWatch(void* userdata, SDL_Event* event) {
+  if (!userdata || !event) {
+    assert_always();
+    return false;
+  }
+
+  const auto type = event->type;
+  if (type < SDL_EVENT_JOYSTICK_AXIS_MOTION || type >= SDL_EVENT_FINGER_DOWN) {
+    return false;
+  }
+
+  // If another part of rex uses another SDL subsystem that generates
+  // events, this may seem like a bad idea. They will however not
+  // subscribe to controller events so we get away with that.
+  const auto driver = static_cast<SDLInputDriver*>(userdata);
+  driver->HandleEvent(*event);
+
+  return false;
+}
+
 void SDLInputDriver::OnClosing(rex::ui::UIEvent&) {
-  if (attached_window_) {
-    attached_window_->RemoveListener(this);
+  DetachFromWindow();
+}
+
+void SDLInputDriver::OnDestroying(rex::ui::UIEvent&) {
+  DetachFromWindow();
+}
+
+void SDLInputDriver::DetachFromWindow() {
+  rex::ui::Window* window = attached_window_;
+  if (!window) {
+    return;
+  }
+  window->app_context().CallInUIThreadSynchronous([this, window]() {
+    if (!attached_window_) {
+      return;
+    }
+    window->RemoveListener(this);
+    if (sdl_events_initialized_) {
+      // Waits for a callback running on another thread, so none reaches this driver later.
+      SDL_RemoveEventWatch(EventWatch, this);
+    }
     if (sdl_pumpevents_queued_) {
-      attached_window_->app_context().CallInUIThreadSynchronous(
-          [this]() { attached_window_->app_context().ExecutePendingFunctionsFromUIThread(); });
+      window->app_context().ExecutePendingFunctionsFromUIThread();
     }
     StopHidWorker();
     for (auto& controller : controllers_) {
@@ -270,7 +289,7 @@ void SDLInputDriver::OnClosing(rex::ui::UIEvent&) {
       sdl_events_initialized_ = false;
     }
     attached_window_ = nullptr;
-  }
+  });
 }
 
 void SDLInputDriver::OnLostFocus(rex::ui::UISetupEvent&) {}

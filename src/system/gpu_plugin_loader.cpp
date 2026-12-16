@@ -47,8 +47,16 @@ std::string PluginFileName(std::string_view name) {
 
 // Plugins stay loaded for process lifetime: guest threads may still be in
 // plugin code pages at shutdown.
-std::vector<platform::DynamicLibrary>& LoadedPlugins() {
-  static std::vector<platform::DynamicLibrary> plugins;
+struct LoadedPlugin {
+  platform::DynamicLibrary library;
+  // Only compared, never dereferenced: the system it made, which the host may
+  // have destroyed since (a later system at its address replaces it below).
+  const IGraphicsSystem* graphics;
+  GpuFlushCachesFn flush_caches;
+};
+
+std::vector<LoadedPlugin>& LoadedPlugins() {
+  static std::vector<LoadedPlugin> plugins;
   return plugins;
 }
 
@@ -98,9 +106,29 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
     return nullptr;
   }
 
-  LoadedPlugins().push_back(std::move(library));
+  auto flush_caches = library.GetSymbol<GpuFlushCachesFn>(kGpuFlushCachesSymbol);
+  // An earlier system at this address is gone: its plugin's function no
+  // longer belongs to it.
+  for (LoadedPlugin& plugin : LoadedPlugins()) {
+    if (plugin.graphics == graphics_system) {
+      plugin.graphics = nullptr;
+    }
+  }
+  LoadedPlugins().push_back({std::move(library), graphics_system, flush_caches});
   REXSYS_DEBUG("GPU plugin '{}' loaded ({})", name, rex::path_to_utf8(path.filename()));
   return std::unique_ptr<IGraphicsSystem>(graphics_system);
+}
+
+GpuFlushCachesFn GetGpuPluginFlushCaches(const IGraphicsSystem* graphics) {
+  if (!graphics) {
+    return nullptr;
+  }
+  for (const LoadedPlugin& plugin : LoadedPlugins()) {
+    if (plugin.graphics == graphics) {
+      return plugin.flush_caches;
+    }
+  }
+  return nullptr;
 }
 
 }  // namespace rex::system

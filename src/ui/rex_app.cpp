@@ -32,6 +32,7 @@
 #include <rex/ui/overlay/console_overlay.h>
 #include <rex/ui/overlay/debug_overlay.h>
 #include <rex/ui/overlay/settings_overlay.h>
+#include <rex/ui/overlay/shader_compile_indicator.h>
 #include <rex/audio/audio_system.h>
 #include <rex/audio/sdl/sdl_audio_system.h>
 #include <rex/input/input_system.h>
@@ -464,6 +465,7 @@ bool ReXApp::SetupPresentation() {
   if (load_gpu_plugin) {
     config_.graphics = rex::system::LoadGpuPlugin(config_.gpu_plugin);
   }
+  flush_gpu_caches_ = rex::system::GetGpuPluginFlushCaches(config_.graphics.get());
 
   // After the plugin, whose cvars only exist once it is loaded, and before
   // anything can fail, so that a report of a failed start has the settings.
@@ -615,6 +617,8 @@ void ReXApp::SetupOverlays(rex::ui::Presenter* presenter, rex::ui::ImmediateDraw
   });
 
   OnCreateDialogs(imgui_drawer_.get());
+  shader_compile_indicator_ =
+      std::make_unique<ui::ShaderCompileIndicatorDialog>(imgui_drawer_.get());
 }
 
 void ReXApp::LaunchModule() {
@@ -710,6 +714,9 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
   if (runtime_ && runtime_->kernel_state()) {
     runtime_->kernel_state()->TerminateTitle();
   }
+  if (flush_gpu_caches_ && runtime_ && runtime_->graphics_system()) {
+    flush_gpu_caches_(runtime_->graphics_system(), 2000);
+  }
   // Hard-exit rather than run subsystem teardown, which can deadlock on a host
   // lock still held by a straggler TerminateTitle left running. Flush (not
   // ShutdownLogging, which frees loggers a straggler may still use); the OS
@@ -782,6 +789,7 @@ void ReXApp::OnDestroy() {
     achievement_notification_listener_ = 0;
   }
   achievement_notification_.reset();
+  shader_compile_indicator_.reset();
   achievements_overlay_.reset();
   settings_overlay_.reset();
   console_overlay_.reset();

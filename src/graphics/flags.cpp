@@ -11,6 +11,7 @@
 
 #include <rex/graphics/flags.h>
 #include <rex/logging.h>
+#include <rex/platform.h>
 #include <rex/ui/renderdoc_api.h>
 
 REXCVAR_DEFINE_BOOL(gpu_allow_invalid_fetch_constants, false, "GPU",
@@ -48,11 +49,31 @@ REXCVAR_DEFINE_BOOL(mulsc_round_toward_zero, false, "GPU",
                     "geometry in several Volition Engine titles and possibly others. This rounding "
                     "behavior hasn't been confirmed on real hardware, so it's disabled by default.")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-REXCVAR_DEFINE_BOOL(spirv_pixel_shader_no_contraction, true, "GPU/Vulkan",
+// SPIRV-Cross lowers NoContraction to [[clang::optnone]] calls, which Apple GPUs evaluate wrongly
+// in the helper lanes of MSAA draws: broken derivatives draw lines along triangle edges.
+REXCVAR_DEFINE_BOOL(spirv_pixel_shader_no_contraction, !REX_PLATFORM_MAC, "GPU/Vulkan",
                     "Keep the NoContraction decoration (no fused multiply-add) on pixel shader "
                     "arithmetic. false lets the host compiler fuse multiplies and adds in pixel "
                     "shaders, faster on GPUs where the decoration disables fast paths (Apple "
-                    "GPUs via MoltenVK); vertex shaders always keep it for position invariance");
+                    "GPUs via MoltenVK, where it also breaks texture derivatives at triangle "
+                    "edges: false by default on macOS); vertex shaders always keep it for "
+                    "position invariance");
+REXCVAR_DEFINE_BOOL(spirv_fast_zero_products, false, "GPU/Vulkan",
+                    "Shader Model 3 multiplication (0 * anything = +0) with one compare and "
+                    "select of the product (+-0 or NaN from 0 * Inf become +0) instead of "
+                    "comparing both operands with zero. Differs only for a NaN operand times a "
+                    "non-zero one (+0, not NaN) and the sign of underflowing products (+0). "
+                    "Much faster where the operand check costs (Intel). Address, index and "
+                    "memexport math keeps the operand check. Not set anywhere, it is on for "
+                    "Intel GPUs (Vulkan); false in a config keeps it off there.")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(spirv_signed_zero_inf_nan_preserve, true, "GPU/Vulkan",
+                    "Experimental, for A/B: false leaves out the SignedZeroInfNanPreserve "
+                    "execution mode, letting the host compiler assume no NaN, infinity or "
+                    "signed zero (faster on Intel in replay). The translation relies on them "
+                    "for VFACE, RCPF/RSQF/RSQC, CUBE and NaN to 0 in packed outputs, which may "
+                    "then be wrong. true: kept where the device supports it, as before")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(vulkan_exact_vertex_math, false, "GPU/Vulkan",
                     "Compute vertex shader sums, products, RCP, RSQ, SQRT, EXP and LOG as the "
                     "Xenos does, for results that can change by a whole unit: fetch indices, the "
