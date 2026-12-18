@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <cmath>
 #include <fstream>
 #include <iterator>
@@ -83,8 +84,10 @@ std::optional<double> ValueNumber(const ValueText& value) {
   if (*begin == '+') {
     ++begin;
   }
-  auto [ptr, ec] = std::from_chars(begin, end, number);
-  if (ec != std::errc() || ptr != end) {
+  // std::from_chars(double) needs macOS 26 in libc++; strtod is portable.
+  char* ptr = nullptr;
+  number = std::strtod(begin, &ptr);
+  if (ptr != end) {
     return std::nullopt;
   }
   return number;

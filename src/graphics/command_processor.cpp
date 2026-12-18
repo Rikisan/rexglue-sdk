@@ -268,7 +268,7 @@ void StoreCompletionRelease(void* host, uint32_t value) {
   std::atomic_ref<uint32_t>(*static_cast<uint32_t*>(host)).store(value, std::memory_order_release);
 }
 uint32_t LoadCompletionAcquire(const void* host) {
-  return std::atomic_ref<const uint32_t>(*static_cast<const uint32_t*>(host))
+  return std::atomic_ref<uint32_t>(*const_cast<uint32_t*>(static_cast<const uint32_t*>(host)))
       .load(std::memory_order_acquire);
 }
 }  // namespace
